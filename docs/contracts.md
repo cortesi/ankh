@@ -111,6 +111,11 @@ module (see "Module Contract"), leaf `apply_product_schema`, `AnkhDb::initialize
 the `initialize` of each module, then leaf `initialize`. Ankh never writes leaf
 or module schema versions, and leaves never write `ankh_schema_version`.
 
+`AnkhDb::set_sysadmin_password` sets the password of a sysadmin by email. One
+transaction stores the new hash, updates `updated_at`, and revokes each token of
+the sysadmin. A missing sysadmin is `Error::SysadminMissing`. No route calls it:
+a leaf calls it from its operator tooling.
+
 ## Account State Contract
 
 `ankh_db::AccountState` is the state machine of an account. Its pure

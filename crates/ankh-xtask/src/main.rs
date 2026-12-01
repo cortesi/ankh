@@ -67,7 +67,8 @@ enum TaskCommand {
     /// Run frontend lint and format checks.
     #[command(name = "frontend-lint")]
     FrontendLint,
-    /// Run the gates of the leaves and the modules against this Ankh working tree.
+    /// Run the gates of the leaves and the modules against this Ankh working
+    /// tree.
     #[command(name = "check-siblings")]
     CheckSiblings,
     /// Run the local demo server (the full Ankh stack) against the dev

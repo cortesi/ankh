@@ -638,6 +638,10 @@ impl AnkhDb {
     /// Set a user's password.
     pub async fn set_password(&self, email: &str, password: &str) -> crate::Result<()>;
 
+    /// Set the password of a sysadmin by email, and revoke each of its tokens.
+    pub async fn set_sysadmin_password(&mut self, email: &str, password: &str)
+    -> crate::Result<()>;
+
     /// Set whether a user is waitlisted.
     pub async fn set_user_waitlisted(&self, email: &str, waitlisted: bool) -> crate::Result<()>;
 

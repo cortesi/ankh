@@ -34,6 +34,38 @@ pub async fn add_sysadmin(db: &AnkhDb, email: &str, password: &str) -> Result<Sy
     }
 }
 
+/// Sets the password of the sysadmin with the given email.
+///
+/// One transaction stores the new hash, updates `updated_at`, and revokes
+/// each token of the sysadmin, so a session of the old password ends with it.
+pub async fn set_sysadmin_password(db: &mut AnkhDb, email: &str, password: &str) -> Result<()> {
+    let password_hash = db.hash_password(password)?;
+    let tx = db.client.transaction().await?;
+
+    let row = tx
+        .query_opt(
+            "UPDATE sysadmins
+         SET password_hash = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE email = $1
+         RETURNING id",
+            &[&email, &password_hash],
+        )
+        .await?;
+    let id: Uuid = row
+        .ok_or_else(|| Error::SysadminMissing(email.to_owned()))?
+        .get(0);
+
+    tx.execute(
+        "UPDATE sysadmin_tokens SET revoked_at = CURRENT_TIMESTAMP
+         WHERE sysadmin_id = $1 AND revoked_at IS NULL",
+        &[&id],
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Authenticates a sysadmin and returns a newly created token plus sysadmin
 /// info.
 pub async fn sysadmin_login(

@@ -334,6 +334,47 @@ mod tests {
     }
 
     #[test]
+    fn set_sysadmin_password_replaces_the_password_and_revokes_tokens() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let email = "admin@example.com";
+            let new_password = "staple-battery-horse";
+            db.add_sysadmin(email, PASSWORD).await?;
+            let (token, _) = db.sysadmin_login(email, PASSWORD, LONG_TTL).await?;
+            let (other_token, _) = db.sysadmin_login(email, PASSWORD, LONG_TTL).await?;
+
+            db.set_sysadmin_password(email, new_password).await?;
+
+            for old in [&token, &other_token] {
+                let err = db
+                    .validate_sysadmin_token(old)
+                    .await
+                    .expect_err("a token from before the reset must be invalid");
+                assert!(matches!(err, Error::SysadminTokenNotFound(_)));
+            }
+            let old_pw = db
+                .sysadmin_login(email, PASSWORD, LONG_TTL)
+                .await
+                .expect_err("the old password must fail");
+            assert!(matches!(old_pw, Error::InvalidCredentials));
+            let (fresh_token, info) = db.sysadmin_login(email, new_password, LONG_TTL).await?;
+            assert_eq!(info.email, email);
+            db.validate_sysadmin_token(&fresh_token).await?;
+
+            let missing = db
+                .set_sysadmin_password("nobody@example.com", new_password)
+                .await
+                .expect_err("a missing sysadmin must fail");
+            assert!(matches!(
+                missing,
+                Error::SysadminMissing(ref addr) if addr == "nobody@example.com"
+            ));
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn admin_list_queries_clamp_non_positive_and_extreme_limits() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;

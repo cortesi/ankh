@@ -468,6 +468,11 @@ impl AnkhDb {
         pg::sysadmin::add_sysadmin(self, email, password).await
     }
 
+    /// Set the password of a sysadmin by email, and revoke each of its tokens.
+    pub async fn set_sysadmin_password(&mut self, email: &str, password: &str) -> Result<()> {
+        pg::sysadmin::set_sysadmin_password(self, email, password).await
+    }
+
     /// Sign in a sysadmin.
     pub async fn sysadmin_login(
         &self,
