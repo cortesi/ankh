@@ -578,8 +578,13 @@ export function AcceptOrgInvitePage({
           <Button
             id="accept-org-invite"
             onClick={async () => {
-              const org = await api.orgs.acceptOrgInvite(token);
-              navigate(`/orgs/${org.id}`);
+              setError(null);
+              try {
+                const org = await api.orgs.acceptOrgInvite(token);
+                navigate(`/orgs/${org.id}`);
+              } catch (caught) {
+                setError(asMessage(caught));
+              }
             }}
           >
             Accept invite
@@ -719,11 +724,18 @@ export function OrgMembersPanel({
                         <Button
                           aria-label={`Remove ${member.username}`}
                           onClick={async () => {
-                            await api.orgs.removeOrgMember(orgId, member.user_id);
-                            setMembers((current) =>
-                              current.filter((item) => item.user_id !== member.user_id),
-                            );
-                            notify?.(`Removed ${member.username}.`, "success");
+                            try {
+                              await api.orgs.removeOrgMember(orgId, member.user_id);
+                              setMembers((current) =>
+                                current.filter((item) => item.user_id !== member.user_id),
+                              );
+                              setError(null);
+                              notify?.(`Removed ${member.username}.`, "success");
+                            } catch (caught) {
+                              const message = asMessage(caught);
+                              setError(message);
+                              notify?.(message, "error");
+                            }
                           }}
                           variant="destructive"
                         >
@@ -764,11 +776,18 @@ export function OrgMembersPanel({
                         <Button
                           aria-label={`Cancel invite for ${invite.email}`}
                           onClick={async () => {
-                            await api.orgs.cancelInvite(orgId, invite.id);
-                            setInvites((current) =>
-                              current.filter((item) => item.id !== invite.id),
-                            );
-                            notify?.(`Cancelled invite for ${invite.email}.`, "success");
+                            try {
+                              await api.orgs.cancelInvite(orgId, invite.id);
+                              setInvites((current) =>
+                                current.filter((item) => item.id !== invite.id),
+                              );
+                              setError(null);
+                              notify?.(`Cancelled invite for ${invite.email}.`, "success");
+                            } catch (caught) {
+                              const message = asMessage(caught);
+                              setError(message);
+                              notify?.(message, "error");
+                            }
                           }}
                           variant="destructive"
                         >
@@ -826,6 +845,7 @@ export function DeviceSessionsPanel({
 }: DeviceSessionsPanelProps) {
   const api = useAnkhApi();
   const [sessions, setSessions] = useState<DeviceSessionInfo[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     void api.deviceSessions
@@ -837,6 +857,7 @@ export function DeviceSessionsPanel({
   return (
     <Card className={className}>
       <CardContent>
+        <Notice error={error} />
         <Table>
           <TableHeader>
             <TableRow>
@@ -860,9 +881,18 @@ export function DeviceSessionsPanel({
                   <TableCell>
                     <Button
                       onClick={async () => {
-                        await api.deviceSessions.revokeDeviceSession(session.id);
-                        setSessions((current) => current.filter((item) => item.id !== session.id));
-                        notify?.(`Revoked ${session.device_name}.`, "success");
+                        try {
+                          await api.deviceSessions.revokeDeviceSession(session.id);
+                          setSessions((current) =>
+                            current.filter((item) => item.id !== session.id),
+                          );
+                          setError(null);
+                          notify?.(`Revoked ${session.device_name}.`, "success");
+                        } catch (caught) {
+                          const message = asMessage(caught);
+                          setError(message);
+                          notify?.(message, "error");
+                        }
                       }}
                       variant="destructive"
                     >

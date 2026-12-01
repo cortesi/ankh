@@ -572,6 +572,111 @@ describe("@ankh/auth-react", () => {
     expect(api.deviceSessions.revokeDeviceSession).toHaveBeenCalledWith("device-1");
   });
 
+  it("surfaces errors when accepting an org invite fails", async () => {
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        acceptOrgInvite: vi.fn(async () => {
+          throw new Error("Invite already accepted");
+        }),
+      },
+    });
+    renderWithAuth(
+      <Routes>
+        <Route element={<AcceptOrgInvitePage />} path="/accept-org-invite" />
+        <Route element={<p>Org route</p>} path="/orgs/:id" />
+      </Routes>,
+      api,
+      "/accept-org-invite?token=invite-token",
+    );
+
+    expect(await screen.findByText("You were invited to join Test Org.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Accept invite" }));
+
+    expect(await screen.findByText("Invite already accepted")).toBeInTheDocument();
+    expect(screen.queryByText("Org route")).not.toBeInTheDocument();
+  });
+
+  it("surfaces errors when removing a member or cancelling an invite fails", async () => {
+    const notify = vi.fn();
+    const member: MemberInfo = {
+      user_id: "user-2",
+      username: "bob",
+      email: "bob@example.com",
+      role: "member",
+    };
+    const invite: InviteInfo = {
+      id: "invite-1",
+      email: "pending@example.com",
+      created_at: "2026-01-01T00:00:00Z",
+      expires_at: "2026-01-02T00:00:00Z",
+    };
+    const api = createMockApi({
+      orgs: {
+        listOrgMembers: vi.fn(async () => [member]),
+        listOrgInvites: vi.fn(async () => [invite]),
+        removeOrgMember: vi.fn(async () => {
+          throw new Error("Cannot remove member");
+        }),
+        cancelInvite: vi.fn(async () => {
+          throw new Error("Cannot cancel invite");
+        }),
+      },
+    });
+
+    render(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel canManage notify={notify} orgId={ORG.id} />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("bob")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove bob" }));
+    expect(await screen.findByText("Cannot remove member")).toBeInTheDocument();
+    expect(screen.getByText("bob")).toBeInTheDocument();
+    expect(notify).toHaveBeenCalledWith("Cannot remove member", "error");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel invite for pending@example.com" }));
+    expect(await screen.findByText("Cannot cancel invite")).toBeInTheDocument();
+    expect(screen.getByText("pending@example.com")).toBeInTheDocument();
+    expect(notify).toHaveBeenCalledWith("Cannot cancel invite", "error");
+  });
+
+  it("surfaces errors when revoking a device session fails", async () => {
+    const notify = vi.fn();
+    const session: DeviceSessionInfo = {
+      id: "device-1",
+      device_name: "Desktop",
+      platform: "macos",
+      status: "active",
+      created_at: "2026-01-01T00:00:00Z",
+      last_used_at: "2026-01-01T00:00:00Z",
+      expires_at: "2026-01-02T00:00:00Z",
+    };
+    const api = createMockApi({
+      deviceSessions: {
+        listDeviceSessions: vi.fn(async () => [session]),
+        revokeDeviceSession: vi.fn(async () => {
+          throw new Error("Revoke failed");
+        }),
+      },
+    });
+
+    render(
+      <AnkhApiProvider api={api}>
+        <DeviceSessionsPanel notify={notify} />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("Desktop")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(await screen.findByText("Revoke failed")).toBeInTheDocument();
+    expect(screen.getByText("Desktop")).toBeInTheDocument();
+    expect(notify).toHaveBeenCalledWith("Revoke failed", "error");
+  });
+
   it("submits the signup page and navigates to the dashboard", async () => {
     const signup = vi.fn(async () => USER);
     const api = createMockApi({ auth: { signup } });
