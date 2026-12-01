@@ -252,6 +252,35 @@ describe("@ankh/auth-react", () => {
     expect(await screen.findByRole("button", { name: "test-org:2" })).toBeInTheDocument();
   });
 
+  it("does not re-fetch organizations when selecting or switching the current org", async () => {
+    const listOrgs = vi.fn(async () => [PERSONAL_ORG, ORG]);
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        listOrgs,
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider api={api}>
+          <CurrentOrgProvider storageKey={null}>
+            <CurrentOrgProbe switchTo={ORG.id} />
+          </CurrentOrgProvider>
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole("button", { name: "alice:2" })).toBeInTheDocument();
+    expect(listOrgs).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button"));
+    expect(await screen.findByRole("button", { name: "test-org:2" })).toBeInTheDocument();
+    expect(listOrgs).toHaveBeenCalledTimes(1);
+  });
+
   it("submits login page through a custom frame slot", async () => {
     const api = createMockApi();
     renderWithAuth(

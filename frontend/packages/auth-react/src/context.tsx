@@ -204,11 +204,11 @@ export function CurrentOrgProvider({
       const nextOrgs = await api.orgs.listOrgs();
       startTransition(() => {
         setOrgs(nextOrgs);
-        const existing = nextOrgs.find((org) => org.id === currentOrgId);
         const personalOrg = findPersonalOrg(nextOrgs);
-        setCurrentOrgIdState(
-          routeOrgId ?? existing?.id ?? personalOrg?.id ?? nextOrgs[0]?.id ?? null,
-        );
+        setCurrentOrgIdState((current) => {
+          const existing = nextOrgs.find((org) => org.id === current);
+          return routeOrgId ?? existing?.id ?? personalOrg?.id ?? nextOrgs[0]?.id ?? null;
+        });
         setIsLoading(false);
       });
     } catch {
@@ -218,7 +218,7 @@ export function CurrentOrgProvider({
         setIsLoading(false);
       });
     }
-  }, [api, currentOrgId, routeOrgId, user]);
+  }, [api, routeOrgId, user]);
 
   useEffect(() => {
     void reload();
