@@ -1900,6 +1900,38 @@ mod tests {
         }))
     }
 
+    /// Admin login trims email before checking emptiness so whitespace-only
+    /// emails fail with 400 and do not emit an audit event with an empty
+    /// target.
+    #[test]
+    fn admin_login_rejects_whitespace_only_email_with_bad_request() -> ankh_db::Result<()> {
+        block_on(with_recording_admin_harness(
+            |harness, _fresh, audit, _hooks| async move {
+                let response = harness
+                    .router()
+                    .oneshot(json_request(
+                        "/admin/v1/auth/login",
+                        &json!({ "email": "   ", "password": "secret" }),
+                        None,
+                    ))
+                    .await
+                    .expect("login response");
+                let (status, _headers, body) = read_response(response).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "body: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                assert!(
+                    audit.take_events().is_empty(),
+                    "whitespace-only login should not hit db or emit audit events"
+                );
+                Ok(())
+            },
+        ))
+    }
+
     /// A waitlisted user signs up successfully but is blocked (403) from
     /// product routes, while still reaching endpoints they need (e.g.
     /// `me`).

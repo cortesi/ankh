@@ -35,14 +35,13 @@ pub async fn login(
     if login_rate_limiter().check().is_err() {
         return Err(AdminError::rate_limited("too many login attempts"));
     }
-    if request.email.is_empty() {
+    let email = request.email.trim().to_lowercase();
+    if email.is_empty() {
         return Err(AdminError::bad_request("email is required"));
     }
     if request.password.is_empty() {
         return Err(AdminError::bad_request("password is required"));
     }
-
-    let email = request.email.trim().to_lowercase();
     let password = request.password;
     let result = async {
         let db = state
