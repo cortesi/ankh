@@ -742,13 +742,13 @@ export function OrgMembersPanel({
       try {
         const [nextMembers, nextInvites] = await Promise.all([
           api.orgs.listOrgMembers(orgId),
-          api.orgs.listOrgInvites(orgId).catch(() => []),
+          canManage ? api.orgs.listOrgInvites(orgId).catch(() => []) : Promise.resolve([]),
         ]);
         if (!current) {
           return;
         }
         setMembers(nextMembers);
-        setInvites(nextInvites);
+        setInvites(canManage ? nextInvites : []);
         setError(null);
       } catch (caught) {
         if (!current) {
@@ -762,7 +762,7 @@ export function OrgMembersPanel({
     return () => {
       current = false;
     };
-  }, [api, orgId]);
+  }, [api, canManage, orgId]);
 
   return (
     <div className={className}>
@@ -822,29 +822,29 @@ export function OrgMembersPanel({
           </Table>
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Invites</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Email</TableHead>
-                <TableHead>Expires</TableHead>
-                <TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {invites.length === 0 ? (
-                <EmptyRow colSpan={3}>No pending invites.</EmptyRow>
-              ) : (
-                invites.map((invite) => (
-                  <TableRow key={invite.id}>
-                    <TableCell>{invite.email}</TableCell>
-                    <TableCell>{formatDate(invite.expires_at)}</TableCell>
-                    <TableCell>
-                      {canManage ? (
+      {canManage ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>Invites</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Email</TableHead>
+                  <TableHead>Expires</TableHead>
+                  <TableHead />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {invites.length === 0 ? (
+                  <EmptyRow colSpan={3}>No pending invites.</EmptyRow>
+                ) : (
+                  invites.map((invite) => (
+                    <TableRow key={invite.id}>
+                      <TableCell>{invite.email}</TableCell>
+                      <TableCell>{formatDate(invite.expires_at)}</TableCell>
+                      <TableCell>
                         <Button
                           aria-label={`Cancel invite for ${invite.email}`}
                           onClick={async () => {
@@ -865,14 +865,12 @@ export function OrgMembersPanel({
                         >
                           Cancel
                         </Button>
-                      ) : null}
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-          {canManage ? (
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
             <form className="ankh-inline-form" onSubmit={(event) => submitInvite(event)}>
               <Input
                 id="org-invite-email"
@@ -884,9 +882,9 @@ export function OrgMembersPanel({
                 Invite
               </Button>
             </form>
-          ) : null}
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   );
 
@@ -926,11 +924,13 @@ export function DeviceSessionsPanel({
       .then((nextSessions) => {
         if (current) {
           setSessions(nextSessions);
+          setError(null);
         }
       })
-      .catch(() => {
+      .catch((caught) => {
         if (current) {
           setSessions([]);
+          setError(asMessage(caught));
         }
       });
     return () => {

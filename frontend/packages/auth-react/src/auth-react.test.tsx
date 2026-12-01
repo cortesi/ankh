@@ -1015,13 +1015,13 @@ describe("@ankh/auth-react", () => {
 
     const { rerender } = render(
       <AnkhApiProvider api={api}>
-        <OrgMembersPanel orgId="org-1" />
+        <OrgMembersPanel canManage orgId="org-1" />
       </AnkhApiProvider>,
     );
 
     rerender(
       <AnkhApiProvider api={api}>
-        <OrgMembersPanel orgId="org-2" />
+        <OrgMembersPanel canManage orgId="org-2" />
       </AnkhApiProvider>,
     );
 
@@ -1035,7 +1035,7 @@ describe("@ankh/auth-react", () => {
 
     rerender(
       <AnkhApiProvider api={api}>
-        <OrgMembersPanel orgId="org-3" />
+        <OrgMembersPanel canManage orgId="org-3" />
       </AnkhApiProvider>,
     );
 
@@ -1075,6 +1075,98 @@ describe("@ankh/auth-react", () => {
     expect(await screen.findByText("Revoke failed")).toBeInTheDocument();
     expect(screen.getByText("Desktop")).toBeInTheDocument();
     expect(notify).toHaveBeenCalledWith("Revoke failed", "error");
+  });
+
+  it("skips invite fetching and hides the invites card when canManage is false", async () => {
+    const member: MemberInfo = {
+      user_id: "user-2",
+      username: "bob",
+      email: "bob@example.com",
+      role: "member",
+    };
+    const invite: InviteInfo = {
+      id: "invite-1",
+      email: "pending@example.com",
+      created_at: "2026-01-01T00:00:00Z",
+      expires_at: "2026-01-02T00:00:00Z",
+    };
+    const listOrgInvites = vi.fn(async () => [invite]);
+    const api = createMockApi({
+      orgs: {
+        listOrgMembers: vi.fn(async () => [member]),
+        listOrgInvites,
+      },
+    });
+
+    const { rerender } = render(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel canManage={false} orgId={ORG.id} />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("bob")).toBeInTheDocument();
+    expect(listOrgInvites).not.toHaveBeenCalled();
+    expect(screen.queryByText("Invites")).not.toBeInTheDocument();
+
+    rerender(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel canManage orgId={ORG.id} />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("pending@example.com")).toBeInTheDocument();
+    expect(listOrgInvites).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel canManage={false} orgId={ORG.id} />
+      </AnkhApiProvider>,
+    );
+
+    await waitFor(() => expect(screen.queryByText("Invites")).not.toBeInTheDocument());
+    expect(screen.queryByText("pending@example.com")).not.toBeInTheDocument();
+    expect(listOrgInvites).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces load errors in DeviceSessionsPanel and clears them on success", async () => {
+    const failingApi = createMockApi({
+      deviceSessions: {
+        listDeviceSessions: vi.fn(async () => {
+          throw new Error("Device list unavailable");
+        }),
+      },
+    });
+    const session: DeviceSessionInfo = {
+      id: "device-1",
+      device_name: "Desktop",
+      platform: "macos",
+      status: "active",
+      created_at: "2026-01-01T00:00:00Z",
+      last_used_at: "2026-01-01T00:00:00Z",
+      expires_at: "2026-01-02T00:00:00Z",
+    };
+    const succeedingApi = createMockApi({
+      deviceSessions: {
+        listDeviceSessions: vi.fn(async () => [session]),
+      },
+    });
+
+    const { rerender } = render(
+      <AnkhApiProvider api={failingApi}>
+        <DeviceSessionsPanel />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("Device list unavailable")).toBeInTheDocument();
+
+    rerender(
+      <AnkhApiProvider api={succeedingApi}>
+        <DeviceSessionsPanel />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("Desktop")).toBeInTheDocument();
+    expect(screen.queryByText("Device list unavailable")).not.toBeInTheDocument();
   });
 
   it("submits the signup page and navigates to the dashboard", async () => {
