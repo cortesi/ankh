@@ -24,7 +24,7 @@ use super::{
     error::{AdminError, AdminResult},
     ids::parse_user_id,
     middleware::SysadminAuth,
-    pagination::{clamp_limit, default_limit},
+    pagination::{clamp_limit, default_limit, validate_cursor},
 };
 use crate::{
     AnkhWebState, DeviceSessionsRevoked, NamespaceDeleted,
@@ -77,6 +77,7 @@ pub async fn list_users(
     Extension(state): Extension<AnkhWebState>,
     Query(query): Query<ListUsersQuery>,
 ) -> AdminResult<impl IntoResponse> {
+    validate_cursor(query.cursor.as_deref())?;
     let db = state
         .db_pool()
         .get()

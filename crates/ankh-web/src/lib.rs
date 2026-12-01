@@ -1851,6 +1851,36 @@ mod tests {
         }))
     }
 
+    /// Malformed pagination cursors on all five admin list endpoints return
+    /// 400 Bad Request instead of 500 Internal Server Error.
+    #[test]
+    fn admin_list_endpoints_reject_malformed_cursor_with_bad_request() -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, _fresh| async move {
+            let token = admin_token(&harness).await;
+            for path in [
+                "/admin/v1/users?cursor=not-a-cursor",
+                "/admin/v1/orgs?cursor=not-a-uuid",
+                "/admin/v1/sessions?cursor=not-a-cursor",
+                "/admin/v1/device-sessions?cursor=not-a-cursor",
+                "/admin/v1/sysadmins?cursor=not-a-cursor",
+            ] {
+                let response = harness
+                    .router()
+                    .oneshot(empty_bearer_request(Method::GET, path, &token))
+                    .await
+                    .expect("list response");
+                let (status, _headers, body) = read_response(response).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "path {path} body: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+            Ok(())
+        }))
+    }
+
     /// A waitlisted user signs up successfully but is blocked (403) from
     /// product routes, while still reaching endpoints they need (e.g.
     /// `me`).

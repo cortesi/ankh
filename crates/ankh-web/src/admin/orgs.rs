@@ -24,7 +24,7 @@ use super::{
     error::{AdminError, AdminResult},
     ids::{parse_org_id, parse_org_invite_id, parse_user_id},
     middleware::SysadminAuth,
-    pagination::{clamp_limit, default_limit},
+    pagination::{clamp_limit, default_limit, validate_org_cursor},
 };
 use crate::{
     AnkhWebState, NamespaceDeleted, OrgMemberRemoved,
@@ -57,6 +57,7 @@ pub async fn list_orgs(
     Extension(state): Extension<AnkhWebState>,
     Query(query): Query<ListOrgsQuery>,
 ) -> AdminResult<impl IntoResponse> {
+    validate_org_cursor(query.cursor.as_deref())?;
     let db = state
         .db_pool()
         .get()

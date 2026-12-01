@@ -17,7 +17,7 @@ use super::{
     error::{AdminError, AdminResult},
     ids::{parse_device_session_id, parse_user_id},
     middleware::SysadminAuth,
-    pagination::{clamp_limit, default_limit},
+    pagination::{clamp_limit, default_limit, validate_cursor},
 };
 use crate::{AnkhWebState, DeviceSessionsRevoked};
 
@@ -59,6 +59,8 @@ pub async fn list_device_sessions(
                 .ok_or_else(|| AdminError::bad_request("invalid status value"))
         })
         .transpose()?;
+
+    validate_cursor(query.cursor.as_deref())?;
 
     let db = state
         .db_pool()

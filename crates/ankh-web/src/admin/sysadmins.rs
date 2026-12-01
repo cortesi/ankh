@@ -8,7 +8,7 @@ use super::{
     conversions::sysadmin_summary,
     error::{AdminError, AdminResult},
     middleware::SysadminAuth,
-    pagination::{clamp_limit, default_limit},
+    pagination::{clamp_limit, default_limit, validate_cursor},
 };
 use crate::AnkhWebState;
 
@@ -28,6 +28,7 @@ pub async fn list_sysadmins(
     Extension(state): Extension<AnkhWebState>,
     Query(query): Query<ListSysadminsQuery>,
 ) -> AdminResult<impl IntoResponse> {
+    validate_cursor(query.cursor.as_deref())?;
     let db = state
         .db_pool()
         .get()
