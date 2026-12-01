@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -182,6 +183,7 @@ pub async fn list_sysadmins(
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<SysadminInfo>, Option<String>)> {
+    let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
     let parsed = cursor
         .map(|c| {
             ParsedCursor::parse(c)

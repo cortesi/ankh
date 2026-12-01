@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use uuid::Uuid;
 
 use crate::{
@@ -242,6 +243,7 @@ pub async fn list_sessions(
     user_id: Option<UserId>,
     status: Option<SessionStatus>,
 ) -> Result<(Vec<SessionSummary>, Option<String>)> {
+    let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
     let parsed = cursor
         .map(|c| {
             ParsedCursor::parse(c)

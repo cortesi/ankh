@@ -1,5 +1,6 @@
 //! User operations.
 
+use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use ankh_names::normalize_name;
 use chrono::Utc;
 use tokio_postgres::Row;
@@ -254,6 +255,7 @@ pub async fn list_users(
     cursor: Option<&str>,
     email_filter: Option<&str>,
 ) -> Result<(Vec<UserSummary>, Option<String>)> {
+    let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
     let parsed = cursor
         .map(|c| {
             ParsedCursor::parse(c).ok_or_else(|| Error::UserMissing(format!("invalid cursor: {c}")))

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ankh_constants::{DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_TTL};
+use ankh_constants::{ADMIN_LIST_MAX_LIMIT, DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_TTL};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -393,6 +393,7 @@ pub async fn list_device_sessions(
     user_id: Option<UserId>,
     status: Option<DeviceSessionStatus>,
 ) -> Result<(Vec<DeviceSessionSummary>, Option<String>)> {
+    let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
     let parsed = cursor
         .map(|c| {
             crate::ParsedCursor::parse(c)

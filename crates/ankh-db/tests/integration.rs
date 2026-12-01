@@ -328,6 +328,59 @@ mod tests {
     }
 
     #[test]
+    fn admin_list_queries_clamp_non_positive_and_extreme_limits() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            let bob = add_user(&mut db, "bob", "bob@example.com").await?;
+            db.create_session("alice@example.com", LONG_TTL).await?;
+            db.create_session("bob@example.com", LONG_TTL).await?;
+            db.create_device_session(alice, "Laptop A", &DevicePlatform::Macos, LONG_TTL)
+                .await?;
+            db.create_device_session(bob, "Laptop B", &DevicePlatform::Linux, LONG_TTL)
+                .await?;
+            db.add_sysadmin("admin1@example.com", PASSWORD).await?;
+            db.add_sysadmin("admin2@example.com", PASSWORD).await?;
+
+            for bad_limit in [0, -5] {
+                let (users, next) = db.list_users(bad_limit, None, None).await?;
+                assert_eq!(users.len(), 1);
+                assert!(next.is_some());
+
+                let (sessions, next) = db.list_sessions(bad_limit, None, None, None).await?;
+                assert_eq!(sessions.len(), 1);
+                assert!(next.is_some());
+
+                let (devices, next) = db.list_device_sessions(bad_limit, None, None, None).await?;
+                assert_eq!(devices.len(), 1);
+                assert!(next.is_some());
+
+                let (admins, next) = db.list_sysadmins(bad_limit, None).await?;
+                assert_eq!(admins.len(), 1);
+                assert!(next.is_some());
+            }
+
+            let (users, next) = db.list_users(i64::MAX, None, None).await?;
+            assert_eq!(users.len(), 2);
+            assert!(next.is_none());
+
+            let (sessions, next) = db.list_sessions(i64::MAX, None, None, None).await?;
+            assert_eq!(sessions.len(), 2);
+            assert!(next.is_none());
+
+            let (devices, next) = db.list_device_sessions(i64::MAX, None, None, None).await?;
+            assert_eq!(devices.len(), 2);
+            assert!(next.is_none());
+
+            let (admins, next) = db.list_sysadmins(i64::MAX, None).await?;
+            assert_eq!(admins.len(), 2);
+            assert!(next.is_none());
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn device_auth_grant_consume_is_single_use_and_verifier_checked() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;
