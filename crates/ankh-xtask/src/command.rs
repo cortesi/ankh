@@ -4,12 +4,9 @@ use std::{
     env,
     error::Error,
     ffi::OsStr,
-    future::Future,
     path::{MAIN_SEPARATOR, Path, PathBuf},
     process::{Command, ExitStatus},
 };
-
-use tokio::runtime::Builder as TokioRuntimeBuilder;
 
 use crate::cargo_env;
 
@@ -71,18 +68,6 @@ pub fn run_rustfmt(workspace_root: &Path) -> XtaskResult {
 
     println!("-> {label}");
     run_status(&mut command, &label)
-}
-
-/// Drive an async action that returns an error from a synchronous xtask
-/// context.
-pub fn run_async_result<T, E>(future: impl Future<Output = Result<T, E>>) -> XtaskResult<T>
-where
-    E: Error + 'static,
-{
-    let runtime = TokioRuntimeBuilder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(future).map_err(|err| err.into())
 }
 
 /// Return true if `name` is available on `PATH`.

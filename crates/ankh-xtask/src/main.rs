@@ -7,17 +7,21 @@ mod cargo_env;
 use std::{
     error::Error,
     path::{Path, PathBuf},
-    process,
+    process::{self, Command},
 };
 
-use ankh_db::{create_pg_pool_with_max_size, test_support::DEFAULT_POSTGRES_PORT};
 use ankh_xtask::{
-    command::{exec_cargo, run_async_result, run_status, workspace_root_from_manifest},
+    command::{exec_cargo, require_bins, run_status, workspace_root_from_manifest},
     frontend::{ensure_pnpm_dependencies, run_pnpm, run_pnpm_script_with_install},
     postgres::{self, DbRequest, PostgresConfig, PostgresPaths, SeedMode},
 };
 use clap::{Args, Parser, Subcommand};
 
+/// Default port for the local Ankh Postgres instance (mirrors
+/// `ankh_db::test_support::DEFAULT_POSTGRES_PORT`).
+const DEFAULT_POSTGRES_PORT: u16 = 55_435;
+/// Current Ankh schema version (mirrors `ankh_db::ANKH_SCHEMA_VERSION`).
+const ANKH_SCHEMA_VERSION: i32 = 2;
 /// Local Ankh test database name.
 const TEST_DATABASE_NAME: &str = "ankh-test";
 /// Relative path to local Postgres data.
@@ -292,15 +296,43 @@ fn run_db(command: &DbCommand) -> Result<(), Box<dyn Error>> {
     )
 }
 
-/// Bootstrap the Ankh schema in `database`.
+/// SQL statements that initialize Ankh schema version and singleton settings.
+fn bootstrap_init_sql() -> String {
+    format!(
+        "INSERT INTO ankh_schema_version (version) VALUES ({ANKH_SCHEMA_VERSION})          ON CONFLICT (version) DO NOTHING;
+         INSERT INTO ankh_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;"
+    )
+}
+
+/// Path to the canonical Ankh SQL schema file.
+fn schema_sql_path() -> PathBuf {
+    workspace_root().join("crates/ankh-db/sql/schema.sql")
+}
+
+/// Bootstrap the Ankh schema in `database` via `psql`.
 fn bootstrap_database(port: u16, database: &str) -> Result<(), Box<dyn Error>> {
-    let conn = format!("host=localhost port={port} dbname={database}");
-    run_async_result(async move {
-        let pool = create_pg_pool_with_max_size(conn, 1)?;
-        let db = pool.get().await?;
-        db.apply_schema().await?;
-        db.initialize().await
-    })
+    require_bins(&["psql"])?;
+    let port_arg = port.to_string();
+    let schema_arg = schema_sql_path().to_string_lossy().into_owned();
+    let init_sql = bootstrap_init_sql();
+    run_status(
+        Command::new("psql").args([
+            "-X",
+            "-h",
+            "localhost",
+            "-p",
+            &port_arg,
+            "-d",
+            database,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-f",
+            &schema_arg,
+            "-c",
+            &init_sql,
+        ]),
+        "bootstrap Ankh schema",
+    )
 }
 
 /// Seed hook for Ankh's local test database.
@@ -334,4 +366,55 @@ fn workspace_root() -> PathBuf {
 /// Resolve the frontend workspace root.
 fn frontend_root() -> PathBuf {
     workspace_root().join("frontend")
+}
+
+#[cfg(test)]
+mod tests {
+    //! Drift guards keeping leaf xtask constants aligned with `ankh-db`.
+
+    use std::fs;
+
+    use super::{
+        ANKH_SCHEMA_VERSION, DEFAULT_POSTGRES_PORT, bootstrap_init_sql, schema_sql_path,
+        workspace_root,
+    };
+
+    #[test]
+    fn schema_version_matches_ankh_db() {
+        let schema_rs = fs::read_to_string(workspace_root().join("crates/ankh-db/src/schema.rs"))
+            .expect("read ankh-db schema.rs");
+        let expected = format!("pub const ANKH_SCHEMA_VERSION: i32 = {ANKH_SCHEMA_VERSION};");
+        assert!(
+            schema_rs.contains(&expected),
+            "ankh-xtask ANKH_SCHEMA_VERSION ({ANKH_SCHEMA_VERSION}) drifted from ankh-db/src/schema.rs"
+        );
+    }
+
+    #[test]
+    fn default_postgres_port_matches_ankh_db() {
+        let test_support_rs =
+            fs::read_to_string(workspace_root().join("crates/ankh-db/src/test_support.rs"))
+                .expect("read ankh-db test_support.rs");
+        let port_line = test_support_rs
+            .lines()
+            .find(|line| line.contains("pub const DEFAULT_POSTGRES_PORT: u16 ="))
+            .expect("find DEFAULT_POSTGRES_PORT in ankh-db/src/test_support.rs");
+        let raw_value = port_line
+            .split('=')
+            .nth(1)
+            .expect("port initializer")
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "");
+        let parsed: u16 = raw_value.parse().expect("parse DEFAULT_POSTGRES_PORT");
+        assert_eq!(parsed, DEFAULT_POSTGRES_PORT);
+    }
+
+    #[test]
+    fn bootstrap_schema_path_and_init_sql_are_valid() {
+        assert!(schema_sql_path().is_file(), "schema.sql must exist");
+        let sql = bootstrap_init_sql();
+        assert!(sql.contains(&format!("VALUES ({ANKH_SCHEMA_VERSION})")));
+        assert!(sql.contains("INSERT INTO ankh_settings (id) VALUES (1)"));
+    }
 }

@@ -3,7 +3,7 @@
 // Package: ankh-xtask
 // Publish: no
 // Binaries: ankh-xtask
-// Workspace dependencies: ankh-db
+// Workspace dependencies: none
 // Workspace dependents: none
 
 //! Shared developer-task building blocks for Ankh and leaf workspaces.
@@ -109,12 +109,6 @@ pub mod command {
 
     /// Ensure every binary in `names` is present on `PATH`.
     pub fn require_bins(names: &[&str]) -> XtaskResult;
-
-    /// Drive an async action that returns an error from a synchronous xtask
-    /// context.
-    pub fn run_async_result<T, E>(future: impl Future<Output = Result<T, E>>) -> XtaskResult<T>
-    where
-        E: 'static + Error;
 
     /// Run rustfmt using `rustfmt-nightly.toml` when the workspace provides it.
     pub fn run_rustfmt(workspace_root: &Path) -> XtaskResult;

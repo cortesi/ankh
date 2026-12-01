@@ -3,7 +3,7 @@
 // Package: ankh-db
 // Publish: crates.io
 // Workspace dependencies: ankh-constants, ankh-names, ankh-types
-// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web, ankh-xtask
+// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
 
 //! Canonical Ankh identity database schema and query layer.
 
