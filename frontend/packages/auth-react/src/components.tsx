@@ -105,7 +105,8 @@ export function LoginPage({
   dashboardPath = "/dashboard",
   forgotPasswordPath = "/forgot-password",
   frame = DefaultFrame,
-  resolveRedirect = defaultResolveRedirect(dashboardPath),
+  loginPath = "/login",
+  resolveRedirect = defaultResolveRedirect(dashboardPath, loginPath),
   signupPath = "/signup",
 }: SharedPageProps) {
   const { login, user } = useAuth();
@@ -116,8 +117,14 @@ export function LoginPage({
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  const destination = resolveSafeRedirect(
+    searchParams.get("redirect"),
+    resolveRedirect(location.state),
+    loginPath,
+  );
+
   if (user) {
-    return <Navigate replace to={resolveRedirect(location.state)} />;
+    return <Navigate replace to={destination} />;
   }
 
   return frame({
@@ -143,7 +150,7 @@ export function LoginPage({
             setError(null);
             try {
               await login(email, password);
-              navigate(searchParams.get("redirect") ?? resolveRedirect(location.state));
+              navigate(destination);
             } catch (caught) {
               setError(asMessage(caught));
             }
@@ -1052,13 +1059,31 @@ function EmptyRow({ children, colSpan }: { children: ReactNode; colSpan: number 
   );
 }
 
-function defaultResolveRedirect(fallback: string) {
+const REDIRECT_BASE_ORIGIN = "https://ankh.invalid";
+
+function isSafeRelativeRedirect(candidate: string, loginPath: string) {
+  if (!candidate.startsWith("/") || candidate.startsWith("//") || candidate.startsWith("/\\")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(candidate, REDIRECT_BASE_ORIGIN);
+    return parsed.origin === REDIRECT_BASE_ORIGIN && parsed.pathname !== loginPath;
+  } catch {
+    return false;
+  }
+}
+
+function resolveSafeRedirect(candidate: unknown, fallback: string, loginPath: string) {
+  if (typeof candidate === "string" && isSafeRelativeRedirect(candidate, loginPath)) {
+    return candidate;
+  }
+  return fallback;
+}
+
+function defaultResolveRedirect(fallback: string, loginPath: string) {
   return (state: unknown) => {
     if (state && typeof state === "object" && "from" in state) {
-      const from = (state as { from?: unknown }).from;
-      if (typeof from === "string" && from && from !== "/login") {
-        return from;
-      }
+      return resolveSafeRedirect((state as { from?: unknown }).from, fallback, loginPath);
     }
     return fallback;
   };

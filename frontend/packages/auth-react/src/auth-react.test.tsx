@@ -4,7 +4,7 @@ import { ApiError, createAnkhApi, createJsonRequest, type AnkhApi } from "./api"
 import type { DeviceSessionInfo, InviteInfo, MemberInfo, OrgInfo, UserInfo } from "@ankh/types";
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -393,6 +393,70 @@ describe("@ankh/auth-react", () => {
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
 
     expect(await screen.findByText("App route")).toBeInTheDocument();
+  });
+
+  it("follows safe relative ?redirect= targets and rejects unsafe or empty redirects", async () => {
+    function LocationProbe() {
+      const location = useLocation();
+      return <p data-testid="location">{`${location.pathname}${location.search}`}</p>;
+    }
+
+    async function submitLoginAt(
+      entry: string | { pathname: string; search?: string; state?: unknown },
+    ) {
+      cleanup();
+      const api = createMockApi();
+      render(
+        <MemoryRouter initialEntries={[entry]}>
+          <AuthProvider api={api}>
+            <Routes>
+              <Route element={<LoginPage dashboardPath="/app" />} path="/login" />
+              <Route element={<LocationProbe />} path="*" />
+            </Routes>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+      await screen.findByRole("heading", { name: "Sign in" });
+      fireEvent.change(screen.getByLabelText("Email or Username"), {
+        target: { value: "alice@example.com" },
+      });
+      fireEvent.change(screen.getByLabelText("Password"), {
+        target: { value: "password123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+      return (await screen.findByTestId("location")).textContent;
+    }
+
+    expect(
+      await submitLoginAt(`/login?redirect=${encodeURIComponent("/orgs/123?tab=members")}`),
+    ).toBe("/orgs/123?tab=members");
+
+    for (const unsafe of [
+      "https://evil.com",
+      "//evil.com",
+      "/\\evil.com",
+      "/\t/evil.com",
+      "",
+      "/login",
+      "/login?next=/app",
+    ]) {
+      expect(await submitLoginAt(`/login?redirect=${encodeURIComponent(unsafe)}`)).toBe("/app");
+    }
+
+    expect(
+      await submitLoginAt({
+        pathname: "/login",
+        search: "?redirect=https%3A%2F%2Fevil.com",
+        state: { from: "/settings" },
+      }),
+    ).toBe("/settings");
+
+    expect(
+      await submitLoginAt({
+        pathname: "/login",
+        state: { from: "//evil.com" },
+      }),
+    ).toBe("/app");
   });
 
   it("clears cached auth state after resetting a password", async () => {
