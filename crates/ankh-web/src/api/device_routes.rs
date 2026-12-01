@@ -1,7 +1,9 @@
 //! Device-session handlers for `/api/v1`.
 
-use ankh_db::Error as DbError;
-use ankh_types::{DeviceAuthorizationRequest, DeviceTokenRequest};
+use ankh_db::{Error as DbError, UserRef};
+use ankh_types::{
+    DeviceAuthorizationRequest, DeviceLoginRequest, DeviceLoginResponse, DeviceTokenRequest,
+};
 use axum::{
     Extension, Json,
     body::Body,
@@ -15,9 +17,8 @@ use axum::{
 
 use crate::{
     AnkhWebState, RequireActiveUser,
-    api::{ApiError, ApiResult},
+    api::{ApiResult, DeviceAuthError},
     auth::current_session_id,
-    errors,
     services::device_sessions,
 };
 
@@ -79,9 +80,15 @@ pub async fn authorize(
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    match db.is_user_waitlisted(session.email.as_str()).await {
-        Ok(false) => {}
-        Ok(true) => return ApiError::forbidden(errors::WAITLISTED).into_response(),
+    match db
+        .account_state(UserRef::Email(session.email.as_str()))
+        .await
+    {
+        Ok(account) => {
+            if let Some(inactive) = account.inactive_state() {
+                return DeviceAuthError::Inactive(inactive).into_response();
+            }
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     drop(db);
@@ -97,10 +104,18 @@ pub async fn token(
     Extension(state): Extension<AnkhWebState>,
     headers: HeaderMap,
     Json(request): Json<DeviceTokenRequest>,
-) -> ApiResult<Json<ankh_types::DeviceTokenResponse>> {
+) -> Result<Json<ankh_types::DeviceTokenResponse>, DeviceAuthError> {
     Ok(Json(
         device_sessions::exchange_device_token(&state, &headers, request).await?,
     ))
+}
+
+/// Sign a device in with an email address and a password.
+pub async fn login(
+    Extension(state): Extension<AnkhWebState>,
+    Json(request): Json<DeviceLoginRequest>,
+) -> Result<Json<DeviceLoginResponse>, DeviceAuthError> {
+    Ok(Json(device_sessions::device_login(&state, request).await?))
 }
 
 /// Build an HTTP redirect response with cache disabled.

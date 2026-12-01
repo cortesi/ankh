@@ -486,6 +486,44 @@ mod tests {
             )
             .await;
 
+            // Users: suspend by email, then reinstate by ID.
+            run_saved(
+                &config_path,
+                CommonCommand::Users {
+                    command: UsersCommand::Suspend {
+                        target: BOB.email.to_owned(),
+                    },
+                },
+            )
+            .await;
+            assert!(
+                fresh
+                    .get()
+                    .await?
+                    .get_user_by_email(BOB.email)
+                    .await?
+                    .state
+                    .is_suspended()
+            );
+            run_saved(
+                &config_path,
+                CommonCommand::Users {
+                    command: UsersCommand::Reinstate {
+                        target: bob_id.clone(),
+                    },
+                },
+            )
+            .await;
+            assert!(
+                !fresh
+                    .get()
+                    .await?
+                    .get_user_by_email(BOB.email)
+                    .await?
+                    .state
+                    .is_suspended()
+            );
+
             // Orgs: create, update, add member, set role, transfer, remove
             // member, delete.
             run_saved(

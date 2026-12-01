@@ -1,13 +1,13 @@
 //! HTTP client for the admin API.
 
 use ankh_types::admin::{
-    AddMemberRequest, AdminLoginRequest as LoginRequest, CreateOrgInviteRequest,
-    CreateOrgInviteResponse, CreateOrgRequest, InviteUserRequest, InviteUserResponse,
-    ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse, ListOrgsResponse,
-    ListSessionsResponse, ListSysadminsResponse, ListUsersResponse, LoginResponse, OrgDetail,
-    ReleaseUserRequest, ReleaseUserResponse, SetRoleRequest, SettingsResponse,
-    TransferOwnershipRequest, UpdateOrgRequest, UserDetail, WaitlistSettingsRequest,
-    WhoamiResponse,
+    AccountStateResponse, AddMemberRequest, AdminLoginRequest as LoginRequest,
+    CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest, InviteUserRequest,
+    InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
+    ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse,
+    LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse, SetRoleRequest,
+    SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail, UserTargetRequest,
+    WaitlistSettingsRequest, WhoamiResponse,
 };
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -242,6 +242,25 @@ impl AdminClient {
     pub async fn release_user(&self, request: &ReleaseUserRequest) -> Result<ReleaseUserResponse> {
         let req = self
             .request(Method::POST, "/admin/v1/users/release")
+            .json(request);
+        self.execute(req).await
+    }
+
+    /// POST /admin/v1/users/suspend
+    pub async fn suspend_user(&self, request: &UserTargetRequest) -> Result<AccountStateResponse> {
+        let req = self
+            .request(Method::POST, "/admin/v1/users/suspend")
+            .json(request);
+        self.execute(req).await
+    }
+
+    /// POST /admin/v1/users/reinstate
+    pub async fn reinstate_user(
+        &self,
+        request: &UserTargetRequest,
+    ) -> Result<AccountStateResponse> {
+        let req = self
+            .request(Method::POST, "/admin/v1/users/reinstate")
             .json(request);
         self.execute(req).await
     }

@@ -5,9 +5,10 @@
 use std::slice::from_ref;
 
 use ankh_types::admin::{
-    CreateOrgInviteResponse, DeviceSessionSummary, InviteAction, InviteUserResponse,
-    ListMembersResponse, OrgDetail, OrgInvite, OrgMember, OrgSummary, ReleaseUserResponse,
-    SessionSummary, SettingsResponse, SysadminSummary, UserDetail, UserSummary,
+    AccountStateResponse, CreateOrgInviteResponse, DeviceSessionSummary, InviteAction,
+    InviteUserResponse, ListMembersResponse, OrgDetail, OrgInvite, OrgMember, OrgSummary,
+    ReleaseUserResponse, SessionSummary, SettingsResponse, SysadminSummary, UserDetail,
+    UserSummary,
 };
 use chrono::{DateTime, Utc};
 use comfy_table::{Cell, Table};
@@ -216,6 +217,23 @@ impl RenderTable for SysadminSummary {
 impl RenderTable for ReleaseUserResponse {
     fn table(&self) -> Table {
         KvTable::new().row("Released", &self.email).into_table()
+    }
+}
+
+impl RenderTable for AccountStateResponse {
+    fn table(&self) -> Table {
+        KvTable::new()
+            .row("Email", &self.email)
+            .row("State", self.state.as_str())
+            .row(
+                "Revoked web sessions",
+                self.revoked_web_sessions.to_string(),
+            )
+            .row(
+                "Revoked device sessions",
+                self.revoked_device_sessions.to_string(),
+            )
+            .into_table()
     }
 }
 

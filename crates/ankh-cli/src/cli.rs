@@ -7,7 +7,7 @@ use std::{
 
 use ankh_types::admin::{
     AddMemberRequest, CreateOrgInviteRequest, CreateOrgRequest, ReleaseUserRequest, SetRoleRequest,
-    TransferOwnershipRequest, UpdateOrgRequest,
+    TransferOwnershipRequest, UpdateOrgRequest, UserTargetRequest,
 };
 use clap::{Args, Subcommand};
 
@@ -275,6 +275,16 @@ pub enum UsersCommand {
         /// User email.
         email: String,
     },
+    /// Suspend a user, and revoke each web and device session of the user.
+    Suspend {
+        /// User email or ID.
+        target: String,
+    },
+    /// Reinstate a suspended user. Revoked sessions stay revoked.
+    Reinstate {
+        /// User email or ID.
+        target: String,
+    },
 }
 
 /// Session management commands.
@@ -524,6 +534,18 @@ async fn run_users(runtime: &CommonRuntime, command: UsersCommand) -> Result<()>
         UsersCommand::Remove { id, yes } => cmd_users_remove(runtime, &id, yes).await,
         UsersCommand::Release { target } => cmd_users_release(runtime, &target).await,
         UsersCommand::Invite { email } => cmd_users_invite(runtime, &email).await,
+        UsersCommand::Suspend { target } => {
+            let client = get_client(runtime)?;
+            let response = client.suspend_user(&user_target(&target)).await?;
+            response.render(runtime.format);
+            Ok(())
+        }
+        UsersCommand::Reinstate { target } => {
+            let client = get_client(runtime)?;
+            let response = client.reinstate_user(&user_target(&target)).await?;
+            response.render(runtime.format);
+            Ok(())
+        }
     }
 }
 
@@ -778,22 +800,28 @@ async fn cmd_users_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool)
     Ok(())
 }
 
+/// Build a user target from an email address or a user ID.
+fn user_target(target: &str) -> UserTargetRequest {
+    if target.contains('@') {
+        UserTargetRequest {
+            id: None,
+            email: Some(target.to_owned()),
+        }
+    } else {
+        UserTargetRequest {
+            id: Some(target.to_owned()),
+            email: None,
+        }
+    }
+}
+
 /// Run the users release command.
 async fn cmd_users_release(runtime: &CommonRuntime, target: &str) -> Result<()> {
     let client = get_client(runtime)?;
-    let request = if target.contains('@') {
-        ReleaseUserRequest {
-            id: None,
-            email: Some(target.to_string()),
-        }
-    } else {
-        ReleaseUserRequest {
-            id: Some(target.to_string()),
-            email: None,
-        }
-    };
-
-    let response = client.release_user(&request).await?;
+    let UserTargetRequest { id, email } = user_target(target);
+    let response = client
+        .release_user(&ReleaseUserRequest { id, email })
+        .await?;
 
     response.render(runtime.format);
 

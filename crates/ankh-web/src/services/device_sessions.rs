@@ -6,10 +6,14 @@ use ankh_constants::{
     DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE, DEVICE_AUTH_GRANT_TTL, DEVICE_NAME_MAX_LEN,
     DEVICE_SESSION_TTL,
 };
-use ankh_db::{DeviceAuthGrantRequest, DeviceSession, Error as DbError, Session};
+use ankh_db::{
+    AnkhDb, CreatedDeviceSession, DeviceAuthGrantRequest, DeviceSession, Error as DbError, Session,
+    UserRef,
+};
 use ankh_types::{
     CreateDeviceSessionResponse, DeviceAuthorizationRequest, DeviceAuthorizationResponse,
-    DevicePlatform, DeviceSessionId, DeviceSessionInfo, DeviceTokenRequest, DeviceTokenResponse,
+    DeviceLoginAccount, DeviceLoginRequest, DeviceLoginResponse, DevicePlatform, DeviceSessionId,
+    DeviceSessionInfo, DeviceTokenRequest, DeviceTokenResponse, UserId,
 };
 use axum::http::HeaderMap;
 use chrono::Utc;
@@ -17,10 +21,11 @@ use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use url::Url;
 
 use crate::{
-    api::{ApiError, ApiResult},
-    auth::bad_request,
+    api::{ApiError, ApiResult, DeviceAuthError},
+    auth::{bad_request, enforce_login_rate_limit},
     errors,
     hooks::DeviceSessionsRevoked,
+    services::auth::{normalize_email, validate_email},
     state::AnkhWebState,
 };
 
@@ -259,11 +264,13 @@ pub async fn authorize_device(
 }
 
 /// Exchange a device authorization code for a bearer session.
+///
+/// The account must still be active when the device exchanges the code.
 pub async fn exchange_device_token(
     state: &AnkhWebState,
     headers: &HeaderMap,
     request: DeviceTokenRequest,
-) -> ApiResult<DeviceTokenResponse> {
+) -> Result<DeviceTokenResponse, DeviceAuthError> {
     let ip = extract_client_ip(headers);
     enforce_exchange_rate_limit(ip.as_str())?;
 
@@ -288,20 +295,21 @@ pub async fn exchange_device_token(
             _ => ApiError::internal(err.to_string()),
         })?;
 
-    let created = db
-        .create_device_session(
-            grant.user_id,
-            grant.device_name.as_str(),
-            &grant.platform,
-            DEVICE_SESSION_TTL,
-        )
+    let account = db
+        .account_state(UserRef::Id(grant.user_id))
         .await
-        .map_err(|err| match err {
-            DbError::DeviceSessionLimitReached(_) => {
-                ApiError::bad_request("device session limit reached")
-            }
-            _ => ApiError::internal(err.to_string()),
-        })?;
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if let Some(inactive) = account.inactive_state() {
+        return Err(DeviceAuthError::Inactive(inactive));
+    }
+
+    let created = create_session_for_device(
+        &db,
+        grant.user_id,
+        grant.device_name.as_str(),
+        &grant.platform,
+    )
+    .await?;
 
     Ok(DeviceTokenResponse {
         token: created.token,
@@ -309,6 +317,73 @@ pub async fn exchange_device_token(
         platform: created.session.platform,
         expires_at: created.session.expires_at,
     })
+}
+
+/// Sign a device in with an email address and a password.
+///
+/// The route checks the password before it reveals the account state, and
+/// answers an unknown email and a wrong password alike. It shares the rate
+/// limits of the web login.
+pub async fn device_login(
+    state: &AnkhWebState,
+    request: DeviceLoginRequest,
+) -> Result<DeviceLoginResponse, DeviceAuthError> {
+    let email = normalize_email(request.email.as_str());
+    validate_email(email.as_str()).map_err(bad_request)?;
+    let device_name = validate_device_name(request.device_name.as_str())?;
+    enforce_login_rate_limit(email.as_str())?;
+
+    let db = state
+        .db_pool()
+        .get()
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let user = db
+        .verify_credentials(email.as_str(), request.password.as_str())
+        .await
+        .map_err(|err| match err {
+            DbError::InvalidCredentials => ApiError::unauthorized(errors::INVALID_CREDENTIALS),
+            _ => ApiError::internal(err.to_string()),
+        })?;
+    if let Some(inactive) = user.state.inactive_state() {
+        return Err(DeviceAuthError::Inactive(inactive));
+    }
+
+    let created = create_session_for_device(&db, user.id, device_name, &request.platform).await?;
+    Ok(DeviceLoginResponse {
+        token: created.token,
+        session_id: created.session.id.to_string(),
+        account: DeviceLoginAccount { email: user.email },
+    })
+}
+
+/// Create a device session with the default TTL for a device sign-in.
+async fn create_session_for_device(
+    db: &AnkhDb,
+    user_id: UserId,
+    device_name: &str,
+    platform: &DevicePlatform,
+) -> ApiResult<CreatedDeviceSession> {
+    db.create_device_session(user_id, device_name, platform, DEVICE_SESSION_TTL)
+        .await
+        .map_err(|err| match err {
+            DbError::DeviceSessionLimitReached(_) => {
+                ApiError::bad_request("device session limit reached")
+            }
+            _ => ApiError::internal(err.to_string()),
+        })
+}
+
+/// Validate a device name, and return it without surrounding whitespace.
+fn validate_device_name(device_name: &str) -> ApiResult<&str> {
+    let device_name = device_name.trim();
+    if device_name.is_empty() {
+        return Err(ApiError::bad_request("missing device_name"));
+    }
+    if device_name.len() > DEVICE_NAME_MAX_LEN {
+        return Err(ApiError::bad_request("device_name too long"));
+    }
+    Ok(device_name)
 }
 
 /// Validate and normalize a device authorization request.
@@ -319,13 +394,7 @@ fn validate_authorization_request(request: &DeviceAuthorizationRequest) -> ApiRe
     if request.state.trim().is_empty() {
         return Err(ApiError::bad_request("missing state"));
     }
-    let device_name = request.device_name.trim();
-    if device_name.is_empty() {
-        return Err(ApiError::bad_request("missing device_name"));
-    }
-    if device_name.len() > DEVICE_NAME_MAX_LEN {
-        return Err(ApiError::bad_request("device_name too long"));
-    }
+    validate_device_name(request.device_name.as_str())?;
     Ok(())
 }
 

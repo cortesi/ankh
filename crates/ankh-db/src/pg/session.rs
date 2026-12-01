@@ -5,8 +5,8 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
-    AnkhDb, Error, ParsedCursor, Result, Session, SessionId, SessionStatus, SessionSummary, UserId,
-    hash_secret, make_cursor, verify_password,
+    AnkhDb, Error, ParsedCursor, Result, Session, SessionId, SessionStatus, SessionSummary,
+    UserDetail, UserId, hash_secret, make_cursor, verify_password,
 };
 
 /// Authenticates a user and returns a newly created session identifier.
@@ -19,25 +19,30 @@ pub async fn signin(
     password: &str,
     ttl: Duration,
 ) -> Result<String> {
-    // Determine if identifier is email or username
-    let (email, password_hash): (String, String) = if identifier.contains('@') {
-        // Treat as email
-        let row = db
-            .client
+    let user = verify_credentials(db, identifier, password).await?;
+    create_session(db, user.email.as_str(), ttl).await
+}
+
+/// Checks a password and returns the user, without creating a session.
+///
+/// The `identifier` is an email address when it contains `@`, else a
+/// username. An unknown identifier and a wrong password both return
+/// [`Error::InvalidCredentials`].
+pub async fn verify_credentials(
+    db: &AnkhDb,
+    identifier: &str,
+    password: &str,
+) -> Result<UserDetail> {
+    let row = if identifier.contains('@') {
+        db.client
             .query_opt(
                 "SELECT email, password_hash FROM users WHERE email = $1",
                 &[&identifier],
             )
-            .await?;
-        match row {
-            Some(row) => (row.get(0), row.get(1)),
-            None => return Err(Error::InvalidCredentials),
-        }
+            .await?
     } else {
-        // Treat as username - look up via namespace
         let normalized = identifier.to_lowercase();
-        let row = db
-            .client
+        db.client
             .query_opt(
                 "SELECT u.email, u.password_hash
              FROM users u
@@ -45,19 +50,23 @@ pub async fn signin(
              WHERE n.name = $1",
                 &[&normalized],
             )
-            .await?;
-        match row {
-            Some(row) => (row.get(0), row.get(1)),
-            None => return Err(Error::InvalidCredentials),
-        }
+            .await?
     };
+    let Some(row) = row else {
+        return Err(Error::InvalidCredentials);
+    };
+    let email: String = row.get(0);
+    let password_hash: String = row.get(1);
 
     verify_password(password, &password_hash)?;
+    db.get_user_by_email(email.as_str()).await
+}
 
+/// Creates a web session for an existing user and returns its token.
+pub async fn create_session(db: &AnkhDb, email: &str, ttl: Duration) -> Result<String> {
     let session_id = Uuid::new_v4().to_string();
     delete_expired_sessions(db).await?;
-    db.insert_session_for_user(&session_id, &email, ttl).await?;
-
+    db.insert_session_for_user(&session_id, email, ttl).await?;
     Ok(session_id)
 }
 
@@ -81,7 +90,8 @@ pub async fn get_session(db: &AnkhDb, session_id: &str) -> Result<Session> {
             "SELECT email, created_at, touched_at, expires_at
          FROM sessions
          WHERE token_hash = $1
-           AND expires_at > CURRENT_TIMESTAMP",
+           AND expires_at > CURRENT_TIMESTAMP
+           AND revoked_at IS NULL",
             &[&session_hash],
         )
         .await?;
@@ -108,6 +118,7 @@ pub async fn touch_session(db: &AnkhDb, session_id: &str) -> Result<Session> {
          SET touched_at = CURRENT_TIMESTAMP
          WHERE token_hash = $1
            AND expires_at > CURRENT_TIMESTAMP
+           AND revoked_at IS NULL
          RETURNING email, created_at, touched_at, expires_at",
             &[&session_hash],
         )
@@ -141,6 +152,7 @@ pub async fn touch_session_if_stale(
              SET touched_at = CURRENT_TIMESTAMP
              WHERE token_hash = $1
                AND expires_at > CURRENT_TIMESTAMP
+               AND revoked_at IS NULL
              RETURNING email, created_at, touched_at, expires_at",
                 &[&session_hash],
             )
@@ -160,6 +172,7 @@ pub async fn touch_session_if_stale(
              SET touched_at = CURRENT_TIMESTAMP
              WHERE token_hash = $1
                AND expires_at > CURRENT_TIMESTAMP
+               AND revoked_at IS NULL
                AND touched_at < (CURRENT_TIMESTAMP - ($2::BIGINT * INTERVAL '1 second'))
              RETURNING email, created_at, touched_at, expires_at
          )
@@ -170,6 +183,7 @@ pub async fn touch_session_if_stale(
          FROM sessions
          WHERE token_hash = $1
            AND expires_at > CURRENT_TIMESTAMP
+           AND revoked_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM updated)",
             &[&session_hash, &stale_seconds],
         )

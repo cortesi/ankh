@@ -6,7 +6,7 @@ use ankh_constants::{
     DEFAULT_SESSION_TTL, EMAIL_VERIFICATION_TTL, MIN_PASSWORD_LEN, PASSWORD_RESET_TTL,
     VERIFICATION_RESEND_COOLDOWN,
 };
-use ankh_db::{Error as DbError, OrgInvite, Session, TokenKind};
+use ankh_db::{Error as DbError, OrgInvite, Session, TokenKind, UserDetail};
 use ankh_mail::template;
 use ankh_types::UserInfo;
 
@@ -209,12 +209,11 @@ pub async fn login(
     email: String,
     password: String,
 ) -> ApiResult<AuthSuccess> {
-    // Normalize the identifier once so that rate limiting, sign-in, and the
-    // user lookup all key off the same value. An email is lowercased and
-    // validated; a username is lowercased to match the stored namespace name.
+    // Normalize the identifier once so that rate limiting and sign-in key off
+    // the same value. An email is lowercased and validated; a username is
+    // lowercased to match the stored namespace name.
     let identifier = email.trim().to_string();
-    let input_is_email = identifier.contains('@');
-    let identifier = if input_is_email {
+    let identifier = if identifier.contains('@') {
         let normalized = normalize_email(identifier.as_str());
         validate_email(normalized.as_str()).map_err(bad_request)?;
         normalized
@@ -228,40 +227,35 @@ pub async fn login(
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let session_id = db
-        .signin(identifier.as_str(), password.as_str(), DEFAULT_SESSION_TTL)
+    let user = db
+        .verify_credentials(identifier.as_str(), password.as_str())
         .await
         .map_err(|err| match err {
             DbError::InvalidCredentials => ApiError::unauthorized(errors::INVALID_CREDENTIALS),
             _ => ApiError::internal(err.to_string()),
         })?;
-    let user = if input_is_email {
-        db.get_user_by_email(identifier.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?
-    } else {
-        db.get_user_by_name(identifier.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?
-    };
-    let email_verified = db
-        .is_email_verified(user.email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let waitlisted = db
-        .is_user_waitlisted(user.email.as_str())
+    if user.state.is_suspended() {
+        return Err(ApiError::forbidden(errors::SUSPENDED));
+    }
+    let session_id = db
+        .create_session(user.email.as_str(), DEFAULT_SESSION_TTL)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
     Ok(AuthSuccess {
         session_id,
-        user: UserInfo {
-            username: user.username,
-            email: user.email,
-            email_verified,
-            waitlisted,
-        },
+        user: user_info(user),
     })
+}
+
+/// Build the public user info of a user.
+fn user_info(user: UserDetail) -> UserInfo {
+    UserInfo {
+        username: user.username,
+        email: user.email,
+        email_verified: user.state.verified_at().is_some(),
+        waitlisted: user.state.is_waitlisted(),
+    }
 }
 
 /// Clear the current session and revoke the server-side state.
@@ -290,31 +284,17 @@ pub async fn get_current_user(
         return Ok(None);
     };
 
-    let email = session.email.clone();
     let db = state
         .db_pool()
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let email_verified = db
-        .is_email_verified(email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let waitlisted = db
-        .is_user_waitlisted(email.as_str())
+        .get_user_by_email(session.email.as_str())
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    Ok(Some(UserInfo {
-        username: user.username,
-        email: session.email,
-        email_verified,
-        waitlisted,
-    }))
+    Ok(Some(user_info(user)))
 }
 
 /// Return whether waitlist mode is enabled.

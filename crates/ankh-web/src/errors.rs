@@ -26,6 +26,11 @@ pub const RESEND_TOO_SOON: &str = "Please wait before requesting another email";
 pub const UNAUTHORIZED: &str = "Please log in";
 /// Error shown when a waitlisted user attempts to use the product.
 pub const WAITLISTED: &str = "You're on the waitlist. We'll email you when your account is ready.";
+/// Error shown when an unverified account signs in to a device.
+pub const UNVERIFIED: &str =
+    "Confirm your email address first. Open the link in the email that we sent you.";
+/// Error shown when a suspended account signs in or uses the product.
+pub const SUSPENDED: &str = "This account is suspended.";
 /// Message of every 500 response. The cause goes to the server log instead, so
 /// database and storage errors do not reach the client.
 pub const INTERNAL_ERROR: &str = "Internal server error";
@@ -57,3 +62,13 @@ pub const INVITE_EMAIL_MISMATCH: &str = "This invite was sent to a different ema
 pub const PERSONAL_ORG_NO_MEMBERS: &str = "Personal organizations cannot have additional members";
 /// Error shown for invalid device session ID format.
 pub const INVALID_DEVICE_SESSION_ID: &str = "Invalid device session ID";
+
+/// Return the message for an account that cannot sign in to a device.
+#[must_use]
+pub fn inactive_message(state: ankh_types::InactiveState) -> &'static str {
+    match state {
+        ankh_types::InactiveState::Unverified => UNVERIFIED,
+        ankh_types::InactiveState::Waitlisted => WAITLISTED,
+        ankh_types::InactiveState::Suspended => SUSPENDED,
+    }
+}

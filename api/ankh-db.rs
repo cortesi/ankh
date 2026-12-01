@@ -9,20 +9,253 @@
 
 use std::{
     fmt::{Debug, Display},
+    hash::Hash,
     time::Duration,
 };
 
 use ankh_names::NamePolicy;
+use ankh_types::InactiveState;
 pub use ankh_types::{
-    DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId, NamespaceKind, OrgId,
-    OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
+    AccountStateKind, DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId,
+    NamespaceKind, OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
 };
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 use tokio_postgres::Client;
 use uuid::Uuid;
 /// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 1;
+pub const ANKH_SCHEMA_VERSION: i32 = 2;
+
+/// Result of one applied account event.
+#[derive(
+    Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
+)]
+pub struct AccountChange {
+    /// User whose state changed.
+    pub user_id: UserId,
+    /// User email address.
+    pub email: String,
+    /// State before the event.
+    pub before: AccountState,
+    /// State after the event. It equals `before` when the event changed
+    /// nothing.
+    pub after: AccountState,
+}
+
+/// Storage form of an [`AccountState`]: the `users` columns that hold it.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub struct AccountColumns {
+    /// `account_state`.
+    pub state: AccountStateKind,
+    /// `verified_at`.
+    pub verified_at: Option<DateTime<Utc>>,
+    /// `suspended_at`.
+    pub suspended_at: Option<DateTime<Utc>>,
+    /// `suspended_from`.
+    pub suspended_from: Option<AccountStateKind>,
+}
+
+/// Errors returned by the account state operations of [`crate::AnkhDb`].
+///
+/// A refusal of the state machine is separate from a database failure, so a
+/// caller can map each refusal to its own response.
+#[derive(
+    Debug,
+    Display,
+    std::error::Error,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum AccountError {
+    /// The state machine refused the event. The stored state is unchanged.
+    #[error(transparent)]
+    Refused(AccountTransitionError),
+    /// The database operation failed.
+    #[error(transparent)]
+    Db(Error),
+}
+
+impl From<AccountTransitionError> for AccountError {}
+
+impl From<Error> for AccountError {}
+
+/// Event that changes an account state.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum AccountEvent {
+    /// The person confirmed the email address.
+    Verify {
+        /// When the address was confirmed.
+        at: DateTime<Utc>,
+    },
+    /// The owner released the account from the waitlist.
+    Release,
+    /// The owner put the account back on the waitlist.
+    Hold,
+    /// The owner suspended the account.
+    Suspend {
+        /// When the owner suspended the account.
+        at: DateTime<Utc>,
+    },
+    /// The owner reinstated a suspended account.
+    Reinstate,
+}
+
+impl AccountEvent {
+    /// Return the kind of this event.
+    #[must_use]
+    pub fn kind(self) -> AccountEventKind;
+}
+
+/// Kind of an [`AccountEvent`], without its data.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum AccountEventKind {
+    /// [`AccountEvent::Verify`].
+    Verify,
+    /// [`AccountEvent::Release`].
+    Release,
+    /// [`AccountEvent::Hold`].
+    Hold,
+    /// [`AccountEvent::Suspend`].
+    Suspend,
+    /// [`AccountEvent::Reinstate`].
+    Reinstate,
+}
+
+/// State of an account.
+///
+/// States: [`Standing`] for an account that is not suspended, and `Suspended`
+/// for an account that the owner suspended.
+///
+/// Invariants: a suspension cannot nest, because `prior` is a [`Standing`].
+/// A verified state always carries its verification time. Only
+/// `Standing(Standing::Active { .. })` is active.
+///
+/// Owner of completion: the database method that applies an event owns the
+/// whole change. It locks the user row, folds the row into a state, applies
+/// [`transition`], and writes the result in one transaction. A suspension
+/// also revokes the sessions of the user in that transaction.
+///
+/// Lock order: the `users` row first, then the `sessions` and
+/// `device_sessions` rows of that user.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum AccountState {
+    /// The account is not suspended.
+    Standing(Standing),
+    /// The owner suspended the account.
+    Suspended {
+        /// When the owner suspended the account.
+        suspended_at: DateTime<Utc>,
+        /// Standing that a reinstatement restores.
+        prior: Standing,
+    },
+}
+
+impl AccountState {
+    /// Return the storage form of this state.
+    #[must_use]
+    pub fn columns(self) -> AccountColumns;
+
+    /// Fold the stored `users` columns into a state.
+    ///
+    /// This is the only reader of the stored account columns. It refuses a
+    /// name that it does not know and a column set that no state produces,
+    /// with [`Error::InvalidWaitlistStatus`].
+    pub fn from_columns(
+        state: &str,
+        verified_at: Option<DateTime<Utc>>,
+        suspended_at: Option<DateTime<Utc>>,
+        suspended_from: Option<&str>,
+    ) -> crate::Result<Self>;
+
+    /// Return why the account cannot sign in to a device, or `None` when it
+    /// is active.
+    ///
+    /// A suspension comes first. The waitlist comes before verification,
+    /// because a waitlisted signup gets no verification mail.
+    #[must_use]
+    pub fn inactive_state(self) -> Option<InactiveState>;
+
+    /// Return whether the owner suspended the account.
+    #[must_use]
+    pub fn is_suspended(self) -> bool;
+
+    /// Return whether the account is on the waitlist.
+    #[must_use]
+    pub fn is_waitlisted(self) -> bool;
+
+    /// Return the stable state name.
+    #[must_use]
+    pub fn kind(self) -> AccountStateKind;
+
+    /// A new account: unverified, and on the waitlist when `waitlisted`.
+    #[must_use]
+    pub fn new_signup(waitlisted: bool) -> Self;
+
+    /// Return the standing apart from a suspension.
+    #[must_use]
+    pub fn standing(self) -> Standing;
+
+    /// Return when the email address was verified, if it was.
+    #[must_use]
+    pub fn verified_at(self) -> Option<DateTime<Utc>>;
+}
+
+/// Refusal of an account event. A refusal leaves the state unchanged.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Display,
+    Eq,
+    PartialEq,
+    std::error::Error,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum AccountTransitionError {
+    /// The account is already suspended.
+    #[error("account is already suspended")]
+    AlreadySuspended,
+    /// The account is not suspended, so it cannot be reinstated.
+    #[error("account is not suspended")]
+    NotSuspended,
+    /// The account is suspended, so the owner must reinstate it first.
+    #[error("account is suspended")]
+    Suspended,
+}
 
 /// Concrete Postgres-backed Ankh identity database handle.
 #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -31,6 +264,9 @@ pub struct AnkhDb {/* private fields */}
 impl AnkhDb {
     /// Accept an organization invite.
     pub async fn accept_org_invite(&self, token: &str, user_id: UserId) -> crate::Result<()>;
+
+    /// Return the account state of a user.
+    pub async fn account_state(&self, user: UserRef<'_>) -> crate::Result<AccountState>;
 
     /// Add an organization member.
     pub async fn add_org_member(
@@ -59,6 +295,17 @@ impl AnkhDb {
         email: &str,
         password: &str,
     ) -> crate::Result<()>;
+
+    /// Apply one event of the account state machine to a user.
+    ///
+    /// A refusal is [`AccountError::Refused`] and leaves the state unchanged.
+    /// Use [`Self::suspend_user`] for a suspension, because it also revokes
+    /// the sessions of the user.
+    pub async fn apply_account_event(
+        &self,
+        user: UserRef<'_>,
+        event: AccountEvent,
+    ) -> Result<AccountChange, AccountError>;
 
     /// Apply the canonical Ankh identity schema to this database.
     pub async fn apply_schema(&self) -> crate::Result<()>;
@@ -146,6 +393,9 @@ impl AnkhDb {
         display_name: Option<&str>,
         created_by: UserId,
     ) -> crate::Result<OrgId>;
+
+    /// Create a web session for an existing user, and return its token.
+    pub async fn create_session(&self, email: &str, ttl: Duration) -> crate::Result<String>;
 
     /// Create a one-time identity token.
     pub async fn create_token(
@@ -374,6 +624,14 @@ impl AnkhDb {
         ttl: Duration,
     ) -> crate::Result<String>;
 
+    /// Suspend a user, delete each web session, and revoke each device
+    /// session of the user, in one transaction.
+    pub async fn suspend_user(
+        &mut self,
+        user: UserRef<'_>,
+        at: DateTime<Utc>,
+    ) -> Result<Suspension, AccountError>;
+
     /// Sign in a sysadmin.
     pub async fn sysadmin_login(
         &self,
@@ -402,11 +660,26 @@ impl AnkhDb {
     /// Update an organization.
     pub async fn update_org(&self, id: OrgId, display_name: Option<&str>) -> crate::Result<()>;
 
-    /// Validate a device session bearer token.
+    /// Validate a device session bearer token, and extend its life.
+    ///
+    /// A valid use sets `last_used_at` to now and `expires_at` to now plus
+    /// [`ankh_constants::DEVICE_SESSION_TTL`]. A session of a suspended user
+    /// is refused as revoked.
     pub async fn validate_device_session(&self, token: &str) -> crate::Result<DeviceSession>;
 
     /// Validate a sysadmin bearer token.
     pub async fn validate_sysadmin_token(&self, token: &str) -> crate::Result<SysadminInfo>;
+
+    /// Check a password, and return the user without a session.
+    ///
+    /// The `identifier` is an email address when it contains `@`, else a
+    /// username. An unknown identifier and a wrong password both return
+    /// [`Error::InvalidCredentials`].
+    pub async fn verify_credentials(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> crate::Result<UserDetail>;
 
     /// Read the newest applied Ankh schema version.
     pub async fn version(&self) -> crate::Result<Option<i32>>;
@@ -608,8 +881,9 @@ pub enum Error {
     /// Password hashing failed.
     #[error("password hashing failed: {0}")]
     PasswordHash(password_hash::error::Error),
-    /// Stored waitlist status is not recognized.
-    #[error("invalid waitlist status: {0}")]
+    /// Stored account state columns are not recognized, or no account state
+    /// produces them.
+    #[error("invalid account state: {0}")]
     InvalidWaitlistStatus(String),
     /// No schema version has been recorded yet.
     #[error("schema version not set")]
@@ -941,6 +1215,68 @@ pub struct SessionSummary {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
+/// State of an account apart from a suspension.
+///
+/// Email verification and the waitlist are two independent holds before an
+/// account becomes active. Each variant carries the data that it needs, so a
+/// verified state always has its verification time.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum Standing {
+    /// The email address is not verified, and the account is released.
+    Unverified,
+    /// The email address is not verified, and the account is on the waitlist.
+    UnverifiedWaitlisted,
+    /// The email address is verified, and the account is on the waitlist.
+    VerifiedWaitlisted {
+        /// When the email address was verified.
+        verified_at: DateTime<Utc>,
+    },
+    /// The email address is verified, and the account is released.
+    Active {
+        /// When the email address was verified.
+        verified_at: DateTime<Utc>,
+    },
+}
+
+impl Standing {
+    /// Return whether the account is on the waitlist.
+    #[must_use]
+    pub fn is_waitlisted(self) -> bool;
+
+    /// Return the stable state name of this standing.
+    #[must_use]
+    pub fn kind(self) -> AccountStateKind;
+
+    /// Return when the email address was verified, if it was.
+    #[must_use]
+    pub fn verified_at(self) -> Option<DateTime<Utc>>;
+}
+
+/// Result of a suspension.
+#[derive(
+    Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
+)]
+pub struct Suspension {
+    /// Suspended user.
+    pub user_id: UserId,
+    /// User email address.
+    pub email: String,
+    /// State after the suspension.
+    pub state: AccountState,
+    /// Number of web sessions that the suspension deleted.
+    pub web_sessions_revoked: u64,
+    /// Device sessions that the suspension revoked.
+    pub device_session_ids: Vec<DeviceSessionId>,
+}
+
 /// Sysadmin account metadata.
 #[derive(
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
@@ -998,8 +1334,19 @@ pub struct UserDetail {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountState,
     /// Most recent session activity, if any sessions exist.
     pub last_session_at: Option<DateTime<Utc>>,
+}
+
+/// Selector for the user that an account operation changes.
+#[derive(Clone, Copy, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum UserRef<'a> {
+    /// Select by email address.
+    Email(&'a str),
+    /// Select by user ID.
+    Id(UserId),
 }
 
 /// Summary user information for listing.
@@ -1019,6 +1366,8 @@ pub struct UserSummary {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountState,
 }
 
 /// Create a database pool for the provided connection string.
@@ -1054,6 +1403,16 @@ pub fn make_cursor(time: &DateTime<Utc>, id: &Uuid) -> String;
 /// does not pollute the rendered documentation.
 #[must_use]
 pub fn schema_sql() -> &'static str;
+
+/// Apply one event to an account state.
+///
+/// A verification of a verified account, a release of a released account, and
+/// a hold of a waitlisted account change nothing and succeed. A verification
+/// of a suspended account updates the standing that a reinstatement restores.
+pub fn transition(
+    state: AccountState,
+    event: AccountEvent,
+) -> Result<AccountState, AccountTransitionError>;
 
 pub mod test_support {
     //! Test database helpers for Ankh integration tests.

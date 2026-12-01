@@ -4,6 +4,8 @@ use std::result;
 
 use argon2::password_hash;
 
+use crate::AccountTransitionError;
+
 /// Result type for Ankh database operations.
 pub type Result<T> = result::Result<T, Error>;
 
@@ -22,8 +24,9 @@ pub enum Error {
     /// Password hashing failed.
     #[error("password hashing failed: {0}")]
     PasswordHash(#[from] password_hash::Error),
-    /// Stored waitlist status is not recognized.
-    #[error("invalid waitlist status: {0}")]
+    /// Stored account state columns are not recognized, or no account state
+    /// produces them.
+    #[error("invalid account state: {0}")]
     InvalidWaitlistStatus(String),
     /// No schema version has been recorded yet.
     #[error("schema version not set")]
@@ -153,4 +156,18 @@ pub enum Error {
     /// Postgres returned an error.
     #[error("postgres error: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+}
+
+/// Errors returned by the account state operations of [`crate::AnkhDb`].
+///
+/// A refusal of the state machine is separate from a database failure, so a
+/// caller can map each refusal to its own response.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    /// The state machine refused the event. The stored state is unchanged.
+    #[error(transparent)]
+    Refused(#[from] AccountTransitionError),
+    /// The database operation failed.
+    #[error(transparent)]
+    Db(#[from] Error),
 }

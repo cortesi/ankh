@@ -16,11 +16,12 @@ use std::{
 };
 
 use ankh_types::admin::{
-    AddMemberRequest, CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest,
-    InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
-    ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse,
-    LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse, SetRoleRequest,
-    SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail, WhoamiResponse,
+    AccountStateResponse, AddMemberRequest, CreateOrgInviteRequest, CreateOrgInviteResponse,
+    CreateOrgRequest, InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse,
+    ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse,
+    ListUsersResponse, LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse,
+    SetRoleRequest, SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail,
+    UserTargetRequest, WhoamiResponse,
 };
 use chrono::{DateTime, Utc};
 use clap_builder::derive::{Args, FromArgMatches, Subcommand, ValueEnum};
@@ -124,6 +125,12 @@ impl AdminClient {
     /// Create a new admin client.
     pub fn new(base_url: impl Into<String>) -> Self;
 
+    /// POST /admin/v1/users/reinstate
+    pub async fn reinstate_user(
+        &self,
+        request: &UserTargetRequest,
+    ) -> crate::Result<AccountStateResponse>;
+
     /// POST /admin/v1/users/release
     pub async fn release_user(
         &self,
@@ -152,6 +159,12 @@ impl AdminClient {
 
     /// POST /admin/v1/settings/waitlist
     pub async fn set_waitlist_enabled(&self, enabled: bool) -> crate::Result<SettingsResponse>;
+
+    /// POST /admin/v1/users/suspend
+    pub async fn suspend_user(
+        &self,
+        request: &UserTargetRequest,
+    ) -> crate::Result<AccountStateResponse>;
 
     /// POST /admin/v1/orgs/:id/transfer
     pub async fn transfer_org_ownership(
@@ -818,6 +831,16 @@ pub enum UsersCommand {
     Invite {
         /// User email.
         email: String,
+    },
+    /// Suspend a user, and revoke each web and device session of the user.
+    Suspend {
+        /// User email or ID.
+        target: String,
+    },
+    /// Reinstate a suspended user. Revoked sessions stay revoked.
+    Reinstate {
+        /// User email or ID.
+        target: String,
     },
 }
 

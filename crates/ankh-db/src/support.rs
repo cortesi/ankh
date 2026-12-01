@@ -11,11 +11,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
 
-/// Database value for an active user.
-const WAITLIST_STATUS_ACTIVE: &str = "active";
-/// Database value for a waitlisted user.
-const WAITLIST_STATUS_WAITLISTED: &str = "waitlisted";
-
 /// Parsed pagination cursor for list queries.
 pub struct ParsedCursor {
     /// Timestamp component of the cursor.
@@ -43,25 +38,6 @@ pub fn make_cursor(time: &DateTime<Utc>, id: &uuid::Uuid) -> String {
         time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         id
     )
-}
-
-/// Convert a database waitlist status string into a boolean.
-pub fn waitlist_status_from_db(value: &str) -> Result<bool> {
-    match value {
-        WAITLIST_STATUS_ACTIVE => Ok(false),
-        WAITLIST_STATUS_WAITLISTED => Ok(true),
-        other => Err(Error::InvalidWaitlistStatus(other.to_owned())),
-    }
-}
-
-/// Convert a waitlisted flag into the database string representation.
-#[must_use]
-pub fn waitlist_status_to_db(waitlisted: bool) -> &'static str {
-    if waitlisted {
-        WAITLIST_STATUS_WAITLISTED
-    } else {
-        WAITLIST_STATUS_ACTIVE
-    }
 }
 
 /// Password hashing configuration used when storing new credentials.
@@ -145,10 +121,7 @@ pub fn hash_secret(secret: &str) -> String {
 mod tests {
     //! Tests for shared database support helpers.
 
-    use super::{
-        ParsedCursor, PasswordHashing, hash_secret, make_cursor, verify_password,
-        waitlist_status_from_db,
-    };
+    use super::{ParsedCursor, PasswordHashing, hash_secret, make_cursor, verify_password};
     use crate::Error;
 
     /// A production-parameter hash written by argon2 0.5, as stored before the
@@ -212,13 +185,5 @@ mod tests {
 
         assert_eq!(parsed.time, time);
         assert_eq!(parsed.id, id);
-    }
-
-    /// Proves waitlist storage values parse.
-    #[test]
-    fn waitlist_status_parses() {
-        assert!(!waitlist_status_from_db("active").expect("active"));
-        assert!(waitlist_status_from_db("waitlisted").expect("waitlisted"));
-        assert!(waitlist_status_from_db("missing").is_err());
     }
 }

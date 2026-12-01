@@ -2,6 +2,7 @@
 
 //! Canonical Ankh identity database schema and query layer.
 
+mod account;
 mod error;
 mod models;
 mod pg;
@@ -12,29 +13,32 @@ pub mod test_support;
 
 use std::{result, time::Duration};
 
+pub use account::{
+    AccountColumns, AccountEvent, AccountEventKind, AccountState, AccountTransitionError, Standing,
+    transition,
+};
 use ankh_names::NamePolicy;
 pub use ankh_types::{
-    DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId, NamespaceKind, OrgId,
-    OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
+    AccountStateKind, DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId,
+    NamespaceKind, OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
 };
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
-pub use error::{Error, Result};
+pub use error::{AccountError, Error, Result};
 pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
     DeviceAuthGrantRequest, DeviceSession, DeviceSessionStatus, DeviceSessionSummary,
     NamespaceStatusUpdate, OrgDetail, OrgInvite, OrgMember, OrgSummary, Session, SessionStatus,
     SessionSummary, SysadminInfo, TokenKind, UserDetail, UserSummary,
 };
+pub use pg::account::{AccountChange, Suspension, UserRef};
 pub use pool::{
     AnkhDbPool, create_pg_pool, create_pg_pool_with_max_size,
     create_pg_pool_with_max_size_and_config,
 };
 pub use schema::{ANKH_SCHEMA_VERSION, schema_sql};
 pub use support::{ParsedCursor, PasswordHashing, hash_secret, make_cursor};
-pub(crate) use support::{
-    fill_random, verify_password, waitlist_status_from_db, waitlist_status_to_db,
-};
+pub(crate) use support::{fill_random, verify_password};
 use tokio_postgres::{Client, Row};
 
 /// Configuration attached to an Ankh database handle.
@@ -269,6 +273,48 @@ impl AnkhDb {
     /// Set whether a user is waitlisted.
     pub async fn set_user_waitlisted(&self, email: &str, waitlisted: bool) -> Result<()> {
         pg::user::set_user_waitlisted(self, email, waitlisted).await
+    }
+
+    /// Return the account state of a user.
+    pub async fn account_state(&self, user: UserRef<'_>) -> Result<AccountState> {
+        pg::account::account_state(self, user).await
+    }
+
+    /// Apply one event of the account state machine to a user.
+    ///
+    /// A refusal is [`AccountError::Refused`] and leaves the state unchanged.
+    /// Use [`Self::suspend_user`] for a suspension, because it also revokes
+    /// the sessions of the user.
+    pub async fn apply_account_event(
+        &self,
+        user: UserRef<'_>,
+        event: AccountEvent,
+    ) -> result::Result<AccountChange, AccountError> {
+        pg::account::apply_account_event(self, user, event).await
+    }
+
+    /// Suspend a user, delete each web session, and revoke each device
+    /// session of the user, in one transaction.
+    pub async fn suspend_user(
+        &mut self,
+        user: UserRef<'_>,
+        at: DateTime<Utc>,
+    ) -> result::Result<Suspension, AccountError> {
+        pg::account::suspend_user(self, user, at).await
+    }
+
+    /// Check a password, and return the user without a session.
+    ///
+    /// The `identifier` is an email address when it contains `@`, else a
+    /// username. An unknown identifier and a wrong password both return
+    /// [`Error::InvalidCredentials`].
+    pub async fn verify_credentials(&self, identifier: &str, password: &str) -> Result<UserDetail> {
+        pg::session::verify_credentials(self, identifier, password).await
+    }
+
+    /// Create a web session for an existing user, and return its token.
+    pub async fn create_session(&self, email: &str, ttl: Duration) -> Result<String> {
+        pg::session::create_session(self, email, ttl).await
     }
 
     /// Get a user by ID.
@@ -644,7 +690,11 @@ impl AnkhDb {
         pg::device::create_device_session(self, user_id, device_name, platform, ttl).await
     }
 
-    /// Validate a device session bearer token.
+    /// Validate a device session bearer token, and extend its life.
+    ///
+    /// A valid use sets `last_used_at` to now and `expires_at` to now plus
+    /// [`ankh_constants::DEVICE_SESSION_TTL`]. A session of a suspended user
+    /// is refused as revoked.
     pub async fn validate_device_session(&self, token: &str) -> Result<DeviceSession> {
         pg::device::validate_device_session(self, token).await
     }
@@ -733,9 +783,9 @@ mod tests {
         }
     }
 
-    /// Proves the version constant is ready for initialization.
+    /// Proves the version constant names the account state schema.
     #[test]
-    fn schema_version_starts_at_one() {
-        assert_eq!(ANKH_SCHEMA_VERSION, 1);
+    fn schema_version_is_two() {
+        assert_eq!(ANKH_SCHEMA_VERSION, 2);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ankh_constants::{DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_LIMIT};
+use ankh_constants::{DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_LIMIT, DEVICE_SESSION_TTL};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,7 @@ use crate::{
     AnkhDb, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant, DeviceAuthGrantId,
     DeviceAuthGrantRequest, DevicePlatform, DeviceSession, DeviceSessionId, DeviceSessionStatus,
     DeviceSessionSummary, Error, Result, UserId, fill_random, hash_secret, make_cursor,
+    pg::account::{ACCOUNT_COLUMNS, account_from_row},
 };
 
 /// Number of random bytes used for auth codes and session tokens.
@@ -251,38 +252,57 @@ pub async fn create_device_session(
     Ok(CreatedDeviceSession { session, token })
 }
 
-/// Validate a device session token and return session metadata.
+/// Validate a device session token, extend its life, and return session
+/// metadata.
+///
+/// A valid use sets `last_used_at` to now and `expires_at` to now plus
+/// [`DEVICE_SESSION_TTL`], in one update. A session of a suspended user is
+/// refused as revoked.
 pub async fn validate_device_session(db: &AnkhDb, token: &str) -> Result<DeviceSession> {
     let token_hash = hash_secret(token);
     let row = db
         .client
         .query_opt(
-            "SELECT id, user_id, device_name, platform, created_at, last_used_at, expires_at, revoked_at
-             FROM device_sessions
-             WHERE token_hash = $1",
+            format!(
+                "SELECT s.id, s.expires_at, s.revoked_at, {ACCOUNT_COLUMNS}
+                 FROM device_sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = $1"
+            )
+            .as_str(),
             &[&token_hash],
         )
         .await?;
 
     let row = row.ok_or_else(|| Error::DeviceSessionMissing(token_hash.clone()))?;
-    let expires_at: DateTime<Utc> = row.get(6);
-    let revoked_at: Option<DateTime<Utc>> = row.get(7);
+    let id: uuid::Uuid = row.get(0);
+    let expires_at: DateTime<Utc> = row.get(1);
+    let revoked_at: Option<DateTime<Utc>> = row.get(2);
+    let state = account_from_row(&row, 3)?;
 
-    if revoked_at.is_some() {
+    if revoked_at.is_some() || state.is_suspended() {
         return Err(Error::DeviceSessionRevoked(token_hash));
     }
     if expires_at <= Utc::now() {
         return Err(Error::DeviceSessionExpired(token_hash));
     }
 
-    db.client
-        .execute(
-            "UPDATE device_sessions SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1",
-            &[&row.get::<_, uuid::Uuid>(0)],
+    let ttl_seconds: i64 = DEVICE_SESSION_TTL.as_secs().try_into().unwrap_or(i64::MAX);
+    let row = db
+        .client
+        .query_opt(
+            "UPDATE device_sessions
+             SET last_used_at = CURRENT_TIMESTAMP,
+                 expires_at = CURRENT_TIMESTAMP + ($2::BIGINT * INTERVAL '1 second')
+             WHERE id = $1 AND revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP
+             RETURNING id, user_id, device_name, platform, created_at, last_used_at, expires_at, revoked_at",
+            &[&id, &ttl_seconds],
         )
         .await?;
 
-    Ok(device_session_from_row(&row))
+    // A revocation between the read and the update leaves no row to update.
+    row.as_ref()
+        .map(device_session_from_row)
+        .ok_or(Error::DeviceSessionRevoked(token_hash))
 }
 
 /// List active device sessions for a given user.

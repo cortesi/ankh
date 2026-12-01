@@ -109,6 +109,74 @@ Leaves bootstrap in this order: `AnkhDb::apply_schema`, leaf
 `apply_product_schema`, `AnkhDb::initialize`, then leaf `initialize`. Ankh never
 writes leaf schema versions, and leaves never write `ankh_schema_version`.
 
+## Account State Contract
+
+`ankh_db::AccountState` is the state machine of an account. Its pure
+transition function is `ankh_db::transition`, and `AccountState::from_columns`
+is the one reader of the stored columns. Email verification and the waitlist
+are two independent holds before an account becomes active:
+
+| State | Meaning |
+| --- | --- |
+| `unverified` | The email is not verified. The account is released. |
+| `unverified_waitlisted` | The email is not verified. The account is on the waitlist. |
+| `verified_waitlisted` | The email is verified. The account is on the waitlist. |
+| `active` | The email is verified. The account is released. |
+| `suspended` | The owner suspended the account. The prior state is kept. |
+
+The events are `Verify`, `Release`, `Hold`, `Suspend`, and `Reinstate`:
+
+- `Verify` keeps the first verification time. On a suspended account it
+  updates the state that a reinstatement restores.
+- `Release` and `Hold` set the waitlist hold. A suspended account refuses
+  them.
+- `Suspend` is refused on a suspended account. `Reinstate` is refused on an
+  account that is not suspended, and restores the prior state.
+- A refusal is an `AccountTransitionError`, and leaves the stored state
+  unchanged. A repeated `Verify`, `Release`, or `Hold` changes nothing and
+  succeeds.
+
+Signup creates `unverified`, or `unverified_waitlisted` when the waitlist is
+on and no invite applies. `set_user_waitlisted`, `mark_email_verified`,
+`is_user_waitlisted`, and `is_email_verified` apply and read the state machine.
+
+The `users` columns `account_state`, `verified_at`, `suspended_at`, and
+`suspended_from` store the state, and a CHECK constraint ties them together.
+Schema version 2 replaced the version 1 columns `waitlist_status` and
+`email_verified_at`. `schema.sql` folds them into the new columns and drops
+them, so `AnkhDb::apply_schema` upgrades a version 1 database in place.
+
+A suspension is one transaction. It locks the user row, writes the suspended
+state, deletes each web session, and revokes each device session of the user.
+The admin route then dispatches `on_device_sessions_revoked`. A reinstatement
+changes only the state: the revoked sessions stay revoked.
+
+Account rules of the sign-in paths:
+
+- The web login refuses a suspended account with 403. An unverified or a
+  waitlisted account signs in, and `UserInfo` reports its holds.
+- `RequireActiveUser` refuses a waitlisted or a suspended account with 403.
+  An unverified account passes.
+- A device sign-in requires an `active` account: `POST /api/v1/device/login`,
+  `GET /api/v1/device/authorize`, and `POST /api/v1/device/token` refuse every
+  other state with 403 and the body
+  `{"state":"unverified"|"waitlisted"|"suspended","message":"…"}`. A
+  suspension comes first, then the waitlist, then verification.
+- `DeviceBearerSession` refuses a session of a suspended user with 401.
+
+## Device Password Login
+
+`POST /api/v1/device/login` takes
+`{"email","password","device_name","platform"}` and returns 200
+`{"token","session_id","account":{"email"}}`. The token is a normal device
+session, so the user and the owner list and revoke it as before.
+
+- An unknown email and a wrong password both get 401, with the same body.
+- The route checks the password before it reveals the account state.
+- The route shares the per-email and the global rate limits of the web login.
+  A refusal is 429.
+- A malformed email or device name gets 400.
+
 ## Device Session Contract
 
 `device_auth_grants` store PKCE S256 loopback grants. Raw grant codes are
@@ -116,14 +184,19 @@ returned once, hashed at rest, attempt-limited, and consumed exactly once.
 
 `device_sessions` store bearer device sessions. Raw tokens are 32 random bytes
 encoded with base64url, returned once, and never stored. Validation rejects
-missing, expired, or revoked sessions and touches `last_used_at` on success.
+missing, expired, or revoked sessions, and sessions of a suspended user. Each
+valid use sets `last_used_at` to now and `expires_at` to now plus
+`DEVICE_SESSION_TTL`, in one update. So a device in use stays signed in.
+
+A web session revoked by ID, or deleted, no longer authenticates.
 
 `DevicePlatform` is validated in Rust and serialized as text. Known values are
 `macos`, `windows`, `linux`, `web`, and `other`; unknown database values become
 `Other(String)`.
 
 Password reset and user deletion revoke web sessions, device sessions, and
-outstanding identity tokens inside Ankh. Any path that revokes device sessions
+outstanding identity tokens inside Ankh. A suspension revokes web and device
+sessions. Any path that revokes device sessions
 dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 
 ## Restless Device Route Migration
@@ -167,6 +240,7 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `DELETE /api/v1/device-sessions/{id}`
 - `GET /api/v1/device/authorize`
 - `POST /api/v1/device/token`
+- `POST /api/v1/device/login`
 
 ## Admin Routes
 
@@ -178,6 +252,8 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `DELETE /admin/v1/users/{id}`
 - `POST /admin/v1/users/release`
 - `POST /admin/v1/users/invite`
+- `POST /admin/v1/users/suspend`
+- `POST /admin/v1/users/reinstate`
 - `GET /admin/v1/sessions`
 - `POST /admin/v1/sessions/{id}/revoke`
 - `GET /admin/v1/device-sessions`
@@ -202,11 +278,11 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 
 ## CLI Command Groups
 
-`rcli` and `vcli` keep their leaf binary names. Common Ankh command groups are
+`rcli` and `vadmin` keep their leaf binary names. Common Ankh command groups are
 top-level variants beside product command groups:
 
 - auth
-- users
+- users, with `suspend` and `reinstate`
 - web sessions
 - device sessions
 - sysadmins
@@ -271,7 +347,7 @@ mounting, product CLI commands, frontend shell, player app, side nav,
 soundscape editor, brand, testdata overlays, and edge/teststream/desktop/wasm
 xtask commands.
 
-Verber Web keeps product routes, product services, product schema, `vcli`,
+Verber Web keeps product routes, product services, product schema, `vadmin`,
 config paths, frontend shell, landing/vision/dashboard pages, brand assets,
 theme, route targets, testdata overlays, xtask port choices, state directory
 names, and product build steps.

@@ -11,7 +11,7 @@ use ankh_constants::{
     SIGNUP_GLOBAL_PER_HOUR, SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE,
     USER_LOGIN_RATE_PER_MINUTE,
 };
-use ankh_db::{DeviceSession, Error as DbError, Session};
+use ankh_db::{DeviceSession, Error as DbError, Session, UserRef};
 use axum::{
     extract::FromRequestParts,
     http::{
@@ -269,14 +269,16 @@ where
     }
 }
 
-/// Extractor that requires a valid web session for a non-waitlisted user.
+/// Extractor that requires a valid web session for a user who is neither
+/// waitlisted nor suspended.
 ///
 /// Resolves the session like [`RequireSession`], then rejects with 403 when the
-/// account is waitlisted. Use this on product routes that a waitlisted user
-/// must not reach; use [`RequireSession`] for routes a waitlisted user still
-/// needs (e.g. `me`, `logout`, waitlist status).
+/// account is waitlisted or suspended. An unverified account passes. Use this
+/// on product routes that a waitlisted user must not reach; use
+/// [`RequireSession`] for routes a waitlisted user still needs (e.g. `me`,
+/// `logout`, waitlist status).
 pub struct RequireActiveUser(
-    /// Session data for the authenticated, non-waitlisted user.
+    /// Session data for the authenticated, non-waitlisted, non-suspended user.
     pub Session,
 );
 
@@ -297,11 +299,14 @@ where
             .get()
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        let waitlisted = db
-            .is_user_waitlisted(session.email.as_str())
+        let account = db
+            .account_state(UserRef::Email(session.email.as_str()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        if waitlisted {
+        if account.is_suspended() {
+            return Err(ApiError::forbidden(errors::SUSPENDED));
+        }
+        if account.is_waitlisted() {
             return Err(ApiError::forbidden(errors::WAITLISTED));
         }
 
@@ -310,6 +315,9 @@ where
 }
 
 /// Extractor that requires a valid device bearer session.
+///
+/// Each valid use extends the session. A missing, expired, or revoked session,
+/// and a session of a suspended user, get 401.
 pub struct DeviceBearerSession(
     /// Validated device session.
     pub DeviceSession,

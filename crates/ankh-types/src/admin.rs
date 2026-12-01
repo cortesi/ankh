@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::AccountStateKind;
+
 /// Request body for sysadmin login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AdminLoginRequest {
@@ -117,6 +119,31 @@ pub struct ReleaseUserRequest {
 pub struct ReleaseUserResponse {
     /// User email address.
     pub email: String,
+}
+
+/// Request body that names one user by ID or by email.
+///
+/// The suspend and reinstate routes take it. The admin command line uses it,
+/// so the TypeScript declaration set does not include it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserTargetRequest {
+    /// User ID.
+    pub id: Option<String>,
+    /// User email.
+    pub email: Option<String>,
+}
+
+/// Response body for an account state change by the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountStateResponse {
+    /// User email address.
+    pub email: String,
+    /// Account state after the change.
+    pub state: AccountStateKind,
+    /// Number of web sessions that the change revoked.
+    pub revoked_web_sessions: u64,
+    /// Number of device sessions that the change revoked.
+    pub revoked_device_sessions: u64,
 }
 
 /// Request body for inviting a user.

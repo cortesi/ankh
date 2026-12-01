@@ -6,6 +6,7 @@ mod org_routes;
 
 use std::{error::Error, fmt};
 
+use ankh_types::{AccountRefusal, InactiveState};
 use axum::{
     Json, Router,
     http::StatusCode,
@@ -125,6 +126,40 @@ impl Error for ApiError {}
 /// Result type for public API handlers.
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Error of a device sign-in route.
+///
+/// An inactive account gets a 403 response with an [`AccountRefusal`] body,
+/// so a device client can show why. Each other error uses the [`ApiError`]
+/// envelope.
+#[derive(Debug)]
+pub enum DeviceAuthError {
+    /// A request, credential, rate, or server error.
+    Api(ApiError),
+    /// The account is not active.
+    Inactive(InactiveState),
+}
+
+impl From<ApiError> for DeviceAuthError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl IntoResponse for DeviceAuthError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Api(error) => error.into_response(),
+            Self::Inactive(state) => {
+                let body = AccountRefusal {
+                    state,
+                    message: errors::inactive_message(state).to_owned(),
+                };
+                (StatusCode::FORBIDDEN, Json(body)).into_response()
+            }
+        }
+    }
+}
+
 /// Build the mountable Ankh public API router.
 pub fn router<S>() -> Router<S>
 where
@@ -215,6 +250,7 @@ where
             routing::get(device_routes::authorize),
         )
         .route("/api/v1/device/token", routing::post(device_routes::token))
+        .route("/api/v1/device/login", routing::post(device_routes::login))
 }
 
 #[cfg(test)]

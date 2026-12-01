@@ -323,6 +323,9 @@ pub struct DeviceAuthConfig {
 }
 
 /// Extractor that requires a valid device bearer session.
+///
+/// Each valid use extends the session. A missing, expired, or revoked session,
+/// and a session of a suspended user, get 401.
 #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct DeviceBearerSession(pub DeviceSession);
 
@@ -482,12 +485,14 @@ where
     type Rejection = never;
 }
 
-/// Extractor that requires a valid web session for a non-waitlisted user.
+/// Extractor that requires a valid web session for a user who is neither
+/// waitlisted nor suspended.
 ///
 /// Resolves the session like [`RequireSession`], then rejects with 403 when the
-/// account is waitlisted. Use this on product routes that a waitlisted user
-/// must not reach; use [`RequireSession`] for routes a waitlisted user still
-/// needs (e.g. `me`, `logout`, waitlist status).
+/// account is waitlisted or suspended. An unverified account passes. Use this
+/// on product routes that a waitlisted user must not reach; use
+/// [`RequireSession`] for routes a waitlisted user still needs (e.g. `me`,
+/// `logout`, waitlist status).
 #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct RequireActiveUser(pub Session);
 

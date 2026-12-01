@@ -16,6 +16,8 @@ pub fn admin_router() -> Router {
         .route("/admin/v1/users", get(users::list_users))
         .route("/admin/v1/users/release", post(users::release_user))
         .route("/admin/v1/users/invite", post(users::invite_user))
+        .route("/admin/v1/users/suspend", post(users::suspend_user))
+        .route("/admin/v1/users/reinstate", post(users::reinstate_user))
         .route(
             "/admin/v1/users/{id}",
             get(users::get_user).delete(users::delete_user),

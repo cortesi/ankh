@@ -32,6 +32,47 @@ impl TS for AcceptOrgInviteResponse {
     const IS_ENUM: bool = false;
 }
 
+/// Body of a 403 response that refuses a device sign-in for an inactive
+/// account.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct AccountRefusal {
+    /// Why the account is not active.
+    pub state: InactiveState,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+/// Stable name of an account state.
+///
+/// The database stores these names, and the admin API reports them.
+#[derive(Clone, Copy, Debug, Deserialize<'de>, Eq, Hash, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStateKind {
+    /// The email address is not verified, and the account is not on the
+    /// waitlist.
+    Unverified,
+    /// The email address is not verified, and the account is on the waitlist.
+    UnverifiedWaitlisted,
+    /// The email address is verified, and the account is on the waitlist.
+    VerifiedWaitlisted,
+    /// The email address is verified, and the account is released.
+    Active,
+    /// The owner suspended the account.
+    Suspended,
+}
+
+impl AccountStateKind {
+    /// Every account state name, in lifecycle order.
+    pub const ALL: [Self; 5] = _;
+    /// Return the stable storage name of this state.
+    #[must_use]
+    pub fn as_str(self) -> &'static str;
+
+    /// Parse a stable storage name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self>;
+}
+
 /// Response body for the current auth identity endpoint.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct AuthMeResponse {
@@ -138,6 +179,37 @@ impl TS for DeviceAuthorizationResponse {
     type OptionInnerType = DeviceAuthorizationResponse;
     type WithoutGenerics = DeviceAuthorizationResponse;
     const IS_ENUM: bool = false;
+}
+
+/// Account summary in a device login response.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct DeviceLoginAccount {
+    /// Account email address.
+    pub email: String,
+}
+
+/// Request body for the device password login.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct DeviceLoginRequest {
+    /// Account email address.
+    pub email: String,
+    /// Account password.
+    pub password: String,
+    /// Human-readable device name.
+    pub device_name: String,
+    /// Platform of the device.
+    pub platform: DevicePlatform,
+}
+
+/// Response body for a successful device password login.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct DeviceLoginResponse {
+    /// Raw device session bearer token, returned once.
+    pub token: String,
+    /// Device session ID.
+    pub session_id: String,
+    /// Signed-in account.
+    pub account: DeviceLoginAccount,
 }
 
 /// Platform identifier for generic device sessions.
@@ -253,6 +325,24 @@ impl TS for ForgotPasswordRequest {
     type OptionInnerType = ForgotPasswordRequest;
     type WithoutGenerics = ForgotPasswordRequest;
     const IS_ENUM: bool = false;
+}
+
+/// Reason that an account cannot sign in to a device, as a client sees it.
+#[derive(Clone, Copy, Debug, Deserialize<'de>, Eq, Hash, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[serde(rename_all = "snake_case")]
+pub enum InactiveState {
+    /// The email address is not verified.
+    Unverified,
+    /// The account waits on the waitlist.
+    Waitlisted,
+    /// The owner suspended the account.
+    Suspended,
+}
+
+impl InactiveState {
+    /// Return the stable wire name of this state.
+    #[must_use]
+    pub fn as_str(self) -> &'static str;
 }
 
 /// Unique identifier for an account invite.
@@ -650,6 +740,19 @@ impl TS for WaitlistStatusResponse {
 
 pub mod admin {
     //! Shared admin API request and response payloads.
+
+    /// Response body for an account state change by the owner.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct AccountStateResponse {
+        /// User email address.
+        pub email: String,
+        /// Account state after the change.
+        pub state: AccountStateKind,
+        /// Number of web sessions that the change revoked.
+        pub revoked_web_sessions: u64,
+        /// Number of device sessions that the change revoked.
+        pub revoked_device_sessions: u64,
+    }
 
     /// Request body for adding a member.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -1218,6 +1321,18 @@ pub mod admin {
         type OptionInnerType = UserSummary;
         type WithoutGenerics = UserSummary;
         const IS_ENUM: bool = false;
+    }
+
+    /// Request body that names one user by ID or by email.
+///
+/// The suspend and reinstate routes take it. The admin command line uses it,
+/// so the TypeScript declaration set does not include it.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct UserTargetRequest {
+        /// User ID.
+        pub id: Option<String>,
+        /// User email.
+        pub email: Option<String>,
     }
 
     /// Request body for updating waitlist settings.

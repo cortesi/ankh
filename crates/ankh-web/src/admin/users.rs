@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use ankh_constants::USER_INVITE_TTL;
-use ankh_db::{Error as DbError, TokenKind, UserId};
+use ankh_db::{AccountError, AccountEvent, Error as DbError, TokenKind, UserId, UserRef};
 use ankh_mail::template;
 use ankh_types::admin::{
-    InviteAction, InviteUserRequest, InviteUserResponse, ListUsersResponse, ReleaseUserRequest,
-    ReleaseUserResponse,
+    AccountStateResponse, InviteAction, InviteUserRequest, InviteUserResponse, ListUsersResponse,
+    ReleaseUserRequest, ReleaseUserResponse, UserTargetRequest,
 };
 use axum::{
     Extension, Json,
@@ -15,6 +15,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
+use chrono::Utc;
 use serde::Deserialize;
 
 use super::{
@@ -52,12 +53,22 @@ struct InviteOutcome {
     token: Option<String>,
 }
 
-/// Target selector for releasing users.
-enum ReleaseTarget {
+/// Target selector for user account operations.
+enum UserTarget {
     /// Target by email address.
     Email(String),
     /// Target by user ID.
     Id(UserId),
+}
+
+impl UserTarget {
+    /// Borrow the target as a database user selector.
+    fn as_ref(&self) -> UserRef<'_> {
+        match self {
+            Self::Email(email) => UserRef::Email(email.as_str()),
+            Self::Id(id) => UserRef::Id(*id),
+        }
+    }
 }
 
 /// List users with optional filtering and pagination.
@@ -217,13 +228,9 @@ pub async fn release_user(
     Extension(state): Extension<AnkhWebState>,
     Json(request): Json<ReleaseUserRequest>,
 ) -> AdminResult<impl IntoResponse> {
-    let target = release_target(request)?;
-    let result = release_user_inner(&state, target).await;
-    let audit_result = AdminAuditResult::from(result.is_ok());
-    let target_id = result
-        .as_ref()
-        .map(|email| email.as_str())
-        .unwrap_or("unknown");
+    let target = user_target(request.id, request.email)?;
+    let result = release_user_inner(&state, &target).await;
+    let target_id = audit_target(&target, result.as_ref().ok().map(String::as_str));
     emit_admin_audit(
         &state,
         AdminAuditEvent::new(
@@ -231,7 +238,7 @@ pub async fn release_user(
             "user.release",
             "user",
             target_id,
-            audit_result,
+            AdminAuditResult::from(result.is_ok()),
             &ctx,
         ),
     )
@@ -241,45 +248,50 @@ pub async fn release_user(
     Ok((StatusCode::OK, Json(ReleaseUserResponse { email })))
 }
 
-/// Validate and normalize a release target.
-fn release_target(request: ReleaseUserRequest) -> AdminResult<ReleaseTarget> {
-    match (request.id, request.email) {
+/// Validate and normalize a user target.
+fn user_target(id: Option<String>, email: Option<String>) -> AdminResult<UserTarget> {
+    match (id, email) {
         (Some(_), Some(_)) => Err(AdminError::bad_request("provide id or email, not both")),
-        (Some(id), None) => Ok(ReleaseTarget::Id(parse_user_id(id.as_str())?)),
+        (Some(id), None) => Ok(UserTarget::Id(parse_user_id(id.as_str())?)),
         (None, Some(email)) => {
             let email = normalize_email(email.as_str());
             validate_email(email.as_str()).map_err(AdminError::bad_request)?;
-            Ok(ReleaseTarget::Email(email))
+            Ok(UserTarget::Email(email))
         }
         (None, None) => Err(AdminError::bad_request("missing id or email")),
     }
 }
 
+/// Return the audit target: the email when known, else the requested target.
+fn audit_target(target: &UserTarget, email: Option<&str>) -> String {
+    match (email, target) {
+        (Some(email), _) => email.to_owned(),
+        (None, UserTarget::Email(email)) => email.clone(),
+        (None, UserTarget::Id(id)) => id.to_string(),
+    }
+}
+
+/// Map an account state error to an admin error.
+fn account_error(error: AccountError) -> AdminError {
+    match error {
+        AccountError::Refused(refusal) => AdminError::conflict(refusal.to_string()),
+        AccountError::Db(DbError::UserMissing(_)) => AdminError::not_found("user not found"),
+        AccountError::Db(error) => AdminError::internal(format!("account state error: {error}")),
+    }
+}
+
 /// Release a user by target and send release mail.
-async fn release_user_inner(state: &AnkhWebState, target: ReleaseTarget) -> AdminResult<String> {
+async fn release_user_inner(state: &AnkhWebState, target: &UserTarget) -> AdminResult<String> {
     let db = state
         .db_pool()
         .get()
         .await
         .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-    let email = match target {
-        ReleaseTarget::Email(email) => email,
-        ReleaseTarget::Id(user_id) => {
-            db.get_user_by_id(user_id)
-                .await
-                .map_err(|error| match error {
-                    DbError::UserMissing(_) => AdminError::not_found("user not found"),
-                    _ => AdminError::internal(format!("get user error: {error}")),
-                })?
-                .email
-        }
-    };
-    db.set_user_waitlisted(email.as_str(), false)
+    let change = db
+        .apply_account_event(target.as_ref(), AccountEvent::Release)
         .await
-        .map_err(|error| match error {
-            DbError::UserMissing(_) => AdminError::not_found("user not found"),
-            _ => AdminError::internal(format!("release user error: {error}")),
-        })?;
+        .map_err(account_error)?;
+    let email = change.email;
 
     let login_url = state.mail().link_url("/login");
     let vars = HashMap::from([("login_url".to_owned(), login_url)]);
@@ -294,6 +306,112 @@ async fn release_user_inner(state: &AnkhWebState, target: ReleaseTarget) -> Admi
         .map_err(|error| AdminError::internal(format!("mail send error: {error}")))?;
 
     Ok(email)
+}
+
+/// Suspend a user, revoke each web and device session, and dispatch the
+/// device-session revocation hook.
+pub async fn suspend_user(
+    SysadminAuth(admin): SysadminAuth,
+    ctx: RequestContext,
+    Extension(state): Extension<AnkhWebState>,
+    Json(request): Json<UserTargetRequest>,
+) -> AdminResult<impl IntoResponse> {
+    let target = user_target(request.id, request.email)?;
+    let result = suspend_user_inner(&state, &target).await;
+    let target_id = audit_target(&target, result.as_ref().ok().map(|r| r.email.as_str()));
+    emit_admin_audit(
+        &state,
+        AdminAuditEvent::new(
+            Some(admin.id),
+            "user.suspend",
+            "user",
+            target_id,
+            AdminAuditResult::from(result.is_ok()),
+            &ctx,
+        ),
+    )
+    .await;
+
+    Ok((StatusCode::OK, Json(result?)))
+}
+
+/// Suspend a user in the database, then dispatch the revocation hook.
+async fn suspend_user_inner(
+    state: &AnkhWebState,
+    target: &UserTarget,
+) -> AdminResult<AccountStateResponse> {
+    let suspension = {
+        let mut db = state
+            .db_pool()
+            .get()
+            .await
+            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
+        db.suspend_user(target.as_ref(), Utc::now())
+            .await
+            .map_err(account_error)?
+    };
+    let response = AccountStateResponse {
+        email: suspension.email,
+        state: suspension.state.kind(),
+        revoked_web_sessions: suspension.web_sessions_revoked,
+        revoked_device_sessions: suspension.device_session_ids.len() as u64,
+    };
+    if !suspension.device_session_ids.is_empty() {
+        let revoked = DeviceSessionsRevoked {
+            user_id: suspension.user_id,
+            session_ids: suspension.device_session_ids,
+        };
+        if let Err(error) = state.hooks().on_device_sessions_revoked(revoked).await {
+            state.record_hook_failure("on_device_sessions_revoked", error);
+        }
+    }
+    Ok(response)
+}
+
+/// Reinstate a suspended user. The sessions that the suspension revoked stay
+/// revoked.
+pub async fn reinstate_user(
+    SysadminAuth(admin): SysadminAuth,
+    ctx: RequestContext,
+    Extension(state): Extension<AnkhWebState>,
+    Json(request): Json<UserTargetRequest>,
+) -> AdminResult<impl IntoResponse> {
+    let target = user_target(request.id, request.email)?;
+    let result = async {
+        let db = state
+            .db_pool()
+            .get()
+            .await
+            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
+        db.apply_account_event(target.as_ref(), AccountEvent::Reinstate)
+            .await
+            .map_err(account_error)
+    }
+    .await;
+    let target_id = audit_target(&target, result.as_ref().ok().map(|c| c.email.as_str()));
+    emit_admin_audit(
+        &state,
+        AdminAuditEvent::new(
+            Some(admin.id),
+            "user.reinstate",
+            "user",
+            target_id,
+            AdminAuditResult::from(result.is_ok()),
+            &ctx,
+        ),
+    )
+    .await;
+
+    let change = result?;
+    Ok((
+        StatusCode::OK,
+        Json(AccountStateResponse {
+            email: change.email,
+            state: change.after.kind(),
+            revoked_web_sessions: 0,
+            revoked_device_sessions: 0,
+        }),
+    ))
 }
 
 /// Invite a user to bypass the waitlist.
@@ -342,28 +460,20 @@ async fn invite_user_inner(state: &AnkhWebState, email: String) -> AdminResult<I
         .get()
         .await
         .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-    let outcome = match db.is_user_waitlisted(email.as_str()).await {
-        Ok(waitlisted) => {
-            if waitlisted {
-                db.set_user_waitlisted(email.as_str(), false)
-                    .await
-                    .map_err(|error| {
-                        AdminError::internal(format!("release user error: {error}"))
-                    })?;
-                InviteOutcome {
-                    email,
-                    action: InviteAction::Released,
-                    token: None,
-                }
+    let outcome = match db
+        .apply_account_event(UserRef::Email(email.as_str()), AccountEvent::Release)
+        .await
+    {
+        Ok(change) => InviteOutcome {
+            email,
+            action: if change.before.is_waitlisted() {
+                InviteAction::Released
             } else {
-                InviteOutcome {
-                    email,
-                    action: InviteAction::AlreadyActive,
-                    token: None,
-                }
-            }
-        }
-        Err(DbError::UserMissing(_)) => {
+                InviteAction::AlreadyActive
+            },
+            token: None,
+        },
+        Err(AccountError::Db(DbError::UserMissing(_))) => {
             db.delete_invites_for_email(email.as_str())
                 .await
                 .map_err(|error| AdminError::internal(format!("invite cleanup error: {error}")))?;
@@ -377,11 +487,7 @@ async fn invite_user_inner(state: &AnkhWebState, email: String) -> AdminResult<I
                 token: Some(token),
             }
         }
-        Err(error) => {
-            return Err(AdminError::internal(format!(
-                "waitlist status error: {error}"
-            )));
-        }
+        Err(error) => return Err(account_error(error)),
     };
 
     send_invite_outcome_mail(state, &outcome).await?;

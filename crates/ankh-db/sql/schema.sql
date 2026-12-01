@@ -32,11 +32,74 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT PRIMARY KEY,
     namespace_id UUID NOT NULL UNIQUE REFERENCES namespaces(id) ON DELETE RESTRICT,
     password_hash TEXT NOT NULL,
-    waitlist_status TEXT NOT NULL DEFAULT 'active'
-        CHECK (waitlist_status IN ('active', 'waitlisted')),
-    email_verified_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Account state. `AccountState::from_columns` in ankh-db folds these columns
+-- into the state. The statements below add them to a new table and upgrade a
+-- schema version 1 table, whose `waitlist_status` and `email_verified_at`
+-- columns they fold into the state and then drop. Each statement is
+-- idempotent.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS account_state TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_from TEXT;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'users'
+          AND column_name = 'waitlist_status'
+    ) THEN
+        UPDATE users
+        SET verified_at = email_verified_at,
+            account_state = CASE
+                WHEN email_verified_at IS NULL AND waitlist_status = 'waitlisted'
+                    THEN 'unverified_waitlisted'
+                WHEN email_verified_at IS NULL THEN 'unverified'
+                WHEN waitlist_status = 'waitlisted' THEN 'verified_waitlisted'
+                ELSE 'active'
+            END
+        WHERE account_state IS NULL;
+        ALTER TABLE users DROP COLUMN waitlist_status;
+        ALTER TABLE users DROP COLUMN email_verified_at;
+    END IF;
+END
+$$;
+
+UPDATE users SET account_state = 'unverified' WHERE account_state IS NULL;
+ALTER TABLE users ALTER COLUMN account_state SET DEFAULT 'unverified';
+ALTER TABLE users ALTER COLUMN account_state SET NOT NULL;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'users_account_state_valid'
+          AND conrelid = 'users'::regclass
+    ) THEN
+        ALTER TABLE users ADD CONSTRAINT users_account_state_valid CHECK (
+            (account_state IN ('unverified', 'unverified_waitlisted')
+                AND verified_at IS NULL
+                AND suspended_at IS NULL
+                AND suspended_from IS NULL)
+            OR (account_state IN ('verified_waitlisted', 'active')
+                AND verified_at IS NOT NULL
+                AND suspended_at IS NULL
+                AND suspended_from IS NULL)
+            OR (account_state = 'suspended'
+                AND suspended_at IS NOT NULL
+                AND suspended_from IN (
+                    'unverified', 'unverified_waitlisted', 'verified_waitlisted', 'active'
+                )
+                AND (suspended_from IN ('verified_waitlisted', 'active'))
+                    = (verified_at IS NOT NULL))
+        );
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id UUID UNIQUE NOT NULL DEFAULT gen_random_uuid(),

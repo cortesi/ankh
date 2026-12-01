@@ -1,11 +1,52 @@
 //! User operations.
 
 use ankh_names::normalize_name;
+use chrono::Utc;
+use tokio_postgres::Row;
 
 use crate::{
-    AnkhDb, Error, NamespaceId, NamespaceKind, ParsedCursor, Result, UserDetail, UserId,
-    UserSummary, make_cursor, waitlist_status_from_db, waitlist_status_to_db,
+    AccountError, AccountEvent, AnkhDb, Error, NamespaceId, NamespaceKind, ParsedCursor, Result,
+    UserDetail, UserId, UserSummary, make_cursor,
+    pg::account::{self, UserRef, account_from_row},
 };
+
+/// Columns that [`user_detail_from_row`] reads.
+const USER_DETAIL_COLUMNS: &str = "u.id, u.namespace_id, n.name, u.email, u.created_at,
+    u.account_state, u.verified_at, u.suspended_at, u.suspended_from,
+    (SELECT MAX(s.touched_at) FROM sessions s WHERE s.email = u.email)";
+
+/// Columns that [`user_summary_from_row`] reads.
+const USER_SUMMARY_COLUMNS: &str = "u.id, u.namespace_id, n.name, u.email, u.created_at,
+    u.account_state, u.verified_at, u.suspended_at, u.suspended_from";
+
+/// Build a user detail from a row of [`USER_DETAIL_COLUMNS`].
+fn user_detail_from_row(row: &Row) -> Result<UserDetail> {
+    let state = account_from_row(row, 5)?;
+    Ok(UserDetail {
+        id: UserId(row.get(0)),
+        namespace_id: NamespaceId(row.get(1)),
+        username: row.get(2),
+        email: row.get(3),
+        created_at: row.get(4),
+        verified_at: state.verified_at(),
+        state,
+        last_session_at: row.get(9),
+    })
+}
+
+/// Build a user summary from a row of [`USER_SUMMARY_COLUMNS`].
+fn user_summary_from_row(row: &Row) -> Result<UserSummary> {
+    let state = account_from_row(row, 5)?;
+    Ok(UserSummary {
+        id: UserId(row.get(0)),
+        namespace_id: NamespaceId(row.get(1)),
+        username: row.get(2),
+        email: row.get(3),
+        created_at: row.get(4),
+        verified_at: state.verified_at(),
+        state,
+    })
+}
 
 /// Adds a new user with a freshly hashed password.
 ///
@@ -64,26 +105,19 @@ pub async fn get_user_by_name(db: &AnkhDb, username: &str) -> Result<UserDetail>
     let row = db
         .client
         .query_opt(
-            "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at,
-                (SELECT MAX(s.touched_at) FROM sessions s WHERE s.email = u.email)
-         FROM users u
+            format!(
+                "SELECT {USER_DETAIL_COLUMNS} FROM users u
          JOIN namespaces n ON n.id = u.namespace_id
-         WHERE n.name = $1",
+         WHERE n.name = $1"
+            )
+            .as_str(),
             &[&normalized],
         )
         .await?;
 
     let row = row.ok_or_else(|| Error::UserMissing(username.to_owned()))?;
 
-    Ok(UserDetail {
-        id: UserId(row.get(0)),
-        namespace_id: NamespaceId(row.get(1)),
-        username: row.get(2),
-        email: row.get(3),
-        created_at: row.get(4),
-        verified_at: row.get(5),
-        last_session_at: row.get(6),
-    })
+    user_detail_from_row(&row)
 }
 
 /// Gets a user by their email address.
@@ -91,26 +125,19 @@ pub async fn get_user_by_email(db: &AnkhDb, email: &str) -> Result<UserDetail> {
     let row = db
         .client
         .query_opt(
-            "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at,
-                (SELECT MAX(s.touched_at) FROM sessions s WHERE s.email = u.email)
-         FROM users u
+            format!(
+                "SELECT {USER_DETAIL_COLUMNS} FROM users u
          JOIN namespaces n ON n.id = u.namespace_id
-         WHERE u.email = $1",
+         WHERE u.email = $1"
+            )
+            .as_str(),
             &[&email],
         )
         .await?;
 
     let row = row.ok_or_else(|| Error::UserMissing(email.to_owned()))?;
 
-    Ok(UserDetail {
-        id: UserId(row.get(0)),
-        namespace_id: NamespaceId(row.get(1)),
-        username: row.get(2),
-        email: row.get(3),
-        created_at: row.get(4),
-        verified_at: row.get(5),
-        last_session_at: row.get(6),
-    })
+    user_detail_from_row(&row)
 }
 
 /// Removes a user identified by email, also deleting their personal namespace.
@@ -159,77 +186,45 @@ pub async fn set_password(db: &AnkhDb, email: &str, password: &str) -> Result<()
 
 /// Return true if the email address has been verified.
 pub async fn is_email_verified(db: &AnkhDb, email: &str) -> Result<bool> {
-    let row = db
-        .client
-        .query_opt(
-            "SELECT email_verified_at IS NOT NULL FROM users WHERE email = $1",
-            &[&email],
-        )
-        .await?;
-    let row = row.ok_or_else(|| Error::UserMissing(email.to_owned()))?;
-    Ok(row.get(0))
+    let state = account::account_state(db, UserRef::Email(email)).await?;
+    Ok(state.verified_at().is_some())
 }
 
-/// Mark the email address as verified.
+/// Mark the email address as verified. A verified address keeps its first
+/// verification time.
 pub async fn mark_email_verified(db: &AnkhDb, email: &str) -> Result<()> {
-    let updated = db
-        .client
-        .execute(
-            "UPDATE users
-         SET email_verified_at = CURRENT_TIMESTAMP
-         WHERE email = $1
-           AND email_verified_at IS NULL",
-            &[&email],
-        )
-        .await?;
-
-    if updated > 0 {
-        return Ok(());
-    }
-
-    let exists = db
-        .client
-        .query_opt("SELECT 1 FROM users WHERE email = $1", &[&email])
-        .await?
-        .is_some();
-
-    if exists {
-        Ok(())
-    } else {
-        Err(Error::UserMissing(email.to_owned()))
+    let event = AccountEvent::Verify { at: Utc::now() };
+    match account::apply_account_event(db, UserRef::Email(email), event).await {
+        Ok(_) => Ok(()),
+        Err(AccountError::Db(error)) => Err(error),
+        Err(AccountError::Refused(refusal)) => {
+            unreachable!("the account state machine never refuses a verification: {refusal}")
+        }
     }
 }
 
-/// Return true if the user is waitlisted.
+/// Return true if the user is on the waitlist.
 pub async fn is_user_waitlisted(db: &AnkhDb, email: &str) -> Result<bool> {
-    let row = db
-        .client
-        .query_opt(
-            "SELECT waitlist_status FROM users WHERE email = $1",
-            &[&email],
-        )
-        .await?;
-    let row = row.ok_or_else(|| Error::UserMissing(email.to_owned()))?;
-    let status: String = row.get(0);
-    waitlist_status_from_db(status.as_str())
+    let state = account::account_state(db, UserRef::Email(email)).await?;
+    Ok(state.is_waitlisted())
 }
 
-/// Set whether the user is waitlisted.
+/// Put the user on the waitlist, or release the user from it.
+///
+/// A suspended account refuses both with [`Error::PermissionDenied`].
 pub async fn set_user_waitlisted(db: &AnkhDb, email: &str, waitlisted: bool) -> Result<()> {
-    let status = waitlist_status_to_db(waitlisted);
-    let updated = db
-        .client
-        .execute(
-            "UPDATE users SET waitlist_status = $1 WHERE email = $2",
-            &[&status, &email],
-        )
-        .await?;
-
-    if updated == 0 {
-        return Err(Error::UserMissing(email.to_owned()));
+    let event = if waitlisted {
+        AccountEvent::Hold
+    } else {
+        AccountEvent::Release
+    };
+    match account::apply_account_event(db, UserRef::Email(email), event).await {
+        Ok(_) => Ok(()),
+        Err(AccountError::Db(error)) => Err(error),
+        Err(AccountError::Refused(refusal)) => {
+            Err(Error::PermissionDenied(format!("{email}: {refusal}")))
+        }
     }
-
-    Ok(())
 }
 
 /// Gets a user by ID.
@@ -237,26 +232,19 @@ pub async fn get_user_by_id(db: &AnkhDb, id: UserId) -> Result<UserDetail> {
     let row = db
         .client
         .query_opt(
-            "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at,
-                (SELECT MAX(s.touched_at) FROM sessions s WHERE s.email = u.email)
-         FROM users u
+            format!(
+                "SELECT {USER_DETAIL_COLUMNS} FROM users u
          JOIN namespaces n ON n.id = u.namespace_id
-         WHERE u.id = $1",
+         WHERE u.id = $1"
+            )
+            .as_str(),
             &[&id.0],
         )
         .await?;
 
     let row = row.ok_or_else(|| Error::UserMissing(id.to_string()))?;
 
-    Ok(UserDetail {
-        id: UserId(row.get(0)),
-        namespace_id: NamespaceId(row.get(1)),
-        username: row.get(2),
-        email: row.get(3),
-        created_at: row.get(4),
-        verified_at: row.get(5),
-        last_session_at: row.get(6),
-    })
+    user_detail_from_row(&row)
 }
 
 /// Lists users with cursor-based pagination.
@@ -278,66 +266,68 @@ pub async fn list_users(
     let fetch_limit = limit + 1;
 
     let rows = match (&parsed, &filter_pattern) {
-        (Some(c), Some(fp)) => db
-            .client
-            .query(
-                "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at
-             FROM users u
+        (Some(c), Some(fp)) => {
+            db.client
+                .query(
+                    format!(
+                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
              JOIN namespaces n ON n.id = u.namespace_id
              WHERE (u.created_at, u.id) < ($1, $2) AND u.email ILIKE $3
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $4",
-                &[&c.time, &c.id, fp, &fetch_limit],
-            )
-            .await?,
-        (Some(c), None) => db
-            .client
-            .query(
-                "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at
-             FROM users u
+             ORDER BY u.created_at DESC, u.id DESC LIMIT $4"
+                    )
+                    .as_str(),
+                    &[&c.time, &c.id, fp, &fetch_limit],
+                )
+                .await?
+        }
+        (Some(c), None) => {
+            db.client
+                .query(
+                    format!(
+                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
              JOIN namespaces n ON n.id = u.namespace_id
              WHERE (u.created_at, u.id) < ($1, $2)
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $3",
-                &[&c.time, &c.id, &fetch_limit],
-            )
-            .await?,
-        (None, Some(fp)) => db
-            .client
-            .query(
-                "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at
-             FROM users u
+             ORDER BY u.created_at DESC, u.id DESC LIMIT $3"
+                    )
+                    .as_str(),
+                    &[&c.time, &c.id, &fetch_limit],
+                )
+                .await?
+        }
+        (None, Some(fp)) => {
+            db.client
+                .query(
+                    format!(
+                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
              JOIN namespaces n ON n.id = u.namespace_id
-             WHERE u.email ILIKE $1 ORDER BY u.created_at DESC, u.id DESC LIMIT $2",
-                &[fp, &fetch_limit],
-            )
-            .await?,
-        (None, None) => db
-            .client
-            .query(
-                "SELECT u.id, u.namespace_id, n.name, u.email, u.created_at, u.email_verified_at
-             FROM users u
+             WHERE u.email ILIKE $1 ORDER BY u.created_at DESC, u.id DESC LIMIT $2"
+                    )
+                    .as_str(),
+                    &[fp, &fetch_limit],
+                )
+                .await?
+        }
+        (None, None) => {
+            db.client
+                .query(
+                    format!(
+                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
              JOIN namespaces n ON n.id = u.namespace_id
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $1",
-                &[&fetch_limit],
-            )
-            .await?,
+             ORDER BY u.created_at DESC, u.id DESC LIMIT $1"
+                    )
+                    .as_str(),
+                    &[&fetch_limit],
+                )
+                .await?
+        }
     };
 
     let has_more = rows.len() as i64 > limit;
     let users: Vec<UserSummary> = rows
         .iter()
         .take(limit as usize)
-        .map(|row| {
-            let id: uuid::Uuid = row.get(0);
-            UserSummary {
-                id: UserId(id),
-                namespace_id: NamespaceId(row.get(1)),
-                username: row.get(2),
-                email: row.get(3),
-                created_at: row.get(4),
-                verified_at: row.get(5),
-            }
-        })
-        .collect();
+        .map(user_summary_from_row)
+        .collect::<Result<_>>()?;
 
     let next_cursor = has_more
         .then(|| users.last().map(|u| make_cursor(&u.created_at, &u.id.0)))

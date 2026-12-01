@@ -1,7 +1,7 @@
 //! Embedded canonical Ankh identity schema.
 
 /// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 1;
+pub const ANKH_SCHEMA_VERSION: i32 = 2;
 
 /// Canonical Ankh identity schema SQL.
 ///

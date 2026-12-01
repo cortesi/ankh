@@ -8,6 +8,8 @@ use ankh_types::{
 };
 use chrono::{DateTime, Utc};
 
+use crate::AccountState;
+
 /// Session metadata stored in the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -175,6 +177,8 @@ pub struct UserDetail {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountState,
     /// Most recent session activity, if any sessions exist.
     pub last_session_at: Option<DateTime<Utc>>,
 }
@@ -194,6 +198,8 @@ pub struct UserSummary {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountState,
 }
 
 /// Organization summary information.
