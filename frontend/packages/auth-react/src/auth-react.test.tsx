@@ -763,6 +763,32 @@ describe("@ankh/auth-react", () => {
     expect(await screen.findByText("verified")).toBeInTheDocument();
   });
 
+  it("tells a waitlisted account that it is on the waitlist after verification", async () => {
+    let verified = false;
+    const getCurrentUser = vi.fn(async () => ({
+      user: { ...USER, email_verified: verified, waitlisted: true },
+    }));
+    const verifyEmail = vi.fn(async () => {
+      verified = true;
+    });
+    const api = createMockApi({ auth: { getCurrentUser, verifyEmail } });
+
+    renderWithAuth(
+      <Routes>
+        <Route element={<VerifyEmailPage />} path="/verify-email" />
+      </Routes>,
+      api,
+      "/verify-email?token=waitlisted-verify-token",
+    );
+
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "You're on the waitlist. We'll email you when your account is ready.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("verifies email without AuthProvider when mounted under AnkhApiProvider", async () => {
     const verifyEmail = vi.fn(async () => undefined);
     const api = createMockApi({
@@ -1317,6 +1343,50 @@ describe("@ankh/auth-react", () => {
 
     expect(await screen.findByText("App route")).toBeInTheDocument();
     expect(signup).toHaveBeenCalled();
+  });
+
+  it("tells a waitlisted signup to confirm its email", async () => {
+    const waitlisted = {
+      ...USER,
+      email: "carol@example.com",
+      email_verified: false,
+      waitlisted: true,
+    };
+    const signup = vi.fn(async () => waitlisted);
+    const resendVerification = vi.fn(async () => undefined);
+    const api = createMockApi({
+      auth: { getWaitlistStatus: vi.fn(async () => true), resendVerification, signup },
+    });
+    renderWithAuth(
+      <Routes>
+        <Route element={<SignupPage dashboardPath="/app" />} path="/signup" />
+        <Route element={<p>App route</p>} path="/app" />
+      </Routes>,
+      api,
+      "/signup",
+    );
+
+    await screen.findByRole("heading", { name: "Create account" });
+    expect(await screen.findByText(/confirm your email to join the waitlist/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: "carol@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: "carol" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "password123" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm password"), {
+      target: { value: "password123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
+
+    expect(await screen.findByRole("heading", { name: "Check your email" })).toBeInTheDocument();
+    expect(screen.getByText(/Your account is then on the waitlist/)).toBeInTheDocument();
+    expect(screen.queryByText("App route")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Resend verification email" }));
+    await waitFor(() => expect(resendVerification).toHaveBeenCalledTimes(1));
   });
 
   it("requests a password reset and confirms submission", async () => {

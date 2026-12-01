@@ -6,7 +6,7 @@ use ankh_constants::{
     DEFAULT_SESSION_TTL, EMAIL_VERIFICATION_TTL, MIN_PASSWORD_LEN, PASSWORD_RESET_TTL,
     VERIFICATION_RESEND_COOLDOWN,
 };
-use ankh_db::{Error as DbError, OrgInvite, Session, TokenKind, UserDetail};
+use ankh_db::{Error as DbError, OrgInvite, Session, TokenKind, UserDetail, UserRef};
 use ankh_mail::template;
 use ankh_types::UserInfo;
 
@@ -158,19 +158,14 @@ pub async fn signup(
             }
         }
 
-        let token = if waitlist_enabled {
-            None
-        } else {
-            Some(
-                db.create_token(
-                    email.as_str(),
-                    TokenKind::EmailVerification,
-                    EMAIL_VERIFICATION_TTL,
-                )
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?,
+        let token = db
+            .create_token(
+                email.as_str(),
+                TokenKind::EmailVerification,
+                EMAIL_VERIFICATION_TTL,
             )
-        };
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?;
 
         let session_id = db
             .signin(email.as_str(), password.as_str(), DEFAULT_SESSION_TTL)
@@ -179,20 +174,17 @@ pub async fn signup(
         (session_id, token, waitlist_enabled)
     };
 
-    // Waitlisted signups confirm nothing yet: skip the verification email so a
-    // waitlist launch needs no real mailer and mints no dead tokens. The
-    // account is verified later, after release.
-    if let Some(verification_token) = verification_token {
-        let verification_url = state
+    // A waitlisted signup confirms its address too: the release of a
+    // waitlisted account requires a verified address.
+    let verification_url = state
+        .mail()
+        .action_url("/verify-email", verification_token.as_str());
+    let vars = HashMap::from([("action_url".to_string(), verification_url)]);
+    let email_to_send =
+        state
             .mail()
-            .action_url("/verify-email", verification_token.as_str());
-        let vars = HashMap::from([("action_url".to_string(), verification_url)]);
-        let email_to_send =
-            state
-                .mail()
-                .render_email(template::EMAIL_VERIFICATION, email.as_str(), &vars)?;
-        state.mail().send(&email_to_send).await?;
-    }
+            .render_email(template::EMAIL_VERIFICATION, email.as_str(), &vars)?;
+    state.mail().send(&email_to_send).await?;
 
     Ok(AuthSuccess {
         user: UserInfo {
@@ -345,6 +337,9 @@ pub async fn verify_email(state: &AnkhWebState, token: String) -> ApiResult<()> 
 }
 
 /// Resend the verification email if cooldown and verification allow it.
+///
+/// A waitlisted account can resend, so that it can verify before its release.
+/// A suspended account cannot.
 pub async fn resend_verification(state: &AnkhWebState, session: &Session) -> ApiResult<()> {
     let email = session.email.clone();
     let token = {
@@ -353,11 +348,14 @@ pub async fn resend_verification(state: &AnkhWebState, session: &Session) -> Api
             .get()
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        let email_verified = db
-            .is_email_verified(email.as_str())
+        let account = db
+            .account_state(UserRef::Email(email.as_str()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        if email_verified {
+        if account.is_suspended() {
+            return Err(ApiError::forbidden(errors::SUSPENDED));
+        }
+        if account.verified_at().is_some() {
             return Ok(());
         }
 

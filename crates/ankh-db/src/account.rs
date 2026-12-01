@@ -88,6 +88,17 @@ impl Standing {
     fn with_waitlist(self, waitlisted: bool) -> Self {
         Self::from_holds(self.verified_at(), waitlisted)
     }
+
+    /// Take the account off the waitlist. A waitlisted account must be
+    /// verified first. A released account stays as it is.
+    fn release(self) -> result::Result<Self, AccountTransitionError> {
+        match self {
+            Self::UnverifiedWaitlisted => Err(AccountTransitionError::NotVerified),
+            Self::Unverified | Self::VerifiedWaitlisted { .. } | Self::Active { .. } => {
+                Ok(self.with_waitlist(false))
+            }
+        }
+    }
 }
 
 /// State of an account.
@@ -181,13 +192,18 @@ pub enum AccountTransitionError {
     /// The account is suspended, so the owner must reinstate it first.
     #[error("account is suspended")]
     Suspended,
+    /// The account is on the waitlist and its email address is not verified
+    /// yet, so the owner cannot release it.
+    #[error("account is not verified yet")]
+    NotVerified,
 }
 
 /// Apply one event to an account state.
 ///
 /// A verification of a verified account, a release of a released account, and
-/// a hold of a waitlisted account change nothing and succeed. A verification
-/// of a suspended account updates the standing that a reinstatement restores.
+/// a hold of a waitlisted account change nothing and succeed. A release of a
+/// waitlisted account that is not verified is refused. A verification of a
+/// suspended account updates the standing that a reinstatement restores.
 pub fn transition(
     state: AccountState,
     event: AccountEvent,
@@ -197,7 +213,7 @@ pub fn transition(
             Ok(AccountState::Standing(standing.verify(at)))
         }
         (AccountState::Standing(standing), AccountEvent::Release) => {
-            Ok(AccountState::Standing(standing.with_waitlist(false)))
+            standing.release().map(AccountState::Standing)
         }
         (AccountState::Standing(standing), AccountEvent::Hold) => {
             Ok(AccountState::Standing(standing.with_waitlist(true)))
@@ -295,7 +311,7 @@ impl AccountState {
     /// is active.
     ///
     /// A suspension comes first. The waitlist comes before verification,
-    /// because a waitlisted signup gets no verification mail.
+    /// because a verification alone does not activate a waitlisted account.
     #[must_use]
     pub fn inactive_state(self) -> Option<InactiveState> {
         match self {
@@ -476,7 +492,7 @@ mod tests {
     #[test]
     fn transition_table() {
         use AccountEventKind as E;
-        use AccountTransitionError::{AlreadySuspended, NotSuspended, Suspended};
+        use AccountTransitionError::{AlreadySuspended, NotSuspended, NotVerified, Suspended};
         type Outcome = Result<K, AccountTransitionError>;
         let table: &[(K, E, Outcome)] = &[
             (K::U, E::Verify, Ok(K::A)),
@@ -485,7 +501,7 @@ mod tests {
             (K::U, E::Suspend, Ok(K::S(Prior::U))),
             (K::U, E::Reinstate, Err(NotSuspended)),
             (K::Uw, E::Verify, Ok(K::Vw)),
-            (K::Uw, E::Release, Ok(K::U)),
+            (K::Uw, E::Release, Err(NotVerified)),
             (K::Uw, E::Hold, Ok(K::Uw)),
             (K::Uw, E::Suspend, Ok(K::S(Prior::Uw))),
             (K::Uw, E::Reinstate, Err(NotSuspended)),
@@ -656,6 +672,9 @@ mod tests {
                 }
                 (AccountEvent::Release | AccountEvent::Hold, Some(_)) => {
                     return Err(AccountTransitionError::Suspended);
+                }
+                (AccountEvent::Release, None) if self.waitlisted && self.verified.is_none() => {
+                    return Err(AccountTransitionError::NotVerified);
                 }
                 (AccountEvent::Release, None) => next.waitlisted = false,
                 (AccountEvent::Hold, None) => next.waitlisted = true,

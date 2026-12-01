@@ -462,8 +462,8 @@ mod tests {
                 .await;
             }
 
-            // Users: invite (waitlist bypass) and release of a waitlisted
-            // account.
+            // Users: invite (waitlist bypass) and release of a verified
+            // waitlisted account.
             run_saved(
                 &config_path,
                 CommonCommand::Users {
@@ -478,6 +478,7 @@ mod tests {
                 db.add_user("waiter", "waiter@example.com", "waiter-pass")
                     .await?;
                 db.set_user_waitlisted("waiter@example.com", true).await?;
+                db.mark_email_verified("waiter@example.com").await?;
             }
             run_saved(
                 &config_path,

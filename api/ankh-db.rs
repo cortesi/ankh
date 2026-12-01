@@ -204,7 +204,7 @@ impl AccountState {
     /// is active.
     ///
     /// A suspension comes first. The waitlist comes before verification,
-    /// because a waitlisted signup gets no verification mail.
+    /// because a verification alone does not activate a waitlisted account.
     #[must_use]
     pub fn inactive_state(self) -> Option<InactiveState>;
 
@@ -255,6 +255,10 @@ pub enum AccountTransitionError {
     /// The account is suspended, so the owner must reinstate it first.
     #[error("account is suspended")]
     Suspended,
+    /// The account is on the waitlist and its email address is not verified
+    /// yet, so the owner cannot release it.
+    #[error("account is not verified yet")]
+    NotVerified,
 }
 
 /// Concrete Postgres-backed Ankh identity database handle.
@@ -1457,8 +1461,9 @@ pub fn schema_sql() -> &'static str;
 /// Apply one event to an account state.
 ///
 /// A verification of a verified account, a release of a released account, and
-/// a hold of a waitlisted account change nothing and succeed. A verification
-/// of a suspended account updates the standing that a reinstatement restores.
+/// a hold of a waitlisted account change nothing and succeed. A release of a
+/// waitlisted account that is not verified is refused. A verification of a
+/// suspended account updates the standing that a reinstatement restores.
 pub fn transition(
     state: AccountState,
     event: AccountEvent,

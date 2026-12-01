@@ -217,6 +217,7 @@ export function SignupPage({
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [waitlistedEmail, setWaitlistedEmail] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -237,6 +238,13 @@ export function SignupPage({
     };
   }, [api]);
 
+  if (waitlistedEmail) {
+    return frame({
+      title: "Check your email",
+      children: <WaitlistConfirmEmail email={waitlistedEmail} />,
+    });
+  }
+
   if (user) {
     return <Navigate replace to={dashboardPath} />;
   }
@@ -250,8 +258,8 @@ export function SignupPage({
       <>
         {waitlistEnabled && !inviteToken ? (
           <Alert>
-            Signups are waitlisted right now — create an account to join the waitlist and we'll
-            email you when your spot is ready.
+            Signups are waitlisted right now. Create an account and confirm your email to join the
+            waitlist. We'll email you when your spot is ready.
           </Alert>
         ) : null}
         <Notice error={error} />
@@ -273,13 +281,17 @@ export function SignupPage({
             }
             setError(null);
             try {
-              await signup(
+              const nextUser = await signup(
                 normalizeName(username),
                 email.trim().toLowerCase(),
                 password,
                 inviteToken,
                 orgInviteToken,
               );
+              if (nextUser.waitlisted && !nextUser.email_verified) {
+                setWaitlistedEmail(nextUser.email);
+                return;
+              }
               navigate(dashboardPath);
             } catch (caught) {
               setError(asMessage(caught));
@@ -507,6 +519,29 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
   });
 }
 
+export interface WaitlistConfirmEmailProps {
+  className?: string;
+  /** Address that the verification mail went to. */
+  email: string;
+  notify?: Notify;
+}
+
+/**
+ * Tell a waitlisted account that is not verified to confirm its email address,
+ * after which it is on the waitlist, and offer a resend of the mail.
+ */
+export function WaitlistConfirmEmail({ className, email, notify }: WaitlistConfirmEmailProps) {
+  return (
+    <div className={className} id="waitlist-confirm-email">
+      <p>
+        We sent a confirmation link to <strong>{email}</strong>. Check your email and confirm your
+        address. Your account is then on the waitlist, and we'll email you when it's ready.
+      </p>
+      <VerificationBanner notify={notify} />
+    </div>
+  );
+}
+
 export function VerifyEmailPage({
   dashboardPath = "/dashboard",
   frame = DefaultFrame,
@@ -562,7 +597,14 @@ export function VerifyEmailPage({
     children: (
       <>
         {status === "success" ? (
-          <Alert variant="success">Your email has been verified.</Alert>
+          <>
+            <Alert variant="success">Your email has been verified.</Alert>
+            {auth?.user?.waitlisted ? (
+              <Alert id="verify-email-waitlisted">
+                You're on the waitlist. We'll email you when your account is ready.
+              </Alert>
+            ) : null}
+          </>
         ) : status === "error" ? (
           <Alert variant="error">This verification link is invalid or expired.</Alert>
         ) : (

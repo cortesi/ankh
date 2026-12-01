@@ -825,7 +825,7 @@ pub enum UsersCommand {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Release a waitlisted user.
+    /// Release a waitlisted user whose email address is verified.
     Release {
         /// User email or ID.
         target: String,

@@ -129,7 +129,9 @@ The events are `Verify`, `Release`, `Hold`, `Suspend`, and `Reinstate`:
 - `Verify` keeps the first verification time. On a suspended account it
   updates the state that a reinstatement restores.
 - `Release` and `Hold` set the waitlist hold. A suspended account refuses
-  them.
+  them. `Release` refuses `unverified_waitlisted` with `NotVerified`: a
+  waitlisted account must verify its email before its release. A release of
+  `unverified` or `active` changes nothing and succeeds.
 - `Suspend` is refused on a suspended account. `Reinstate` is refused on an
   account that is not suspended, and restores the prior state.
 - A refusal is an `AccountTransitionError`, and leaves the stored state
@@ -137,7 +139,11 @@ The events are `Verify`, `Release`, `Hold`, `Suspend`, and `Reinstate`:
   succeeds.
 
 Signup creates `unverified`, or `unverified_waitlisted` when the waitlist is
-on and no invite applies. `set_user_waitlisted`, `mark_email_verified`,
+on and no invite applies. Each signup sends the verification mail, also a
+waitlisted one, so a verification moves `unverified_waitlisted` to
+`verified_waitlisted`, and the owner then releases the account to `active`.
+`POST /admin/v1/users/release` and an admin invitation of a waitlisted account
+answer 409 with `account is not verified yet` until the account is verified. `set_user_waitlisted`, `mark_email_verified`,
 `is_user_waitlisted`, and `is_email_verified` apply and read the state machine.
 
 The `users` columns `account_state`, `verified_at`, `suspended_at`, and
@@ -164,6 +170,9 @@ Account rules of the sign-in paths:
   waitlisted account signs in, and `UserInfo` reports its holds.
 - `RequireActiveUser` refuses a waitlisted or a suspended account with 403.
   An unverified account passes.
+- `POST /api/v1/auth/resend-verification` takes any web session, so a
+  waitlisted account can ask for a new verification mail. A suspended account
+  gets 403.
 - A device sign-in requires an `active` account: `POST /api/v1/device/login`,
   `GET /api/v1/device/authorize`, and `POST /api/v1/device/token` refuse every
   other state with 403 and the body

@@ -8,7 +8,7 @@ use ankh_types::{
 use axum::{Extension, Json, http::HeaderMap, response::IntoResponse};
 
 use crate::{
-    AnkhWebState, AuthSession, RequireActiveUser,
+    AnkhWebState, AuthSession, RequireSession,
     api::ApiResult,
     auth::{
         SET_COOKIE_HEADER, current_session_id, session_clear_cookie_header,
@@ -97,10 +97,11 @@ pub async fn verify_email(
     Ok(Json(()))
 }
 
-/// Resend the verification email for the current session.
+/// Resend the verification email for the current session. A waitlisted
+/// account can resend.
 pub async fn resend_verification(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireSession(session): RequireSession,
 ) -> ApiResult<Json<()>> {
     auth::resend_verification(&state, &session).await?;
     Ok(Json(()))

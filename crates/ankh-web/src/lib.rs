@@ -35,7 +35,7 @@ mod tests {
 
     use ankh_constants::{DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE};
     use ankh_db::{
-        AnkhDbPool,
+        AccountState, AnkhDbPool, Standing, UserRef,
         test_support::{DEFAULT_POSTGRES_PORT, FreshDb, with_fresh_db},
     };
     use ankh_mail::{MailBranding, MailCatalog, PublicBaseUrl, RecordingMailer};
@@ -1283,7 +1283,9 @@ mod tests {
         }))
     }
 
-    /// Signup while waitlist mode is enabled marks the account waitlisted.
+    /// Signup while waitlist mode is enabled marks the account waitlisted and
+    /// sends a verification email. The verification keeps it on the
+    /// waitlist.
     #[test]
     fn signup_is_waitlisted_when_waitlist_enabled() -> ankh_db::Result<()> {
         block_on(with_mail_harness(|harness, fresh, mailer| async move {
@@ -1312,22 +1314,97 @@ mod tests {
                 String::from_utf8_lossy(&body)
             );
             assert_eq!(parse_json(&body)["waitlisted"], json!(true));
-            assert!(
-                mailer.take_sent().is_empty(),
-                "waitlisted signup should not send a verification email"
-            );
-            assert!(
+            let email = mailer
+                .take_sent()
+                .into_iter()
+                .find(|email| email.to == "dave@example.com")
+                .expect("waitlisted signup sends a verification email");
+            let token = token_from_email(&email.text_body);
+
+            let verify = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/verify-email",
+                    &json!({ "token": token }),
+                    None,
+                ))
+                .await
+                .expect("verify response");
+            assert_eq!(read_response(verify).await.0, StatusCode::OK);
+            assert!(matches!(
                 fresh
                     .get()
                     .await?
-                    .latest_token_created_at(
-                        "dave@example.com",
-                        ankh_db::TokenKind::EmailVerification,
-                    )
+                    .account_state(UserRef::Email("dave@example.com"))
+                    .await?,
+                AccountState::Standing(Standing::VerifiedWaitlisted { .. })
+            ));
+            Ok(())
+        }))
+    }
+
+    /// A waitlisted account without a verification token signs in, asks for
+    /// a verification email, and verifies. It stays on the waitlist.
+    #[test]
+    fn waitlisted_account_resends_and_verifies() -> ankh_db::Result<()> {
+        block_on(with_mail_harness(|harness, fresh, mailer| async move {
+            let db = fresh.get().await?;
+            db.set_user_waitlisted(BOB.email, true).await?;
+            db.delete_tokens_for_email(BOB.email, ankh_db::TokenKind::EmailVerification)
+                .await?;
+            drop(db);
+
+            let login = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/login",
+                    &json!({ "email": BOB.email, "password": BOB.password }),
+                    None,
+                ))
+                .await
+                .expect("login response");
+            let (status, headers, body) = read_response(login).await;
+            assert_eq!(status, StatusCode::OK);
+            let user = parse_json(&body);
+            assert_eq!(user["waitlisted"], json!(true));
+            assert_eq!(user["email_verified"], json!(false));
+            let cookie = session_cookie(&headers);
+
+            let resend = harness
+                .router()
+                .oneshot(empty_request(
+                    Method::POST,
+                    "/api/v1/auth/resend-verification",
+                    Some(&cookie),
+                ))
+                .await
+                .expect("resend response");
+            assert_eq!(read_response(resend).await.0, StatusCode::OK);
+            let email = mailer
+                .take_sent()
+                .into_iter()
+                .find(|email| email.to == BOB.email)
+                .expect("verification email");
+            let token = token_from_email(&email.text_body);
+
+            let verify = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/verify-email",
+                    &json!({ "token": token }),
+                    None,
+                ))
+                .await
+                .expect("verify response");
+            assert_eq!(read_response(verify).await.0, StatusCode::OK);
+            assert!(matches!(
+                fresh
+                    .get()
                     .await?
-                    .is_none(),
-                "waitlisted signup should not mint an email verification token"
-            );
+                    .account_state(UserRef::Email(BOB.email))
+                    .await?,
+                AccountState::Standing(Standing::VerifiedWaitlisted { .. })
+            ));
             Ok(())
         }))
     }

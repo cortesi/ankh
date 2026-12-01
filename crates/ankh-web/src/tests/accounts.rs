@@ -460,6 +460,65 @@ async fn device_bearer_extends_session_and_refuses_suspended_user() -> ankh_db::
     .await
 }
 
+/// Proves the admin release route refuses a waitlisted account that is not
+/// verified, and releases it once it is verified.
+#[tokio::test(flavor = "current_thread")]
+async fn admin_release_requires_verification() -> ankh_db::Result<()> {
+    with_recording_admin_harness(|harness, fresh, audit, _hooks| async move {
+        let admin = admin_token(&harness).await;
+        fresh
+            .get()
+            .await?
+            .set_user_waitlisted(BOB.email, true)
+            .await?;
+        let release = || {
+            let router = harness.router();
+            let admin = admin.clone();
+            async move {
+                let response = router
+                    .oneshot(json_bearer_request(
+                        Method::POST,
+                        "/admin/v1/users/release",
+                        &json!({ "email": BOB.email }),
+                        &admin,
+                    ))
+                    .await
+                    .expect("admin response");
+                let (status, _headers, body) = read_response(response).await;
+                (status, parse_json(&body))
+            }
+        };
+
+        let (status, body) = release().await;
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(
+            body["error"]["message"],
+            json!("account is not verified yet")
+        );
+        assert!(fresh.get().await?.is_user_waitlisted(BOB.email).await?);
+
+        fresh.get().await?.mark_email_verified(BOB.email).await?;
+        let (status, body) = release().await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(
+            fresh
+                .get()
+                .await?
+                .get_user_by_email(BOB.email)
+                .await?
+                .state
+                .inactive_state()
+                .is_none()
+        );
+
+        let events = audit.take_events();
+        assert_recorded(&events, "user.release:user:failure");
+        assert_recorded(&events, "user.release:user:success");
+        Ok(())
+    })
+    .await
+}
+
 /// Proves the admin suspend route revokes sessions, dispatches the hook, and
 /// audits, and the reinstate route restores the state; repeated calls
 /// conflict.

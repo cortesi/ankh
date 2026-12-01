@@ -210,7 +210,8 @@ pub async fn is_user_waitlisted(db: &AnkhDb, email: &str) -> Result<bool> {
 
 /// Put the user on the waitlist, or release the user from it.
 ///
-/// A suspended account refuses both with [`Error::PermissionDenied`].
+/// A suspended account refuses both, and a waitlisted account that is not
+/// verified refuses a release, with [`Error::PermissionDenied`].
 pub async fn set_user_waitlisted(db: &AnkhDb, email: &str, waitlisted: bool) -> Result<()> {
     let event = if waitlisted {
         AccountEvent::Hold
