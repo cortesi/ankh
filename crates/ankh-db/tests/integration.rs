@@ -139,7 +139,7 @@ mod tests {
 
             // Create an immediately-expired invite, then re-invite the same
             // email.
-            let expired_id = db
+            let expired = db
                 .create_org_invite_with_token(
                     org,
                     "invitee@example.com",
@@ -148,7 +148,7 @@ mod tests {
                     "expired-org-invite-token",
                 )
                 .await?;
-            let fresh_id = db
+            let fresh = db
                 .create_org_invite_with_token(
                     org,
                     "invitee@example.com",
@@ -157,11 +157,17 @@ mod tests {
                     "fresh-org-invite-token",
                 )
                 .await?;
-            assert_ne!(expired_id, fresh_id);
+            assert_ne!(expired.id, fresh.id);
+            assert_eq!(fresh.org_id, org);
+            assert_eq!(fresh.email, "invitee@example.com");
+            assert_eq!(fresh.invited_by, alice);
+            assert!(fresh.expires_at > fresh.created_at);
+            assert!(fresh.accepted_at.is_none());
+            assert!(fresh.revoked_at.is_none());
+            assert!(fresh.accepted_by.is_none());
 
             let invite = db.get_org_invite("fresh-org-invite-token").await?;
-            assert_eq!(invite.id, fresh_id);
-            assert_eq!(invite.email, "invitee@example.com");
+            assert_eq!(invite, fresh);
 
             // While an active invite exists, re-inviting fails with
             // OrgInviteAlreadyPending.
@@ -633,7 +639,7 @@ mod tests {
             let org_a = db.create_org("org-a", Some("Org A"), owner).await?;
             let org_b = db.create_org("org-b", Some("Org B"), owner).await?;
 
-            let invite_id = db
+            let invite = db
                 .create_org_invite_with_token(
                     org_a,
                     "invitee@example.com",
@@ -646,18 +652,18 @@ mod tests {
             // Cancelling with a different org ID must fail with
             // OrgInviteNotFound and leave the invite active in its owning org.
             let cross_org_err = db
-                .cancel_org_invite(org_b, invite_id)
+                .cancel_org_invite(org_b, invite.id)
                 .await
                 .expect_err("cross-org cancel must fail");
             assert!(matches!(cross_org_err, Error::OrgInviteNotFound(_)));
             assert_eq!(
                 db.get_org_invite("scoped-cancel-token").await?.id,
-                invite_id
+                invite.id
             );
 
             // Cancelling with the owning org ID succeeds and revokes the
             // invite.
-            db.cancel_org_invite(org_a, invite_id).await?;
+            db.cancel_org_invite(org_a, invite.id).await?;
             assert!(matches!(
                 db.get_org_invite("scoped-cancel-token").await,
                 Err(Error::OrgInviteRevoked)
@@ -665,7 +671,7 @@ mod tests {
 
             // Cancelling an already-revoked invite returns OrgInviteNotFound.
             let repeat_err = db
-                .cancel_org_invite(org_a, invite_id)
+                .cancel_org_invite(org_a, invite.id)
                 .await
                 .expect_err("repeat cancel must fail");
             assert!(matches!(repeat_err, Error::OrgInviteNotFound(_)));
@@ -759,6 +765,37 @@ mod tests {
                 Err(Error::UserMissing(_))
             ));
             let _bob_reborn = add_user(&mut db, "tx-bob", "tx-bob@example.com").await?;
+            Ok(())
+        }))
+    }
+
+    #[test]
+    fn list_orgs_for_user_includes_membership_roles() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "roles-alice", "roles-alice@example.com").await?;
+            let bob = add_user(&mut db, "roles-bob", "roles-bob@example.com").await?;
+
+            let owned = db.create_org("owned-org", Some("Owned"), alice).await?;
+            let admin_org = db.create_org("admin-org", Some("Admin Org"), bob).await?;
+            let member_org = db.create_org("member-org", Some("Member Org"), bob).await?;
+
+            db.add_org_member(admin_org, alice, OrgRole::Admin, Some(bob))
+                .await?;
+            db.add_org_member(member_org, alice, OrgRole::Member, Some(bob))
+                .await?;
+
+            let orgs = db.list_orgs_for_user(alice).await?;
+            assert_eq!(orgs.len(), 3);
+            let role_for = |id: OrgId| {
+                orgs.iter()
+                    .find(|org| org.id == id)
+                    .map(|org| org.role)
+                    .expect("org present")
+            };
+            assert_eq!(role_for(owned), OrgRole::Owner);
+            assert_eq!(role_for(admin_org), OrgRole::Admin);
+            assert_eq!(role_for(member_org), OrgRole::Member);
             Ok(())
         }))
     }

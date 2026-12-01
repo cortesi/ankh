@@ -45,15 +45,11 @@ pub async fn list_my_orgs(state: &AnkhWebState, session: &Session) -> ApiResult<
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     for org in orgs {
-        let member = db
-            .get_org_member(org.id, user.id)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
         result.push(OrgInfo {
             id: org.id.to_string(),
             name: org.name,
             display_name: org.display_name,
-            role: member.role.as_str().to_owned(),
+            role: org.role.as_str().to_owned(),
             is_personal: false,
         });
     }
@@ -305,7 +301,7 @@ pub async fn invite_to_org(
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let org_name = org.display_name.unwrap_or(org.name);
 
-    let (token, invite_id) = db
+    let (token, invite) = db
         .create_org_invite(org_id, invite_email.as_str(), user.id, ORG_INVITE_TTL)
         .await
         .map_err(|err| match err {
@@ -324,14 +320,6 @@ pub async fn invite_to_org(
             .mail()
             .render_email(template::ORG_INVITE, invite_email.as_str(), &vars)?;
     state.mail().send(&email_to_send).await?;
-
-    let invite = db
-        .list_org_invites(org_id)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .into_iter()
-        .find(|invite| invite.id == invite_id)
-        .ok_or_else(|| ApiError::internal("invite not found after creation"))?;
 
     Ok(InviteInfo {
         id: invite.id.to_string(),

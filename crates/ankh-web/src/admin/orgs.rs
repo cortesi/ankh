@@ -533,7 +533,7 @@ async fn create_invite_inner(
         .get_org_owner(org_id)
         .await
         .map_err(|error| AdminError::internal(format!("get owner error: {error}")))?;
-    let (token, invite_id) = db
+    let (token, invite) = db
         .create_org_invite(org_id, email.as_str(), owner.user_id, ORG_INVITE_TTL)
         .await
         .map_err(|error| match error {
@@ -561,7 +561,7 @@ async fn create_invite_inner(
         .await
         .map_err(|error| AdminError::internal(format!("mail send error: {error}")))?;
 
-    Ok((invite_id.to_string(), email, token))
+    Ok((invite.id.to_string(), email, token))
 }
 
 /// Cancel an organization invite.

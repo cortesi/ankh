@@ -385,16 +385,18 @@ impl AnkhDb {
         created_by: UserId,
     ) -> crate::Result<OrgId>;
 
-    /// Create an organization invite.
+    /// Create an organization invite, returning the raw token and created
+    /// invite record.
     pub async fn create_org_invite(
         &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
         ttl: Duration,
-    ) -> crate::Result<(String, OrgInviteId)>;
+    ) -> crate::Result<(String, OrgInvite)>;
 
-    /// Create an organization invite with a caller-supplied token.
+    /// Create an organization invite with a caller-supplied token, returning
+    /// the created invite record.
     pub async fn create_org_invite_with_token(
         &mut self,
         org_id: OrgId,
@@ -402,7 +404,7 @@ impl AnkhDb {
         invited_by: UserId,
         ttl: Duration,
         token: &str,
-    ) -> crate::Result<OrgInviteId>;
+    ) -> crate::Result<OrgInvite>;
 
     /// Create an organization while allowing reserved namespace words.
     pub async fn create_org_unchecked(
@@ -548,8 +550,8 @@ impl AnkhDb {
     /// List organization members.
     pub async fn list_org_members(&self, org_id: OrgId) -> crate::Result<Vec<OrgMember>>;
 
-    /// List organizations for a user.
-    pub async fn list_orgs_for_user(&self, user_id: UserId) -> crate::Result<Vec<OrgSummary>>;
+    /// List organizations for a user, including their membership role.
+    pub async fn list_orgs_for_user(&self, user_id: UserId) -> crate::Result<Vec<UserOrgSummary>>;
 
     /// List web sessions for admin views.
     pub async fn list_sessions(
@@ -1356,6 +1358,25 @@ pub struct UserDetail {
     pub state: AccountState,
     /// Most recent session activity, if any sessions exist.
     pub last_session_at: Option<DateTime<Utc>>,
+}
+
+/// Summary of an organization a user belongs to, including their role.
+#[derive(
+    Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
+)]
+pub struct UserOrgSummary {
+    /// Unique identifier for the organization.
+    pub id: OrgId,
+    /// Namespace ID for the organization.
+    pub namespace_id: NamespaceId,
+    /// Organization's unique name.
+    pub name: String,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// User's role in the organization.
+    pub role: OrgRole,
+    /// When the organization was created.
+    pub created_at: DateTime<Utc>,
 }
 
 /// Selector for the user that an account operation changes.

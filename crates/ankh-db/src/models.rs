@@ -217,6 +217,23 @@ pub struct OrgSummary {
     pub created_at: DateTime<Utc>,
 }
 
+/// Summary of an organization a user belongs to, including their role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserOrgSummary {
+    /// Unique identifier for the organization.
+    pub id: OrgId,
+    /// Namespace ID for the organization.
+    pub namespace_id: NamespaceId,
+    /// Organization's unique name.
+    pub name: String,
+    /// Optional display name.
+    pub display_name: Option<String>,
+    /// User's role in the organization.
+    pub role: OrgRole,
+    /// When the organization was created.
+    pub created_at: DateTime<Utc>,
+}
+
 /// Detailed organization information.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgDetail {

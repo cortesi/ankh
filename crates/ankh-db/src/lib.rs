@@ -30,7 +30,7 @@ pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
     DeviceAuthGrantRequest, DeviceSession, DeviceSessionStatus, DeviceSessionSummary,
     NamespaceStatusUpdate, OrgDetail, OrgInvite, OrgMember, OrgSummary, Session, SessionStatus,
-    SessionSummary, SysadminInfo, TokenKind, UserDetail, UserSummary,
+    SessionSummary, SysadminInfo, TokenKind, UserDetail, UserOrgSummary, UserSummary,
 };
 pub use pg::account::{AccountChange, Suspension, UserRef};
 pub use pool::{
@@ -531,8 +531,8 @@ impl AnkhDb {
         pg::org::get_org_by_name(self, name).await
     }
 
-    /// List organizations for a user.
-    pub async fn list_orgs_for_user(&self, user_id: UserId) -> Result<Vec<OrgSummary>> {
+    /// List organizations for a user, including their membership role.
+    pub async fn list_orgs_for_user(&self, user_id: UserId) -> Result<Vec<UserOrgSummary>> {
         pg::org::list_orgs_for_user(self, user_id).await
     }
 
@@ -619,18 +619,20 @@ impl AnkhDb {
         pg::org::get_org_owner(self, org_id).await
     }
 
-    /// Create an organization invite.
+    /// Create an organization invite, returning the raw token and created
+    /// invite record.
     pub async fn create_org_invite(
         &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
         ttl: Duration,
-    ) -> Result<(String, OrgInviteId)> {
+    ) -> Result<(String, OrgInvite)> {
         pg::org::create_org_invite(self, org_id, email, invited_by, ttl).await
     }
 
-    /// Create an organization invite with a caller-supplied token.
+    /// Create an organization invite with a caller-supplied token, returning
+    /// the created invite record.
     pub async fn create_org_invite_with_token(
         &mut self,
         org_id: OrgId,
@@ -638,7 +640,7 @@ impl AnkhDb {
         invited_by: UserId,
         ttl: Duration,
         token: &str,
-    ) -> Result<OrgInviteId> {
+    ) -> Result<OrgInvite> {
         pg::org::create_org_invite_with_token(self, org_id, email, invited_by, ttl, token).await
     }
 

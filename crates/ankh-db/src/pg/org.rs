@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     AnkhDb, Error, NamespaceId, NamespaceKind, OrgDetail, OrgId, OrgInvite, OrgInviteId, OrgMember,
-    OrgRole, OrgSummary, Result, UserId, hash_secret,
+    OrgRole, OrgSummary, Result, UserId, UserOrgSummary, hash_secret,
 };
 
 /// Creates a new organization.
@@ -75,12 +75,12 @@ pub async fn get_org_by_name(db: &AnkhDb, name: &str) -> Result<OrgDetail> {
     }
 }
 
-/// Lists organizations a user belongs to.
-pub async fn list_orgs_for_user(db: &AnkhDb, user_id: UserId) -> Result<Vec<OrgSummary>> {
+/// Lists organizations a user belongs to, including their membership role.
+pub async fn list_orgs_for_user(db: &AnkhDb, user_id: UserId) -> Result<Vec<UserOrgSummary>> {
     let rows = db
         .client
         .query(
-            "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_at
+            "SELECT o.id, o.namespace_id, n.name, o.display_name, m.role, o.created_at
          FROM organizations o
          JOIN namespaces n ON n.id = o.namespace_id
          JOIN org_members m ON m.org_id = o.id
@@ -90,7 +90,7 @@ pub async fn list_orgs_for_user(db: &AnkhDb, user_id: UserId) -> Result<Vec<OrgS
         )
         .await?;
 
-    Ok(rows.iter().map(org_summary_from_row).collect())
+    Ok(rows.iter().map(user_org_summary_from_row).collect())
 }
 
 /// Lists all organizations with optional pagination.
@@ -503,11 +503,10 @@ pub async fn create_org_invite(
     email: &str,
     invited_by: UserId,
     ttl: Duration,
-) -> Result<(String, OrgInviteId)> {
+) -> Result<(String, OrgInvite)> {
     let token = Uuid::new_v4().to_string();
-    let invite_id =
-        create_org_invite_with_token(db, org_id, email, invited_by, ttl, &token).await?;
-    Ok((token, invite_id))
+    let invite = create_org_invite_with_token(db, org_id, email, invited_by, ttl, &token).await?;
+    Ok((token, invite))
 }
 
 /// Creates an invite with a specific token (for deterministic test seeding).
@@ -518,7 +517,7 @@ pub async fn create_org_invite_with_token(
     invited_by: UserId,
     ttl: Duration,
     token: &str,
-) -> Result<OrgInviteId> {
+) -> Result<OrgInvite> {
     let email_lower = email.to_lowercase();
     let tx = db.client.transaction().await?;
 
@@ -585,7 +584,8 @@ pub async fn create_org_invite_with_token(
         .query_one(
             "INSERT INTO org_invites (token_hash, org_id, email, invited_by, expires_at)
          VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP + ($5::BIGINT * INTERVAL '1 second'))
-         RETURNING id",
+         RETURNING id, org_id, email, invited_by, created_at, expires_at,
+                   accepted_at, revoked_at, accepted_by",
             &[
                 &token_hash,
                 &org_id.0,
@@ -596,9 +596,9 @@ pub async fn create_org_invite_with_token(
         )
         .await?;
 
-    let invite_id = OrgInviteId(row.get(0));
+    let invite = org_invite_from_row(&row);
     tx.commit().await?;
-    Ok(invite_id)
+    Ok(invite)
 }
 
 /// Validates a loaded invite row is active (unexpired, unaccepted, unrevoked).
@@ -853,6 +853,19 @@ fn org_summary_from_row(row: &Row) -> OrgSummary {
         name: row.get(2),
         display_name: row.get(3),
         created_at: row.get(4),
+    }
+}
+
+/// Converts a database row to a `UserOrgSummary`.
+fn user_org_summary_from_row(row: &Row) -> UserOrgSummary {
+    let role_str: String = row.get(4);
+    UserOrgSummary {
+        id: OrgId(row.get(0)),
+        namespace_id: NamespaceId(row.get(1)),
+        name: row.get(2),
+        display_name: row.get(3),
+        role: OrgRole::parse_db(&role_str).unwrap_or(OrgRole::Member),
+        created_at: row.get(5),
     }
 }
 
