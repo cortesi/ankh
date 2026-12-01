@@ -45,8 +45,6 @@ pub struct ListUsersQuery {
 
 /// Internal result for invite operations.
 struct InviteOutcome {
-    /// Target email address.
-    email: String,
     /// Invite action to report.
     action: InviteAction,
     /// Raw invite token, when generated.
@@ -425,48 +423,37 @@ pub async fn invite_user(
     let email = normalize_email(request.email.as_str());
     validate_email(email.as_str()).map_err(AdminError::bad_request)?;
 
-    let result = invite_user_inner(&state, email).await;
+    let result = invite_user_inner(&state, email.as_str()).await;
     let audit_result = AdminAuditResult::from(result.is_ok());
-    let target_id = result
-        .as_ref()
-        .map(|outcome| outcome.email.as_str())
-        .unwrap_or("unknown");
     emit_admin_audit(
         &state,
         AdminAuditEvent::new(
             Some(admin.id),
             "user.invite",
             "user",
-            target_id,
+            email.as_str(),
             audit_result,
             &ctx,
         ),
     )
     .await;
 
-    let outcome = result?;
-    Ok((
-        StatusCode::OK,
-        Json(InviteUserResponse {
-            email: outcome.email,
-            action: outcome.action,
-        }),
-    ))
+    let action = result?;
+    Ok((StatusCode::OK, Json(InviteUserResponse { email, action })))
 }
 
 /// Create or release an invited user and send any required mail.
-async fn invite_user_inner(state: &AnkhWebState, email: String) -> AdminResult<InviteOutcome> {
+async fn invite_user_inner(state: &AnkhWebState, email: &str) -> AdminResult<InviteAction> {
     let db = state
         .db_pool()
         .get()
         .await
         .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
     let outcome = match db
-        .apply_account_event(UserRef::Email(email.as_str()), AccountEvent::Release)
+        .apply_account_event(UserRef::Email(email), AccountEvent::Release)
         .await
     {
         Ok(change) => InviteOutcome {
-            email,
             action: if change.before.is_waitlisted() {
                 InviteAction::Released
             } else {
@@ -475,15 +462,14 @@ async fn invite_user_inner(state: &AnkhWebState, email: String) -> AdminResult<I
             token: None,
         },
         Err(AccountError::Db(DbError::UserMissing(_))) => {
-            db.delete_invites_for_email(email.as_str())
+            db.delete_invites_for_email(email)
                 .await
                 .map_err(|error| AdminError::internal(format!("invite cleanup error: {error}")))?;
             let token = db
-                .create_invite(email.as_str(), USER_INVITE_TTL)
+                .create_invite(email, USER_INVITE_TTL)
                 .await
                 .map_err(|error| AdminError::internal(format!("invite token error: {error}")))?;
             InviteOutcome {
-                email,
                 action: InviteAction::Invited,
                 token: Some(token),
             }
@@ -491,13 +477,14 @@ async fn invite_user_inner(state: &AnkhWebState, email: String) -> AdminResult<I
         Err(error) => return Err(account_error(error)),
     };
 
-    send_invite_outcome_mail(state, &outcome).await?;
-    Ok(outcome)
+    send_invite_outcome_mail(state, email, &outcome).await?;
+    Ok(outcome.action)
 }
 
 /// Send mail for an invite outcome when one is needed.
 async fn send_invite_outcome_mail(
     state: &AnkhWebState,
+    email: &str,
     outcome: &InviteOutcome,
 ) -> AdminResult<()> {
     let rendered = match outcome.action {
@@ -505,20 +492,20 @@ async fn send_invite_outcome_mail(
             let token = outcome.token.as_deref().expect("invite token");
             let invite_url = format!("{}?invite={token}", state.mail().link_url("/signup"));
             let vars = HashMap::from([("invite_url".to_owned(), invite_url)]);
-            Some(state.mail().render_email(
-                template::WAITLIST_INVITE,
-                outcome.email.as_str(),
-                &vars,
-            ))
+            Some(
+                state
+                    .mail()
+                    .render_email(template::WAITLIST_INVITE, email, &vars),
+            )
         }
         InviteAction::Released => {
             let login_url = state.mail().link_url("/login");
             let vars = HashMap::from([("login_url".to_owned(), login_url)]);
-            Some(state.mail().render_email(
-                template::WAITLIST_RELEASE,
-                outcome.email.as_str(),
-                &vars,
-            ))
+            Some(
+                state
+                    .mail()
+                    .render_email(template::WAITLIST_RELEASE, email, &vars),
+            )
         }
         InviteAction::AlreadyActive => None,
     };

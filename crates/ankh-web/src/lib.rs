@@ -1932,6 +1932,70 @@ mod tests {
         ))
     }
 
+    /// Admin `user.invite` records the normalized target email (not
+    /// `"unknown"`) in audit events even when the invite operation fails.
+    #[test]
+    fn admin_invite_user_audits_target_email_on_failure() -> ankh_db::Result<()> {
+        use std::sync::Mutex;
+
+        use ankh_db::UserRef;
+        use chrono::Utc;
+
+        #[derive(Clone, Default)]
+        struct CapturingAudit {
+            events: Arc<Mutex<Vec<AdminAuditEvent>>>,
+        }
+
+        #[async_trait]
+        impl AdminAudit for CapturingAudit {
+            async fn record(&self, event: AdminAuditEvent) -> Result<(), String> {
+                self.events.lock().expect("audit mutex").push(event);
+                Ok(())
+            }
+        }
+
+        block_on(with_fresh_db(seed_identities, |fresh| async move {
+            let audit = CapturingAudit::default();
+            let state = test_state(fresh.pool().clone()).with_admin_audit(Arc::new(audit.clone()));
+            let harness = TestAppHarness::new(state);
+
+            fresh
+                .get()
+                .await?
+                .suspend_user(UserRef::Email(ALICE.email), Utc::now())
+                .await
+                .expect("suspend alice");
+            let token = admin_token(&harness).await;
+
+            let response = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::POST,
+                    "/admin/v1/users/invite",
+                    &json!({ "email": format!("  {}  ", ALICE.email.to_uppercase()) }),
+                    &token,
+                ))
+                .await
+                .expect("invite response");
+            let (status, _headers, body) = read_response(response).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "body: {}",
+                String::from_utf8_lossy(&body)
+            );
+
+            let events = audit.events.lock().expect("audit mutex");
+            let invite_event = events
+                .iter()
+                .find(|event| event.action == "user.invite")
+                .expect("user.invite audit event");
+            assert_eq!(invite_event.target_id, ALICE.email);
+            assert_eq!(invite_event.result, super::AdminAuditResult::Failure);
+            Ok(())
+        }))
+    }
+
     /// A waitlisted user signs up successfully but is blocked (403) from
     /// product routes, while still reaching endpoints they need (e.g.
     /// `me`).
