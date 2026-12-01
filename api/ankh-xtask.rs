@@ -163,6 +163,8 @@ pub mod postgres {
     pub struct DbRequest {
         /// Recreate the data directory from scratch.
         pub recreate: bool,
+        /// Restart the workspace Postgres instance if it is already running.
+        pub restart: bool,
         /// Only report status without starting or stopping.
         pub status: bool,
         /// Stop the instance if it is running.
@@ -231,8 +233,11 @@ pub mod postgres {
         pub running: bool,
         /// True when `pg_isready` succeeds on the configured port.
         pub healthy: bool,
-        /// True when another server occupies the port while this data dir is
-        /// stopped.
+        /// True when a compatible Postgres from another workspace serves the
+        /// configured port while this data dir is stopped.
+        pub shared: bool,
+        /// True when an incompatible server or process occupies the port while this
+        /// data dir is stopped.
         pub conflict: bool,
     }
 
@@ -257,7 +262,8 @@ pub mod postgres {
         pub fn should_seed(self, fresh: bool) -> bool;
     }
 
-    /// Ensure the workspace Postgres instance is running without reseeding.
+    /// Ensure the workspace Postgres instance is running without restarting or
+    /// reseeding existing data.
     pub fn ensure_db<Bootstrap, Seed>(
         config: &PostgresConfig<'_>,
         bootstrap: &Bootstrap,
@@ -270,7 +276,22 @@ pub mod postgres {
     /// Report live status for the workspace Postgres instance.
     pub fn postgres_status(config: &PostgresConfig<'_>) -> XtaskResult<PostgresStatus>;
 
-    /// Start, stop, recreate, or report a workspace-local Postgres instance.
+    /// Resolve a Postgres port from an optional explicit value, an environment
+    /// variable override, or a fallback default.
+    pub fn resolve_port(
+        explicit: Option<u16>,
+        env_var: &str,
+        default_port: u16,
+    ) -> XtaskResult<u16>;
+
+    /// Start, stop, restart, recreate, or report a workspace-local Postgres
+    /// instance.
+    ///
+    /// Starting is idempotent by default: if this workspace's instance or a
+    /// compatible sibling workspace's instance is already healthy on the target
+    /// port, it is left running without dropping connections. Pass
+    /// [`DbRequest::restart`] to restart the workspace instance or
+    /// [`DbRequest::recreate`] to wipe and reinitialize it.
     pub fn run_db<Bootstrap, Seed>(
         config: &PostgresConfig<'_>,
         request: &DbRequest,

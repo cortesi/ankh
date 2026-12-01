@@ -1,6 +1,7 @@
 //! Test database helpers for Ankh integration tests.
 
 use std::{
+    env,
     future::Future,
     process,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,6 +17,10 @@ use crate::{
 /// Default local Postgres port reserved for Ankh tests.
 pub const DEFAULT_POSTGRES_PORT: u16 = 55_435;
 
+/// Environment variable overriding [`DEFAULT_POSTGRES_PORT`] for local Ankh
+/// test runs.
+pub const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
+
 /// Default local database used for administrative test-database creation.
 pub const DEFAULT_ADMIN_DATABASE: &str = "postgres";
 
@@ -24,6 +29,31 @@ const DEFAULT_DATABASE_PREFIX: &str = "ankh_test";
 
 /// Monotonic suffix for generated database names.
 static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve the default local Postgres port for Ankh tests, honoring
+/// [`POSTGRES_PORT_ENV_VAR`] when set to a valid non-zero TCP port.
+#[must_use]
+pub fn default_postgres_port() -> u16 {
+    parse_port_override(env::var(POSTGRES_PORT_ENV_VAR).ok().as_deref())
+}
+
+/// Parse an optional port override string, falling back to
+/// [`DEFAULT_POSTGRES_PORT`] when absent, empty, or invalid.
+fn parse_port_override(raw: Option<&str>) -> u16 {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DEFAULT_POSTGRES_PORT;
+    };
+    match trimmed.parse::<u16>() {
+        Ok(port) if port != 0 => port,
+        _ => {
+            eprintln!(
+                "warning: ignoring invalid {POSTGRES_PORT_ENV_VAR} value `{trimmed}`; \
+                 falling back to {DEFAULT_POSTGRES_PORT}"
+            );
+            DEFAULT_POSTGRES_PORT
+        }
+    }
+}
 
 /// Configuration for creating fresh Ankh test databases.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,7 +74,7 @@ impl Default for FreshDbConfig {
     fn default() -> Self {
         Self {
             host: "localhost".to_owned(),
-            port: DEFAULT_POSTGRES_PORT,
+            port: default_postgres_port(),
             user: None,
             admin_database: DEFAULT_ADMIN_DATABASE.to_owned(),
             database_prefix: DEFAULT_DATABASE_PREFIX.to_owned(),
@@ -265,7 +295,8 @@ mod tests {
     use tokio::runtime::Builder as TokioRuntimeBuilder;
 
     use super::{
-        FreshDbConfig, database_exists, next_database_name, sanitize_identifier, with_fresh_db,
+        DEFAULT_POSTGRES_PORT, FreshDbConfig, database_exists, next_database_name,
+        parse_port_override, sanitize_identifier, with_fresh_db,
     };
     use crate::{ANKH_SCHEMA_VERSION, Result};
 
@@ -298,6 +329,23 @@ mod tests {
     fn database_prefixes_are_sanitized() {
         assert_eq!(sanitize_identifier(""), "ankh_test");
         assert_eq!(sanitize_identifier("A-b.c"), "a_b_c");
+    }
+
+    /// Proves `ANKH_TEST_PG_PORT` parsing honors valid overrides and falls back
+    /// safely on absent or invalid values.
+    #[test]
+    fn port_override_parses_valid_ports_and_falls_back() {
+        assert_eq!(parse_port_override(None), DEFAULT_POSTGRES_PORT);
+        assert_eq!(parse_port_override(Some("")), DEFAULT_POSTGRES_PORT);
+        assert_eq!(parse_port_override(Some("   ")), DEFAULT_POSTGRES_PORT);
+        assert_eq!(parse_port_override(Some("55499")), 55_499);
+        assert_eq!(parse_port_override(Some(" 55499 ")), 55_499);
+        assert_eq!(parse_port_override(Some("0")), DEFAULT_POSTGRES_PORT);
+        assert_eq!(
+            parse_port_override(Some("not-a-port")),
+            DEFAULT_POSTGRES_PORT
+        );
+        assert_eq!(parse_port_override(Some("70000")), DEFAULT_POSTGRES_PORT);
     }
 
     /// Proves a live fresh database gets schema, seed callback, and cleanup.

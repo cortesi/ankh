@@ -26,12 +26,33 @@ pnpm install --frozen-lockfile
 Ankh database integration tests use a local Postgres instance managed by the
 `cargo xtask db` commands:
 
-- `cargo xtask db start` starts (and seeds) the instance. Pass `--recreate` to
-  drop and rebuild the data directory, or `--port` to override the port.
-- `cargo xtask db stop` stops the instance.
-- `cargo xtask db status` reports whether it is running.
+- `cargo xtask db start` is idempotent: it initializes and starts the instance
+  when stopped, and leaves an already-running healthy instance untouched so
+  active test or demo connections stay open. Pass `--restart` to restart the
+  workspace instance, `--recreate` to drop and rebuild `tmp/pgdata`, or
+  `--port` to override the port.
+- `cargo xtask db stop` stops only this workspace's `tmp/pgdata` instance (it
+  never stops a Postgres owned by another worktree).
+- `cargo xtask db status` reports whether this workspace's instance is running,
+  reusing another worktree's compatible instance, or blocked by a foreign
+  listener.
 
 The default port is `55435`, with data in `tmp/pgdata`.
+
+### Multiple worktrees and port overrides
+
+- **Shared default port**: If another Ankh worktree is already running a
+  compatible Postgres on `55435`, `cargo xtask db start` (and `ncode test`)
+  reuses it safely without recreating `tmp/pgdata`. Foreign listeners and
+  incompatible Postgres servers on the same port still fail with a clear error.
+- **Isolated port**: Set `ANKH_TEST_PG_PORT=<PORT>` to run an isolated Postgres
+  instance for a worktree (for example, when testing schema changes). Both
+  `cargo xtask db` / `cargo xtask demo` and `ankh_db::test_support::FreshDbConfig::default()`
+  honor `ANKH_TEST_PG_PORT`:
+
+  ```sh
+  ANKH_TEST_PG_PORT=55499 ncode test
+  ```
 
 ## Demo server
 

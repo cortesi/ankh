@@ -1473,6 +1473,10 @@ pub mod test_support {
     /// Default local Postgres port reserved for Ankh tests.
     pub const DEFAULT_POSTGRES_PORT: u16 = 55_435;
 
+    /// Environment variable overriding [`DEFAULT_POSTGRES_PORT`] for local Ankh
+    /// test runs.
+    pub const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
+
     /// Fresh Ankh test database passed to a test callback.
     #[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct FreshDb {/* private fields */}
@@ -1512,6 +1516,11 @@ pub mod test_support {
         /// Prefix for generated test database names.
         pub database_prefix: String,
     }
+
+    /// Resolve the default local Postgres port for Ankh tests, honoring
+    /// [`POSTGRES_PORT_ENV_VAR`] when set to a valid non-zero TCP port.
+    #[must_use]
+    pub fn default_postgres_port() -> u16;
 
     /// Create a unique fresh database, seed it, run the callback, and drop it.
     pub async fn with_fresh_db<T, Seed, SeedFuture, Run, RunFuture>(

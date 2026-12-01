@@ -73,7 +73,7 @@ Canonical Ankh identity database schema and query layer.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
-- Items: 169
+- Items: 171
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata
@@ -115,5 +115,5 @@ Shared developer-task building blocks for Ankh and leaf workspaces.
 - Binaries: ankh-xtask
 - Workspace dependencies: none
 - Workspace dependents: none
-- Items: 55
+- Items: 56
 - Exposes: none

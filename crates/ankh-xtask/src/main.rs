@@ -20,6 +20,9 @@ use clap::{Args, Parser, Subcommand};
 /// Default port for the local Ankh Postgres instance (mirrors
 /// `ankh_db::test_support::DEFAULT_POSTGRES_PORT`).
 const DEFAULT_POSTGRES_PORT: u16 = 55_435;
+/// Environment variable overriding [`DEFAULT_POSTGRES_PORT`] (mirrors
+/// `ankh_db::test_support::POSTGRES_PORT_ENV_VAR`).
+const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
 /// Current Ankh schema version (mirrors `ankh_db::ANKH_SCHEMA_VERSION`).
 const ANKH_SCHEMA_VERSION: i32 = 2;
 /// Local Ankh test database name.
@@ -94,26 +97,38 @@ struct DemoArgs {
 /// Local Postgres lifecycle commands.
 #[derive(Subcommand)]
 enum DbCommand {
-    /// Start the local Postgres instance.
+    /// Start the local Postgres instance (idempotent; reuses a healthy running
+    /// instance).
     #[command(name = "start")]
     Start(DbStartArgs),
-    /// Stop the local Postgres instance.
+    /// Stop this workspace's local Postgres instance.
     #[command(name = "stop")]
     Stop,
     /// Report whether the local Postgres instance is running.
     #[command(name = "status")]
-    Status,
+    Status(DbStatusArgs),
 }
 
 /// Options for starting the local Postgres instance.
 #[derive(Args, Default)]
 struct DbStartArgs {
-    /// Port to expose Postgres on.
-    #[arg(long, default_value_t = DEFAULT_POSTGRES_PORT)]
-    port: u16,
-    /// Drop and recreate the data directory before starting Postgres.
+    /// Port to expose Postgres on (defaults to `ANKH_TEST_PG_PORT` or 55435).
     #[arg(long)]
+    port: Option<u16>,
+    /// Drop and recreate the data directory before starting Postgres.
+    #[arg(long, conflicts_with = "restart")]
     recreate: bool,
+    /// Restart this workspace's Postgres instance if it is already running.
+    #[arg(long, conflicts_with = "recreate")]
+    restart: bool,
+}
+
+/// Options for reporting local Postgres status.
+#[derive(Args, Default)]
+struct DbStatusArgs {
+    /// Port to inspect (defaults to `ANKH_TEST_PG_PORT` or 55435).
+    #[arg(long)]
+    port: Option<u16>,
 }
 
 /// Program entrypoint.
@@ -140,28 +155,33 @@ fn run() -> Result<(), Box<dyn Error>> {
 /// Ensure Postgres is ready (recreating it on `--reset`), then launch the demo
 /// server.
 fn run_demo(args: &DemoArgs) -> Result<(), Box<dyn Error>> {
+    let db_port = resolve_postgres_port(None)?;
     if args.reset {
         let request = DbRequest {
             recreate: true,
-            status: false,
-            stop: false,
+            ..DbRequest::default()
         };
         postgres::run_db(
-            &postgres_config(DEFAULT_POSTGRES_PORT),
+            &postgres_config(db_port),
             &request,
             SeedMode::FreshOnly,
             &bootstrap_database,
             &seed_database,
         )?;
     } else {
-        ensure_test_postgres()?;
+        ensure_test_postgres(db_port)?;
     }
 
     if !args.no_frontend {
         build_demo_frontend()?;
     }
 
-    let mut demo_args = vec!["--port".to_owned(), args.port.to_string()];
+    let mut demo_args = vec![
+        "--port".to_owned(),
+        args.port.to_string(),
+        "--db-port".to_owned(),
+        db_port.to_string(),
+    ];
     if args.seed {
         demo_args.push("--seed".to_owned());
     }
@@ -227,12 +247,14 @@ fn exec_ncode(workspace: &Path, command_name: &str) -> Result<(), Box<dyn Error>
 }
 
 /// Ensure the workspace Postgres used by DB integration tests is running.
-fn ensure_test_postgres() -> Result<(), Box<dyn Error>> {
-    postgres::ensure_db(
-        &postgres_config(DEFAULT_POSTGRES_PORT),
-        &bootstrap_database,
-        &seed_database,
-    )
+fn ensure_test_postgres(port: u16) -> Result<(), Box<dyn Error>> {
+    postgres::ensure_db(&postgres_config(port), &bootstrap_database, &seed_database)
+}
+
+/// Resolve the Ankh Postgres port from `--port`, `ANKH_TEST_PG_PORT`, or the
+/// default.
+fn resolve_postgres_port(explicit: Option<u16>) -> Result<u16, Box<dyn Error>> {
+    postgres::resolve_port(explicit, POSTGRES_PORT_ENV_VAR, DEFAULT_POSTGRES_PORT)
 }
 
 /// Run frontend lint and format checks.
@@ -263,27 +285,25 @@ fn check_generated_typescript() -> Result<(), Box<dyn Error>> {
 fn run_db(command: &DbCommand) -> Result<(), Box<dyn Error>> {
     let (port, request) = match command {
         DbCommand::Start(args) => (
-            args.port,
+            resolve_postgres_port(args.port)?,
             DbRequest {
                 recreate: args.recreate,
-                status: false,
-                stop: false,
+                restart: args.restart,
+                ..DbRequest::default()
             },
         ),
         DbCommand::Stop => (
             DEFAULT_POSTGRES_PORT,
             DbRequest {
-                recreate: false,
-                status: false,
                 stop: true,
+                ..DbRequest::default()
             },
         ),
-        DbCommand::Status => (
-            DEFAULT_POSTGRES_PORT,
+        DbCommand::Status(args) => (
+            resolve_postgres_port(args.port)?,
             DbRequest {
-                recreate: false,
                 status: true,
-                stop: false,
+                ..DbRequest::default()
             },
         ),
     };
@@ -370,13 +390,16 @@ fn frontend_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    //! Drift guards keeping leaf xtask constants aligned with `ankh-db`.
+    //! Drift guards and CLI tests keeping leaf xtask constants aligned with
+    //! `ankh-db`.
 
     use std::fs;
 
+    use clap::Parser;
+
     use super::{
-        ANKH_SCHEMA_VERSION, DEFAULT_POSTGRES_PORT, bootstrap_init_sql, schema_sql_path,
-        workspace_root,
+        ANKH_SCHEMA_VERSION, Cli, DEFAULT_POSTGRES_PORT, DbCommand, POSTGRES_PORT_ENV_VAR,
+        TaskCommand, bootstrap_init_sql, schema_sql_path, workspace_root,
     };
 
     #[test]
@@ -411,10 +434,58 @@ mod tests {
     }
 
     #[test]
+    fn postgres_port_env_var_matches_ankh_db() {
+        let test_support_rs =
+            fs::read_to_string(workspace_root().join("crates/ankh-db/src/test_support.rs"))
+                .expect("read ankh-db test_support.rs");
+        let expected =
+            format!("pub const POSTGRES_PORT_ENV_VAR: &str = \"{POSTGRES_PORT_ENV_VAR}\";");
+        assert!(
+            test_support_rs.contains(&expected),
+            "ankh-xtask POSTGRES_PORT_ENV_VAR ({POSTGRES_PORT_ENV_VAR}) drifted from ankh-db/src/test_support.rs"
+        );
+    }
+
+    #[test]
     fn bootstrap_schema_path_and_init_sql_are_valid() {
         assert!(schema_sql_path().is_file(), "schema.sql must exist");
         let sql = bootstrap_init_sql();
         assert!(sql.contains(&format!("VALUES ({ANKH_SCHEMA_VERSION})")));
         assert!(sql.contains("INSERT INTO ankh_settings (id) VALUES (1)"));
+    }
+
+    #[test]
+    fn db_start_cli_accepts_restart_and_rejects_recreate_with_restart() {
+        let cli = Cli::try_parse_from(["ankh-xtask", "db", "start", "--restart"])
+            .expect("parse --restart");
+        match cli.command {
+            TaskCommand::Db(DbCommand::Start(args)) => {
+                assert!(args.restart);
+                assert!(!args.recreate);
+                assert_eq!(args.port, None);
+            }
+            _ => panic!("expected DbCommand::Start"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["ankh-xtask", "db", "start", "--recreate", "--restart"]).is_err()
+        );
+    }
+
+    #[test]
+    fn db_status_cli_accepts_optional_port() {
+        let default_cli =
+            Cli::try_parse_from(["ankh-xtask", "db", "status"]).expect("parse default db status");
+        match default_cli.command {
+            TaskCommand::Db(DbCommand::Status(args)) => assert_eq!(args.port, None),
+            _ => panic!("expected DbCommand::Status"),
+        }
+
+        let port_cli = Cli::try_parse_from(["ankh-xtask", "db", "status", "--port", "55499"])
+            .expect("parse db status --port");
+        match port_cli.command {
+            TaskCommand::Db(DbCommand::Status(args)) => assert_eq!(args.port, Some(55_499)),
+            _ => panic!("expected DbCommand::Status"),
+        }
     }
 }
