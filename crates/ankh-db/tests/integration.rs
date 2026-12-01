@@ -296,6 +296,38 @@ mod tests {
     }
 
     #[test]
+    fn disabled_sysadmin_login_verifies_password_before_reporting_disabled() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let db = fresh.get().await?;
+            let email = "admin@example.com";
+            let admin_id = db.add_sysadmin(email, PASSWORD).await?;
+            db.client()
+                .execute(
+                    "UPDATE sysadmins SET disabled_at = CURRENT_TIMESTAMP WHERE id = $1",
+                    &[&admin_id.0],
+                )
+                .await?;
+
+            let wrong_pw = db
+                .sysadmin_login(email, "wrong-password", LONG_TTL)
+                .await
+                .expect_err("wrong password must fail");
+            assert!(matches!(wrong_pw, Error::InvalidCredentials));
+
+            let right_pw = db
+                .sysadmin_login(email, PASSWORD, LONG_TTL)
+                .await
+                .expect_err("disabled sysadmin with right password must fail");
+            assert!(matches!(
+                right_pw,
+                Error::SysadminDisabled(ref addr) if addr == email
+            ));
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn device_auth_grant_consume_is_single_use_and_verifier_checked() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;

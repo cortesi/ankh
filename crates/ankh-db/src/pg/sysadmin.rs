@@ -61,11 +61,11 @@ pub async fn sysadmin_login(
     let created_at: DateTime<Utc> = row.get(2);
     let disabled_at: Option<DateTime<Utc>> = row.get(4);
 
+    verify_password(password, &password_hash)?;
+
     if disabled_at.is_some() {
         return Err(Error::SysadminDisabled(email.to_owned()));
     }
-
-    verify_password(password, &password_hash)?;
 
     // Update last_login_at
     db.client
