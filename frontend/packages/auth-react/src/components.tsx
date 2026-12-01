@@ -673,24 +673,33 @@ export function OrgMembersPanel({
   const [inviteEmail, setInviteEmail] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    try {
-      const [nextMembers, nextInvites] = await Promise.all([
-        api.orgs.listOrgMembers(orgId),
-        api.orgs.listOrgInvites(orgId).catch(() => []),
-      ]);
-      setMembers(nextMembers);
-      setInvites(nextInvites);
-      setError(null);
-    } catch (caught) {
-      setMembers([]);
-      setError(asMessage(caught));
-    }
-  };
-
   useEffect(() => {
-    void load();
-  }, [orgId]);
+    let current = true;
+    void (async () => {
+      try {
+        const [nextMembers, nextInvites] = await Promise.all([
+          api.orgs.listOrgMembers(orgId),
+          api.orgs.listOrgInvites(orgId).catch(() => []),
+        ]);
+        if (!current) {
+          return;
+        }
+        setMembers(nextMembers);
+        setInvites(nextInvites);
+        setError(null);
+      } catch (caught) {
+        if (!current) {
+          return;
+        }
+        setMembers([]);
+        setInvites([]);
+        setError(asMessage(caught));
+      }
+    })();
+    return () => {
+      current = false;
+    };
+  }, [api, orgId]);
 
   return (
     <div className={className}>

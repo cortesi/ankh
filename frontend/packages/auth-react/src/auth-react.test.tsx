@@ -644,6 +644,77 @@ describe("@ankh/auth-react", () => {
     expect(notify).toHaveBeenCalledWith("Cannot cancel invite", "error");
   });
 
+  it("ignores stale responses and clears stale invites when OrgMembersPanel changes orgId", async () => {
+    const member1: MemberInfo = {
+      user_id: "user-1",
+      username: "stale-user",
+      email: "stale@example.com",
+      role: "member",
+    };
+    const member2: MemberInfo = {
+      user_id: "user-2",
+      username: "fresh-user",
+      email: "fresh@example.com",
+      role: "member",
+    };
+    const invite2: InviteInfo = {
+      id: "invite-2",
+      email: "fresh-invite@example.com",
+      created_at: "2026-01-01T00:00:00Z",
+      expires_at: "2026-01-02T00:00:00Z",
+    };
+
+    let resolveFirst!: (value: MemberInfo[]) => void;
+    const firstMembers = new Promise<MemberInfo[]>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    const api = createMockApi({
+      orgs: {
+        listOrgMembers: vi.fn((id: string) => {
+          if (id === "org-1") {
+            return firstMembers;
+          }
+          if (id === "org-2") {
+            return Promise.resolve([member2]);
+          }
+          return Promise.reject(new Error("Failed to load org-3"));
+        }),
+        listOrgInvites: vi.fn(async (id: string) => (id === "org-2" ? [invite2] : [])),
+      },
+    });
+
+    const { rerender } = render(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel orgId="org-1" />
+      </AnkhApiProvider>,
+    );
+
+    rerender(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel orgId="org-2" />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("fresh-user")).toBeInTheDocument();
+    expect(screen.getByText("fresh-invite@example.com")).toBeInTheDocument();
+
+    resolveFirst([member1]);
+    await firstMembers;
+    await waitFor(() => expect(screen.getByText("fresh-user")).toBeInTheDocument());
+    expect(screen.queryByText("stale-user")).not.toBeInTheDocument();
+
+    rerender(
+      <AnkhApiProvider api={api}>
+        <OrgMembersPanel orgId="org-3" />
+      </AnkhApiProvider>,
+    );
+
+    expect(await screen.findByText("Failed to load org-3")).toBeInTheDocument();
+    expect(screen.queryByText("fresh-user")).not.toBeInTheDocument();
+    expect(screen.queryByText("fresh-invite@example.com")).not.toBeInTheDocument();
+  });
+
   it("surfaces errors when revoking a device session fails", async () => {
     const notify = vi.fn();
     const session: DeviceSessionInfo = {
