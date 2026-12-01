@@ -1671,6 +1671,107 @@ mod tests {
         }))
     }
 
+    /// Public and admin invite cancellation reject invites from another org
+    /// (and missing invites) with 404 without revoking the foreign invite.
+    #[test]
+    fn org_invite_cancel_rejects_foreign_and_missing_invites() -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, fresh| async move {
+            let (default_org_id, seeded_invite_id) = {
+                let db = fresh.get().await?;
+                let org = db.get_org_by_name(DEFAULT_ORG.name).await?;
+                let invites = db.list_org_invites(org.id).await?;
+                let invite = invites
+                    .into_iter()
+                    .find(|item| item.email == PENDING_ORG_INVITE.email)
+                    .expect("seeded pending invite");
+                (org.id, invite.id)
+            };
+
+            // A second user owns a separate org and must not cancel Default
+            // Org's invite.
+            let outsider = signup_cookie(
+                &harness,
+                "outsider@example.com",
+                "outsider",
+                "outsider-pass",
+            )
+            .await;
+            let created = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/orgs",
+                    &json!({ "name": "outsider-org", "display_name": "Outsider Org" }),
+                    Some(&outsider),
+                ))
+                .await
+                .expect("create outsider org");
+            let (status, _headers, body) = read_response(created).await;
+            assert_eq!(status, StatusCode::OK);
+            let outsider_org_id = parse_json(&body)["id"]
+                .as_str()
+                .expect("outsider org id")
+                .to_owned();
+
+            // Public API: cross-org cancel returns 404.
+            let cross_org = harness
+                .router()
+                .oneshot(empty_request(
+                    Method::DELETE,
+                    &format!("/api/v1/orgs/{outsider_org_id}/invites/{seeded_invite_id}"),
+                    Some(&outsider),
+                ))
+                .await
+                .expect("cross-org cancel");
+            assert_eq!(read_response(cross_org).await.0, StatusCode::NOT_FOUND);
+
+            // Public API: missing invite returns 404 (not 500).
+            let missing_id = Uuid::new_v4();
+            let missing = harness
+                .router()
+                .oneshot(empty_request(
+                    Method::DELETE,
+                    &format!("/api/v1/orgs/{outsider_org_id}/invites/{missing_id}"),
+                    Some(&outsider),
+                ))
+                .await
+                .expect("missing cancel");
+            assert_eq!(read_response(missing).await.0, StatusCode::NOT_FOUND);
+
+            // Admin API: invalid org id returns 400, foreign org returns 404.
+            let token = admin_token(&harness).await;
+            let bad_org = harness
+                .router()
+                .oneshot(empty_bearer_request(
+                    Method::DELETE,
+                    &format!("/admin/v1/orgs/not-a-uuid/invites/{seeded_invite_id}"),
+                    &token,
+                ))
+                .await
+                .expect("admin bad org id");
+            assert_eq!(read_response(bad_org).await.0, StatusCode::BAD_REQUEST);
+
+            let admin_cross = harness
+                .router()
+                .oneshot(empty_bearer_request(
+                    Method::DELETE,
+                    &format!("/admin/v1/orgs/{outsider_org_id}/invites/{seeded_invite_id}"),
+                    &token,
+                ))
+                .await
+                .expect("admin cross-org cancel");
+            assert_eq!(read_response(admin_cross).await.0, StatusCode::NOT_FOUND);
+
+            // The original invite in Default Org is still pending.
+            let db = fresh.get().await?;
+            let remaining = db.list_org_invites(default_org_id).await?;
+            assert!(
+                remaining.iter().any(|item| item.id == seeded_invite_id),
+                "foreign invite should remain pending"
+            );
+            Ok(())
+        }))
+    }
+
     /// A waitlisted user signs up successfully but is blocked (403) from
     /// product routes, while still reaching endpoints they need (e.g.
     /// `me`).

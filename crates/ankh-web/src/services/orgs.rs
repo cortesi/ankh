@@ -350,11 +350,22 @@ pub async fn cancel_org_invite(
     let invite_id: ankh_types::OrgInviteId = invite_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_INVITE_ID))?;
-    let (db, _) = load_org_for_privileged_member(state, email, org_id).await?;
+    let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
+
+    let invites = db
+        .list_org_invites(org_id)
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if !invites.iter().any(|invite| invite.id == invite_id) {
+        return Err(ApiError::not_found(errors::INVALID_ORG_INVITE));
+    }
 
     db.cancel_org_invite(invite_id)
         .await
-        .map_err(|err| ApiError::internal(err.to_string()))
+        .map_err(|err| match err {
+            DbError::OrgInviteNotFound(_) => ApiError::not_found(errors::INVALID_ORG_INVITE),
+            _ => ApiError::internal(err.to_string()),
+        })
 }
 
 /// Remove a member from an organization.

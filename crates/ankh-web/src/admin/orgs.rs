@@ -564,6 +564,7 @@ pub async fn cancel_invite(
     Extension(state): Extension<AnkhWebState>,
     Path((id, invite_id)): Path<(String, String)>,
 ) -> AdminResult<impl IntoResponse> {
+    let org_id = parse_org_id(id.as_str())?;
     let invite_id_value = parse_org_invite_id(invite_id.as_str())?;
     let result = async {
         let db = state
@@ -571,6 +572,16 @@ pub async fn cancel_invite(
             .get()
             .await
             .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
+        let invites = db
+            .list_org_invites(org_id)
+            .await
+            .map_err(|error| match error {
+                DbError::OrgMissing(_) => AdminError::not_found("org not found"),
+                _ => AdminError::internal(format!("list invites error: {error}")),
+            })?;
+        if !invites.iter().any(|invite| invite.id == invite_id_value) {
+            return Err(AdminError::not_found("invite not found"));
+        }
         db.cancel_org_invite(invite_id_value)
             .await
             .map_err(|error| match error {
