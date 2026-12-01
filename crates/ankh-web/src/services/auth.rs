@@ -161,14 +161,19 @@ pub async fn signup(
             }
         }
 
-        let token = db
-            .create_token(
-                email.as_str(),
-                TokenKind::EmailVerification,
-                EMAIL_VERIFICATION_TTL,
+        let token = if waitlist_enabled {
+            None
+        } else {
+            Some(
+                db.create_token(
+                    email.as_str(),
+                    TokenKind::EmailVerification,
+                    EMAIL_VERIFICATION_TTL,
+                )
+                .await
+                .map_err(|err| ApiError::internal(err.to_string()))?,
             )
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+        };
 
         let session_id = db
             .signin(email.as_str(), password.as_str(), DEFAULT_SESSION_TTL)
@@ -180,7 +185,7 @@ pub async fn signup(
     // Waitlisted signups confirm nothing yet: skip the verification email so a
     // waitlist launch needs no real mailer and mints no dead tokens. The
     // account is verified later, after release.
-    if !waitlisted {
+    if let Some(verification_token) = verification_token {
         let verification_url = state
             .mail()
             .action_url("/verify-email", verification_token.as_str());

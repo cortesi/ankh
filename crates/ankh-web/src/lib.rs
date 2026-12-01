@@ -1266,7 +1266,7 @@ mod tests {
     /// Signup while waitlist mode is enabled marks the account waitlisted.
     #[test]
     fn signup_is_waitlisted_when_waitlist_enabled() -> ankh_db::Result<()> {
-        block_on(with_mail_harness(|harness, fresh, _mailer| async move {
+        block_on(with_mail_harness(|harness, fresh, mailer| async move {
             fresh.get().await?.set_waitlist_enabled(true).await?;
 
             let response = harness
@@ -1292,6 +1292,22 @@ mod tests {
                 String::from_utf8_lossy(&body)
             );
             assert_eq!(parse_json(&body)["waitlisted"], json!(true));
+            assert!(
+                mailer.take_sent().is_empty(),
+                "waitlisted signup should not send a verification email"
+            );
+            assert!(
+                fresh
+                    .get()
+                    .await?
+                    .latest_token_created_at(
+                        "dave@example.com",
+                        ankh_db::TokenKind::EmailVerification,
+                    )
+                    .await?
+                    .is_none(),
+                "waitlisted signup should not mint an email verification token"
+            );
             Ok(())
         }))
     }
