@@ -310,6 +310,9 @@ impl Config {
     pub fn path(filename: &str) -> crate::Result<PathBuf>;
 
     /// Save config to an explicit path.
+    ///
+    /// On Unix platforms, the file is created and tightened to mode `0600` so
+    /// stored bearer tokens are not readable by other local users.
     pub fn save_to_path(&self, path: &Path) -> crate::Result<()>;
 
     /// Set the default profile.

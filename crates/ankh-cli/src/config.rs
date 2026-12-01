@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -61,12 +61,15 @@ impl Config {
     }
 
     /// Save config to an explicit path.
+    ///
+    /// On Unix platforms, the file is created and tightened to mode `0600` so
+    /// stored bearer tokens are not readable by other local users.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        write_private_file(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -113,5 +116,107 @@ impl Profile {
         }
 
         Ok(token)
+    }
+}
+
+/// Write `bytes` to `path`, creating and enforcing `0600` permissions on Unix.
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::{
+        fs::{OpenOptions, Permissions},
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// Write `bytes` to `path` on non-Unix platforms.
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests for saved CLI configuration files.
+
+    use std::{
+        env, fs,
+        path::PathBuf,
+        process,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::Config;
+
+    /// Monotonic counter for unique test temp directories.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// RAII guard for a temporary directory removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        /// Create a unique temporary directory for one test.
+        fn new(label: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                env::temp_dir().join(format!("ankh-cli-config-{label}-{}-{id}", process::id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// Saving a new config creates it with `0600`, and re-saving tightens a
+    /// pre-existing `0644` file to `0600`.
+    #[cfg(unix)]
+    #[test]
+    fn save_to_path_sets_and_tightens_owner_only_permissions() {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+        let temp = TempDir::new("perms");
+        let path = temp.0.join("nested").join("cli.toml");
+
+        let mut config = Config::default();
+        config.set_default_profile("dev");
+        let profile = config.get_or_create_profile("dev", "http://localhost:8080");
+        profile.token = Some("secret-token".to_owned());
+
+        config.save_to_path(&path).expect("save new config");
+        let mode = fs::metadata(&path)
+            .expect("stat new config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        fs::set_permissions(&path, Permissions::from_mode(0o644))
+            .expect("widen permissions to simulate legacy file");
+        config.save_to_path(&path).expect("resave config");
+        let tightened = fs::metadata(&path)
+            .expect("stat resaved config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened, 0o600);
+
+        let loaded = Config::load_from_path(&path).expect("reload saved config");
+        let (name, loaded_profile) = loaded.get_profile(None).expect("get default profile");
+        assert_eq!(name, "dev");
+        assert_eq!(loaded_profile.token.as_deref(), Some("secret-token"));
     }
 }
