@@ -1,13 +1,10 @@
 //! Shared sysadmin authentication handlers.
 
-use std::{num::NonZeroU32, sync::OnceLock};
-
-use ankh_constants::{ADMIN_LOGIN_GLOBAL_RATE_PER_MINUTE, DEFAULT_SYSADMIN_TOKEN_TTL};
+use ankh_constants::DEFAULT_SYSADMIN_TOKEN_TTL;
 use ankh_db::Error as DbError;
 use ankh_types::admin::{AdminLoginRequest, LoginResponse};
 use axum::{Extension, Json, http::StatusCode, response::IntoResponse};
 use chrono::Utc;
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 
 use super::{
     audit::{AdminAuditEvent, AdminAuditResult, RequestContext, emit_admin_audit},
@@ -16,25 +13,13 @@ use super::{
 };
 use crate::AnkhWebState;
 
-/// Rate limiter for sysadmin login attempts.
-fn login_rate_limiter() -> &'static DefaultDirectRateLimiter {
-    static LIMITER: OnceLock<DefaultDirectRateLimiter> = OnceLock::new();
-    LIMITER.get_or_init(|| {
-        RateLimiter::direct(Quota::per_minute(
-            NonZeroU32::new(ADMIN_LOGIN_GLOBAL_RATE_PER_MINUTE).expect("nonzero rate"),
-        ))
-    })
-}
-
 /// Authenticate a sysadmin and return a bearer token.
 pub async fn login(
     ctx: RequestContext,
     Extension(state): Extension<AnkhWebState>,
     Json(request): Json<AdminLoginRequest>,
 ) -> AdminResult<impl IntoResponse> {
-    if login_rate_limiter().check().is_err() {
-        return Err(AdminError::rate_limited("too many login attempts"));
-    }
+    state.rate_limiters().check_admin_login()?;
     let email = request.email.trim().to_lowercase();
     if email.is_empty() {
         return Err(AdminError::bad_request("email is required"));

@@ -1,12 +1,20 @@
 //! Shared Ankh web application state.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
-use ankh_constants::DEVICE_SESSION_LIMIT;
+use ankh_constants::{
+    ADMIN_LOGIN_GLOBAL_RATE_PER_MINUTE, DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE, DEVICE_SESSION_LIMIT,
+    PASSWORD_RESET_GLOBAL_PER_HOUR, PASSWORD_RESET_RATE_PER_HOUR, SIGNUP_GLOBAL_PER_HOUR,
+    SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE,
+};
 use ankh_db::AnkhDbPool;
 
 use crate::{
     admin::{AdminAudit, TracingAdminAudit},
+    auth::RateLimiters,
     hooks::{NoopProductHooks, ProductHooks},
     mail::MailState,
 };
@@ -52,6 +60,63 @@ impl Default for DeviceAuthConfig {
     }
 }
 
+/// Rate limits for public authentication, device exchange, and admin login
+/// endpoints.
+///
+/// Each field is a non-zero request quota for its fixed window (per minute or
+/// per hour) and defaults to the corresponding constant in `ankh-constants`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RateLimitConfig {
+    /// Per-identifier login attempts allowed each minute (shared by web and
+    /// device login).
+    pub user_login_per_minute: NonZeroU32,
+    /// Total login attempts allowed each minute across all identifiers.
+    pub user_login_global_per_minute: NonZeroU32,
+    /// Per-email signup attempts allowed each hour.
+    pub signup_per_hour: NonZeroU32,
+    /// Total signup attempts allowed each hour across all emails.
+    pub signup_global_per_hour: NonZeroU32,
+    /// Per-email password reset attempts allowed each hour.
+    pub password_reset_per_hour: NonZeroU32,
+    /// Total password reset attempts allowed each hour across all emails.
+    pub password_reset_global_per_hour: NonZeroU32,
+    /// Per-IP device authorization exchange attempts allowed each minute.
+    pub device_auth_exchange_per_minute: NonZeroU32,
+    /// Total sysadmin login attempts allowed each minute.
+    pub admin_login_global_per_minute: NonZeroU32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            user_login_per_minute: const {
+                NonZeroU32::new(USER_LOGIN_RATE_PER_MINUTE).expect("non-zero rate limit")
+            },
+            user_login_global_per_minute: const {
+                NonZeroU32::new(USER_LOGIN_GLOBAL_PER_MINUTE).expect("non-zero rate limit")
+            },
+            signup_per_hour: const {
+                NonZeroU32::new(SIGNUP_RATE_PER_HOUR).expect("non-zero rate limit")
+            },
+            signup_global_per_hour: const {
+                NonZeroU32::new(SIGNUP_GLOBAL_PER_HOUR).expect("non-zero rate limit")
+            },
+            password_reset_per_hour: const {
+                NonZeroU32::new(PASSWORD_RESET_RATE_PER_HOUR).expect("non-zero rate limit")
+            },
+            password_reset_global_per_hour: const {
+                NonZeroU32::new(PASSWORD_RESET_GLOBAL_PER_HOUR).expect("non-zero rate limit")
+            },
+            device_auth_exchange_per_minute: const {
+                NonZeroU32::new(DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE).expect("non-zero rate limit")
+            },
+            admin_login_global_per_minute: const {
+                NonZeroU32::new(ADMIN_LOGIN_GLOBAL_RATE_PER_MINUTE).expect("non-zero rate limit")
+            },
+        }
+    }
+}
+
 /// Shared Ankh web configuration.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnkhWebConfig {
@@ -59,9 +124,15 @@ pub struct AnkhWebConfig {
     pub cookie: CookieConfig,
     /// Device authorization behavior.
     pub device_auth: DeviceAuthConfig,
+    /// Authentication and admin login rate limits.
+    pub rate_limits: RateLimitConfig,
 }
 
-/// Shared state required by the mountable Ankh public routers.
+/// Shared state required by the mountable Ankh public and admin routers.
+///
+/// Cloning shares the same underlying rate-limiter buckets, pools, and sinks
+/// within one server instance, while separately constructed states have
+/// independent rate limiters.
 #[derive(Clone)]
 pub struct AnkhWebState {
     /// Ankh identity database pool.
@@ -70,6 +141,8 @@ pub struct AnkhWebState {
     mail: MailState,
     /// Runtime web configuration.
     config: AnkhWebConfig,
+    /// Instance-scoped rate limiters for public auth and admin login endpoints.
+    rate_limiters: Arc<RateLimiters>,
     /// Product cleanup hooks.
     hooks: Arc<dyn ProductHooks>,
     /// Admin audit event sink.
@@ -90,10 +163,12 @@ impl AnkhWebState {
     /// Build shared web state with explicit config and no-op hooks.
     #[must_use]
     pub fn with_config(db_pool: AnkhDbPool, mail: MailState, config: AnkhWebConfig) -> Self {
+        let rate_limiters = Arc::new(RateLimiters::new(&config.rate_limits));
         Self {
             db_pool,
             mail,
             config,
+            rate_limiters,
             hooks: Arc::new(NoopProductHooks),
             admin_audit: Arc::new(TracingAdminAudit),
             hook_failures: Arc::new(Mutex::new(Vec::new())),
@@ -131,6 +206,12 @@ impl AnkhWebState {
     #[must_use]
     pub fn config(&self) -> &AnkhWebConfig {
         &self.config
+    }
+
+    /// Return the instance-scoped auth and admin rate limiters.
+    #[must_use]
+    pub(crate) fn rate_limiters(&self) -> &RateLimiters {
+        &self.rate_limiters
     }
 
     /// Return the installed product hooks.

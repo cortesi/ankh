@@ -1,16 +1,13 @@
 //! Server-side authentication helpers and extractors.
 
 use std::{
-    num::NonZeroU32,
-    sync::OnceLock,
+    hash::Hash,
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ankh_constants::{
-    PASSWORD_RESET_GLOBAL_PER_HOUR, PASSWORD_RESET_RATE_PER_HOUR, SESSION_TOUCH_STALE_AFTER,
-    SIGNUP_GLOBAL_PER_HOUR, SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE,
-    USER_LOGIN_RATE_PER_MINUTE,
-};
+use ankh_constants::SESSION_TOUCH_STALE_AFTER;
 use ankh_db::{DeviceSession, Error as DbError, Session, UserRef};
 use axum::{
     extract::FromRequestParts,
@@ -23,14 +20,19 @@ use axum::{
 use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
 
 use crate::{
+    admin::AdminError,
     api::ApiError,
     errors,
-    state::{AnkhWebState, CookieConfig},
+    state::{AnkhWebState, CookieConfig, RateLimitConfig},
 };
 
-/// Shared auth rate limiters keyed by action and subject.
-struct AuthRateLimiters {
-    /// Per-email login limiter.
+/// Number of keyed rate-limit checks between opportunistic idle-key evictions.
+const KEYED_EVICTION_INTERVAL: u64 = 1024;
+
+/// Instance-scoped rate limiters for public authentication, device exchange,
+/// and admin login endpoints.
+pub struct RateLimiters {
+    /// Per-identifier login limiter.
     login_by_email: DefaultKeyedRateLimiter<String>,
     /// Global login limiter.
     login_global: DefaultDirectRateLimiter,
@@ -38,77 +40,105 @@ struct AuthRateLimiters {
     signup_by_email: DefaultKeyedRateLimiter<String>,
     /// Global signup limiter.
     signup_global: DefaultDirectRateLimiter,
-    /// Per-email reset limiter.
+    /// Per-email password reset limiter.
     reset_by_email: DefaultKeyedRateLimiter<String>,
-    /// Global reset limiter.
+    /// Global password reset limiter.
     reset_global: DefaultDirectRateLimiter,
+    /// Per-IP device authorization exchange limiter (`None` for absent or
+    /// unparseable client IP headers).
+    device_exchange_by_ip: DefaultKeyedRateLimiter<Option<IpAddr>>,
+    /// Global sysadmin login limiter.
+    admin_login_global: DefaultDirectRateLimiter,
+    /// Counter driving periodic idle-key cleanup without background tasks.
+    keyed_checks: AtomicU64,
 }
 
-impl AuthRateLimiters {
-    /// Build the shared auth limiter set.
-    fn new() -> Self {
+impl RateLimiters {
+    /// Build a fresh limiter set from the supplied rate-limit configuration.
+    pub fn new(config: &RateLimitConfig) -> Self {
         Self {
-            login_by_email: RateLimiter::keyed(Quota::per_minute(nonzero(
-                USER_LOGIN_RATE_PER_MINUTE,
-            ))),
-            login_global: RateLimiter::direct(Quota::per_minute(nonzero(
-                USER_LOGIN_GLOBAL_PER_MINUTE,
-            ))),
-            signup_by_email: RateLimiter::keyed(Quota::per_hour(nonzero(SIGNUP_RATE_PER_HOUR))),
-            signup_global: RateLimiter::direct(Quota::per_hour(nonzero(SIGNUP_GLOBAL_PER_HOUR))),
-            reset_by_email: RateLimiter::keyed(Quota::per_hour(nonzero(
-                PASSWORD_RESET_RATE_PER_HOUR,
-            ))),
-            reset_global: RateLimiter::direct(Quota::per_hour(nonzero(
-                PASSWORD_RESET_GLOBAL_PER_HOUR,
-            ))),
+            login_by_email: RateLimiter::keyed(Quota::per_minute(config.user_login_per_minute)),
+            login_global: RateLimiter::direct(Quota::per_minute(
+                config.user_login_global_per_minute,
+            )),
+            signup_by_email: RateLimiter::keyed(Quota::per_hour(config.signup_per_hour)),
+            signup_global: RateLimiter::direct(Quota::per_hour(config.signup_global_per_hour)),
+            reset_by_email: RateLimiter::keyed(Quota::per_hour(config.password_reset_per_hour)),
+            reset_global: RateLimiter::direct(Quota::per_hour(
+                config.password_reset_global_per_hour,
+            )),
+            device_exchange_by_ip: RateLimiter::keyed(Quota::per_minute(
+                config.device_auth_exchange_per_minute,
+            )),
+            admin_login_global: RateLimiter::direct(Quota::per_minute(
+                config.admin_login_global_per_minute,
+            )),
+            keyed_checks: AtomicU64::new(0),
         }
     }
-}
 
-/// Return the lazily initialized auth limiter set.
-fn auth_rate_limiters() -> &'static AuthRateLimiters {
-    static LIMITERS: OnceLock<AuthRateLimiters> = OnceLock::new();
-    LIMITERS.get_or_init(AuthRateLimiters::new)
-}
-
-/// Convert a positive integer into `NonZeroU32`.
-fn nonzero(value: u32) -> NonZeroU32 {
-    NonZeroU32::new(value).expect("non-zero rate limit")
-}
-
-/// Apply a global limiter and a per-email limiter, returning the shared
-/// rate-limited error if either rejects the request.
-fn enforce_rate_limit(
-    global: &DefaultDirectRateLimiter,
-    by_email: &DefaultKeyedRateLimiter<String>,
-    email: &str,
-) -> Result<(), ApiError> {
-    if global.check().is_err() {
-        return Err(rate_limited());
+    /// Opportunistically evict idle keys so long-running servers bound memory
+    /// without spawning background tasks.
+    fn maybe_prune_keyed<K>(&self, limiter: &DefaultKeyedRateLimiter<K>)
+    where
+        K: Eq + Hash + Clone,
+    {
+        let count = self.keyed_checks.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_multiple_of(KEYED_EVICTION_INTERVAL) {
+            limiter.retain_recent();
+            limiter.shrink_to_fit();
+        }
     }
-    if by_email.check_key(&email.to_string()).is_err() {
-        return Err(rate_limited());
+
+    /// Enforce a per-key limiter before the global limiter so a flood targeting
+    /// one identifier cannot drain global quota for unrelated users.
+    fn check_keyed_and_global(
+        &self,
+        by_key: &DefaultKeyedRateLimiter<String>,
+        global: &DefaultDirectRateLimiter,
+        key: &str,
+    ) -> Result<(), ApiError> {
+        self.maybe_prune_keyed(by_key);
+        if by_key.check_key(&key.to_owned()).is_err() {
+            return Err(rate_limited());
+        }
+        if global.check().is_err() {
+            return Err(rate_limited());
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Apply global and per-email login rate limits.
-pub fn enforce_login_rate_limit(email: &str) -> Result<(), ApiError> {
-    let limiters = auth_rate_limiters();
-    enforce_rate_limit(&limiters.login_global, &limiters.login_by_email, email)
-}
+    /// Apply per-identifier and global login rate limits.
+    pub fn check_login(&self, identifier: &str) -> Result<(), ApiError> {
+        self.check_keyed_and_global(&self.login_by_email, &self.login_global, identifier)
+    }
 
-/// Apply global and per-email signup rate limits.
-pub fn enforce_signup_rate_limit(email: &str) -> Result<(), ApiError> {
-    let limiters = auth_rate_limiters();
-    enforce_rate_limit(&limiters.signup_global, &limiters.signup_by_email, email)
-}
+    /// Apply per-email and global signup rate limits.
+    pub fn check_signup(&self, email: &str) -> Result<(), ApiError> {
+        self.check_keyed_and_global(&self.signup_by_email, &self.signup_global, email)
+    }
 
-/// Apply global and per-email password reset rate limits.
-pub fn enforce_password_reset_rate_limit(email: &str) -> Result<(), ApiError> {
-    let limiters = auth_rate_limiters();
-    enforce_rate_limit(&limiters.reset_global, &limiters.reset_by_email, email)
+    /// Apply per-email and global password reset rate limits.
+    pub fn check_password_reset(&self, email: &str) -> Result<(), ApiError> {
+        self.check_keyed_and_global(&self.reset_by_email, &self.reset_global, email)
+    }
+
+    /// Apply the per-IP device token exchange rate limit.
+    pub fn check_device_exchange(&self, ip: Option<IpAddr>) -> Result<(), ApiError> {
+        self.maybe_prune_keyed(&self.device_exchange_by_ip);
+        if self.device_exchange_by_ip.check_key(&ip).is_err() {
+            return Err(too_many_requests("too many auth attempts"));
+        }
+        Ok(())
+    }
+
+    /// Apply the global sysadmin login rate limit.
+    pub fn check_admin_login(&self) -> Result<(), AdminError> {
+        if self.admin_login_global.check().is_err() {
+            return Err(AdminError::rate_limited("too many login attempts"));
+        }
+        Ok(())
+    }
 }
 
 /// Current unix epoch timestamp in seconds.
@@ -358,12 +388,21 @@ pub const SET_COOKIE_HEADER: HeaderName = SET_COOKIE;
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests for cookie extraction across multiple `Cookie` headers.
+    //! Unit tests for cookie extraction and instance-scoped rate limiters.
+
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        num::NonZeroU32,
+    };
 
     use axum::http::{HeaderMap, HeaderValue, header::COOKIE};
 
-    use super::current_session_id;
-    use crate::CookieConfig;
+    use super::{RateLimiters, current_session_id};
+    use crate::{CookieConfig, RateLimitConfig};
+
+    fn nz(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).expect("non-zero test rate limit")
+    }
 
     /// A session cookie in a subsequent `Cookie` header (HTTP/2 style) is
     /// found.
@@ -394,5 +433,80 @@ mod tests {
         headers.append(COOKIE, HeaderValue::from_static("lang=en"));
 
         assert_eq!(current_session_id(&headers, &config), None);
+    }
+
+    /// Exhausting one identifier's per-key quota rejects further calls for that
+    /// identifier without draining the global bucket for other users.
+    #[test]
+    fn rate_limiters_enforce_per_key_without_draining_global() {
+        let limiters = RateLimiters::new(&RateLimitConfig {
+            user_login_per_minute: nz(2),
+            user_login_global_per_minute: nz(3),
+            ..RateLimitConfig::default()
+        });
+
+        assert!(limiters.check_login("flood@example.com").is_ok());
+        assert!(limiters.check_login("flood@example.com").is_ok());
+        assert!(limiters.check_login("flood@example.com").is_err());
+        assert!(limiters.check_login("flood@example.com").is_err());
+        assert!(limiters.check_login("flood@example.com").is_err());
+
+        // Global bucket still has 1 token left because rejected per-key calls
+        // did not consume global quota.
+        assert!(limiters.check_login("other@example.com").is_ok());
+        assert!(limiters.check_login("third@example.com").is_err());
+    }
+
+    /// Global quota caps total attempts across distinct identifiers.
+    #[test]
+    fn rate_limiters_enforce_global_limit_across_keys() {
+        let limiters = RateLimiters::new(&RateLimitConfig {
+            user_login_per_minute: nz(5),
+            user_login_global_per_minute: nz(2),
+            ..RateLimitConfig::default()
+        });
+
+        assert!(limiters.check_login("a@example.com").is_ok());
+        assert!(limiters.check_login("b@example.com").is_ok());
+        assert!(limiters.check_login("c@example.com").is_err());
+    }
+
+    /// Two separately constructed `RateLimiters` instances keep completely
+    /// independent buckets for every endpoint.
+    #[test]
+    fn rate_limiters_are_isolated_between_instances() {
+        let config = RateLimitConfig {
+            user_login_per_minute: nz(2),
+            user_login_global_per_minute: nz(2),
+            signup_per_hour: nz(2),
+            signup_global_per_hour: nz(2),
+            password_reset_per_hour: nz(2),
+            password_reset_global_per_hour: nz(2),
+            device_auth_exchange_per_minute: nz(2),
+            admin_login_global_per_minute: nz(2),
+        };
+        let first = RateLimiters::new(&config);
+        let second = RateLimiters::new(&config);
+        let ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+
+        for _ in 0..2 {
+            assert!(first.check_login("alice@example.com").is_ok());
+            assert!(first.check_signup("alice@example.com").is_ok());
+            assert!(first.check_password_reset("alice@example.com").is_ok());
+            assert!(first.check_device_exchange(ip).is_ok());
+            assert!(first.check_admin_login().is_ok());
+        }
+        assert!(first.check_login("alice@example.com").is_err());
+        assert!(first.check_signup("alice@example.com").is_err());
+        assert!(first.check_password_reset("alice@example.com").is_err());
+        assert!(first.check_device_exchange(ip).is_err());
+        assert!(first.check_admin_login().is_err());
+
+        // Second instance starts fresh for every limiter.
+        assert!(second.check_login("alice@example.com").is_ok());
+        assert!(second.check_signup("alice@example.com").is_ok());
+        assert!(second.check_password_reset("alice@example.com").is_ok());
+        assert!(second.check_device_exchange(ip).is_ok());
+        assert!(second.check_admin_login().is_ok());
     }
 }

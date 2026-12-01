@@ -12,10 +12,7 @@ use ankh_types::UserInfo;
 
 use crate::{
     api::{ApiError, ApiResult},
-    auth::{
-        bad_request, enforce_login_rate_limit, enforce_password_reset_rate_limit,
-        enforce_signup_rate_limit, now_epoch_secs, too_many_requests,
-    },
+    auth::{bad_request, now_epoch_secs, too_many_requests},
     errors,
     hooks::DeviceSessionsRevoked,
     state::AnkhWebState,
@@ -51,7 +48,7 @@ pub async fn signup(
     let email = normalize_email(email.as_str());
     validate_email(email.as_str()).map_err(bad_request)?;
     validate_password(password.as_str()).map_err(bad_request)?;
-    enforce_signup_rate_limit(email.as_str())?;
+    state.rate_limiters().check_signup(email.as_str())?;
 
     let invite_token = invite_token
         .and_then(|token| (!token.trim().is_empty()).then_some(token.trim().to_string()));
@@ -225,7 +222,7 @@ pub async fn login(
     } else {
         identifier.to_lowercase()
     };
-    enforce_login_rate_limit(identifier.as_str())?;
+    state.rate_limiters().check_login(identifier.as_str())?;
 
     let db = state
         .db_pool()
@@ -404,7 +401,7 @@ pub async fn resend_verification(state: &AnkhWebState, session: &Session) -> Api
 pub async fn request_password_reset(state: &AnkhWebState, email: String) -> ApiResult<()> {
     let email = normalize_email(email.as_str());
     validate_email(email.as_str()).map_err(bad_request)?;
-    enforce_password_reset_rate_limit(email.as_str())?;
+    state.rate_limiters().check_password_reset(email.as_str())?;
 
     let token = {
         let db = state

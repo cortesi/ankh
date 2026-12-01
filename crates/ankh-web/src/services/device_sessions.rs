@@ -1,11 +1,8 @@
 //! Device-session services.
 
-use std::{num::NonZeroU32, sync::OnceLock};
+use std::net::IpAddr;
 
-use ankh_constants::{
-    DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE, DEVICE_AUTH_GRANT_TTL, DEVICE_NAME_MAX_LEN,
-    DEVICE_SESSION_TTL,
-};
+use ankh_constants::{DEVICE_AUTH_GRANT_TTL, DEVICE_NAME_MAX_LEN, DEVICE_SESSION_TTL};
 use ankh_db::{
     AnkhDb, CreatedDeviceSession, DeviceAuthGrantRequest, DeviceSession, Error as DbError, Session,
     UserRef,
@@ -17,12 +14,11 @@ use ankh_types::{
 };
 use axum::http::HeaderMap;
 use chrono::Utc;
-use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use url::Url;
 
 use crate::{
     api::{ApiError, ApiResult, DeviceAuthError},
-    auth::{bad_request, enforce_login_rate_limit},
+    auth::bad_request,
     errors,
     hooks::DeviceSessionsRevoked,
     services::auth::{normalize_email, validate_email},
@@ -34,45 +30,23 @@ use crate::{
 /// the name of the replacement; the two must stay identical.
 const BROWSER_DEVICE_NAME: &str = "Browser Player";
 
-/// Shared rate limiters for device authorization flows.
-struct DeviceAuthRateLimiters {
-    /// Rate limit auth exchanges per IP.
-    exchange_by_ip: DefaultKeyedRateLimiter<String>,
-}
-
-/// Fetch or initialize the device auth rate limiters.
-fn device_auth_rate_limiters() -> &'static DeviceAuthRateLimiters {
-    static LIMITERS: OnceLock<DeviceAuthRateLimiters> = OnceLock::new();
-    LIMITERS.get_or_init(|| DeviceAuthRateLimiters {
-        exchange_by_ip: RateLimiter::keyed(Quota::per_minute(nonzero(
-            DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE,
-        ))),
-    })
-}
-
-/// Convert a u32 to a non-zero value.
-fn nonzero(value: u32) -> NonZeroU32 {
-    NonZeroU32::new(value).expect("non-zero rate limit")
-}
-
-/// Extract the client IP from proxy headers.
-fn extract_client_ip(headers: &HeaderMap) -> String {
+/// Extract and canonicalize the client IP from proxy headers.
+///
+/// Checks the first hop of `x-forwarded-for`, then falls back to `x-real-ip`.
+/// Returns `None` when absent or unparseable so malformed headers collapse into
+/// a single fallback rate-limit bucket instead of bypassing per-IP limits.
+fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-/// Enforce the auth exchange rate limit for an IP.
-fn enforce_exchange_rate_limit(ip: &str) -> ApiResult<()> {
-    let limiters = device_auth_rate_limiters();
-    if limiters.exchange_by_ip.check_key(&ip.to_string()).is_err() {
-        return Err(ApiError::too_many_requests("too many auth attempts"));
-    }
-    Ok(())
+        .and_then(|value| value.trim().parse().ok())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse().ok())
+        })
 }
 
 /// Derive the display status for a device session.
@@ -300,7 +274,7 @@ pub async fn exchange_device_token(
     request: DeviceTokenRequest,
 ) -> Result<DeviceTokenResponse, DeviceAuthError> {
     let ip = extract_client_ip(headers);
-    enforce_exchange_rate_limit(ip.as_str())?;
+    state.rate_limiters().check_device_exchange(ip)?;
 
     let mut db = state
         .db_pool()
@@ -360,7 +334,7 @@ pub async fn device_login(
     let email = normalize_email(request.email.as_str());
     validate_email(email.as_str()).map_err(bad_request)?;
     let device_name = validate_device_name(request.device_name.as_str())?;
-    enforce_login_rate_limit(email.as_str())?;
+    state.rate_limiters().check_login(email.as_str())?;
 
     let mut db = state
         .db_pool()
@@ -456,5 +430,45 @@ async fn dispatch_device_sessions_revoked(state: &AnkhWebState, payload: DeviceS
     }
     if let Err(error) = state.hooks().on_device_sessions_revoked(payload).await {
         state.record_hook_failure("on_device_sessions_revoked", error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for client IP extraction used by device exchange rate limits.
+
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use axum::http::{HeaderMap, HeaderValue};
+
+    use super::extract_client_ip;
+
+    /// Client IP extraction prefers `x-forwarded-for`, falls back to
+    /// `x-real-ip`, canonicalizes IPv6 representations, and collapses invalid
+    /// headers into `None`.
+    #[test]
+    fn extract_client_ip_canonicalizes_and_falls_back() {
+        let mut xff = HeaderMap::new();
+        xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static(" 203.0.113.7 , 10.0.0.1 "),
+        );
+        assert_eq!(
+            extract_client_ip(&xff),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+        );
+
+        let mut v6_expanded = HeaderMap::new();
+        v6_expanded.insert("x-forwarded-for", HeaderValue::from_static("2001:0db8::1"));
+        let mut v6_compact = HeaderMap::new();
+        v6_compact.insert("x-real-ip", HeaderValue::from_static("2001:db8::1"));
+        let expected_v6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)));
+        assert_eq!(extract_client_ip(&v6_expanded), expected_v6);
+        assert_eq!(extract_client_ip(&v6_compact), expected_v6);
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert("x-forwarded-for", HeaderValue::from_static("spoofed-junk"));
+        assert_eq!(extract_client_ip(&invalid), None);
+        assert_eq!(extract_client_ip(&HeaderMap::new()), None);
     }
 }

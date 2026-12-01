@@ -93,7 +93,7 @@ Shared Ankh web services, extractors, routers, hooks, and audit seams.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-db, ankh-mail, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo
-- Items: 91
+- Items: 92
 - Exposes: ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common
 
 ## ankh-demo

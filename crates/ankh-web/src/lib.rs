@@ -24,14 +24,14 @@ pub use hooks::{
     NamespaceStatusChanged, NoopProductHooks, OrgMemberRemoved, ProductHooks,
 };
 pub use mail::{MailState, MailTransport};
-pub use state::{AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig};
+pub use state::{AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig, RateLimitConfig};
 
 #[cfg(test)]
 mod tests {
     //! Smoke tests and ignored DB-backed router tests for the public web
     //! harness.
 
-    use std::{future::Future, sync::Arc};
+    use std::{future::Future, num::NonZeroU32, sync::Arc};
 
     use ankh_constants::{DEVICE_AUTH_EXCHANGE_RATE_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE};
     use ankh_db::{
@@ -60,7 +60,7 @@ mod tests {
     use super::{
         AdminAudit, AdminAuditEvent, AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig,
         DeviceSessionsRevoked, FakeAuditSink, FakeHookRecorder, MailState, NamespaceDeleted,
-        NamespaceStatusChanged, ProductHooks, test_support::TestAppHarness,
+        NamespaceStatusChanged, ProductHooks, RateLimitConfig, test_support::TestAppHarness,
     };
 
     /// PKCE challenge for verifier `test-device-verifier`.
@@ -128,16 +128,8 @@ mod tests {
 
     /// Build a test web state object with an explicit device session limit.
     fn test_state_with_session_limit(pool: AnkhDbPool, session_limit: Option<u32>) -> AnkhWebState {
-        let branding = MailBranding::new(
-            "Ankh",
-            PublicBaseUrl::new("http://127.0.0.1:52700").expect("valid base url"),
-            "no-reply@example.com",
-            "support@example.com",
-        );
-        let mail = MailState::new(RecordingMailer::new(), MailCatalog::default(), branding);
-        AnkhWebState::with_config(
+        test_state_with_config(
             pool,
-            mail,
             AnkhWebConfig {
                 cookie: CookieConfig {
                     secure: false,
@@ -147,6 +139,34 @@ mod tests {
                     session_limit,
                     ..DeviceAuthConfig::default()
                 },
+                ..AnkhWebConfig::default()
+            },
+        )
+    }
+
+    /// Build a test web state object with custom configuration.
+    fn test_state_with_config(pool: AnkhDbPool, config: AnkhWebConfig) -> AnkhWebState {
+        let branding = MailBranding::new(
+            "Ankh",
+            PublicBaseUrl::new("http://127.0.0.1:52700").expect("valid base url"),
+            "no-reply@example.com",
+            "support@example.com",
+        );
+        let mail = MailState::new(RecordingMailer::new(), MailCatalog::default(), branding);
+        AnkhWebState::with_config(pool, mail, config)
+    }
+
+    /// Build a test web state object with custom rate limits.
+    fn test_state_with_rate_limits(pool: AnkhDbPool, rate_limits: RateLimitConfig) -> AnkhWebState {
+        test_state_with_config(
+            pool,
+            AnkhWebConfig {
+                cookie: CookieConfig {
+                    secure: false,
+                    ..CookieConfig::default()
+                },
+                rate_limits,
+                ..AnkhWebConfig::default()
             },
         )
     }
@@ -2283,6 +2303,365 @@ mod tests {
                 .await
                 .expect("foreign personal org membership");
             assert_eq!(read_response(other).await.0, StatusCode::UNAUTHORIZED);
+            Ok(())
+        }))
+    }
+
+    /// Custom rate limits return HTTP 429 on every public auth, device
+    /// exchange, and admin login endpoint, and cloned state handles share the
+    /// same underlying limiter buckets.
+    #[test]
+    fn configured_rate_limits_return_too_many_requests_across_public_and_admin_endpoints()
+    -> ankh_db::Result<()> {
+        let two = NonZeroU32::new(2).expect("non-zero");
+        let rate_limits = RateLimitConfig {
+            user_login_per_minute: two,
+            signup_per_hour: two,
+            password_reset_per_hour: two,
+            device_auth_exchange_per_minute: two,
+            admin_login_global_per_minute: two,
+            ..RateLimitConfig::default()
+        };
+
+        block_on(with_fresh_db(seed_identities, |fresh| async move {
+            let state = test_state_with_rate_limits(fresh.pool().clone(), rate_limits);
+            let harness = TestAppHarness::new(state);
+            let cloned_harness = TestAppHarness::new(harness.state().clone());
+
+            // Public login: 2 allowed (401), 3rd returns 429.
+            for _ in 0..2 {
+                let res = harness
+                    .router()
+                    .oneshot(json_request(
+                        "/api/v1/auth/login",
+                        &json!({ "email": "rl-login@example.com", "password": "wrong" }),
+                        None,
+                    ))
+                    .await
+                    .expect("login response");
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            }
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/login",
+                    &json!({ "email": "rl-login@example.com", "password": "wrong" }),
+                    None,
+                ))
+                .await
+                .expect("rate-limited login response");
+            let (status, _headers, body) = read_response(res).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(parse_json(&body)["error"]["code"], json!("rate_limited"));
+
+            // Cloned state shares the exhausted login limiter.
+            let res = cloned_harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/login",
+                    &json!({ "email": "rl-login@example.com", "password": "wrong" }),
+                    None,
+                ))
+                .await
+                .expect("cloned login response");
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+            // Public signup: 2 allowed (200 then 409), 3rd returns 429.
+            for i in 0..2 {
+                let res = harness
+                    .router()
+                    .oneshot(json_request(
+                        "/api/v1/auth/signup",
+                        &json!({
+                            "username": format!("rl-signup-{i}"),
+                            "email": "rl-signup@example.com",
+                            "password": "password123"
+                        }),
+                        None,
+                    ))
+                    .await
+                    .expect("signup response");
+                assert_ne!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/signup",
+                    &json!({
+                        "username": "rl-signup-2",
+                        "email": "rl-signup@example.com",
+                        "password": "password123"
+                    }),
+                    None,
+                ))
+                .await
+                .expect("rate-limited signup response");
+            let (status, _headers, body) = read_response(res).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(parse_json(&body)["error"]["code"], json!("rate_limited"));
+
+            // Password reset request: 2 allowed (200), 3rd returns 429.
+            for _ in 0..2 {
+                let res = harness
+                    .router()
+                    .oneshot(json_request(
+                        "/api/v1/auth/forgot-password",
+                        &json!({ "email": "rl-reset@example.com" }),
+                        None,
+                    ))
+                    .await
+                    .expect("forgot-password response");
+                assert_eq!(res.status(), StatusCode::OK);
+            }
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/forgot-password",
+                    &json!({ "email": "rl-reset@example.com" }),
+                    None,
+                ))
+                .await
+                .expect("rate-limited forgot-password response");
+            let (status, _headers, body) = read_response(res).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(parse_json(&body)["error"]["code"], json!("rate_limited"));
+
+            // Device token exchange: 2 allowed (400), 3rd returns 429.
+            for _ in 0..2 {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/device/token")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "203.0.113.42")
+                    .body(Body::from(
+                        json!({ "code": "bogus", "code_verifier": "bogus" }).to_string(),
+                    ))
+                    .expect("device token request");
+                let res = harness
+                    .router()
+                    .oneshot(req)
+                    .await
+                    .expect("device token response");
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            }
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/device/token")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "203.0.113.42")
+                .body(Body::from(
+                    json!({ "code": "bogus", "code_verifier": "bogus" }).to_string(),
+                ))
+                .expect("rate-limited device token request");
+            let res = harness
+                .router()
+                .oneshot(req)
+                .await
+                .expect("rate-limited device token response");
+            let (status, _headers, body) = read_response(res).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(parse_json(&body)["error"]["code"], json!("rate_limited"));
+
+            // Admin login: 2 allowed (401), 3rd returns 429.
+            for _ in 0..2 {
+                let res = harness
+                    .router()
+                    .oneshot(json_request(
+                        "/admin/v1/auth/login",
+                        &json!({ "email": ADMIN.email, "password": "wrong-password" }),
+                        None,
+                    ))
+                    .await
+                    .expect("admin login response");
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            }
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/admin/v1/auth/login",
+                    &json!({ "email": ADMIN.email, "password": "wrong-password" }),
+                    None,
+                ))
+                .await
+                .expect("rate-limited admin login response");
+            let (status, _headers, body) = read_response(res).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(parse_json(&body)["error"]["code"], json!("rate_limited"));
+
+            // Cloned state also shares the exhausted admin login limiter.
+            let res = cloned_harness
+                .router()
+                .oneshot(json_request(
+                    "/admin/v1/auth/login",
+                    &json!({ "email": ADMIN.email, "password": "wrong-password" }),
+                    None,
+                ))
+                .await
+                .expect("cloned admin login response");
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            Ok(())
+        }))
+    }
+
+    /// Exercise every rate-limited endpoint on a harness configured with a
+    /// quota of 2, asserting two permitted calls followed by HTTP 429 on each.
+    async fn exercise_rate_limited_instance(harness: TestAppHarness, tag: &str) {
+        let mut login_statuses = Vec::new();
+        for _ in 0..3 {
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/login",
+                    &json!({ "email": "shared-email@example.com", "password": "wrong" }),
+                    None,
+                ))
+                .await
+                .expect("login response");
+            login_statuses.push(res.status());
+        }
+        assert_eq!(
+            login_statuses,
+            vec![
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+        );
+
+        let mut signup_statuses = Vec::new();
+        for i in 0..3 {
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/signup",
+                    &json!({
+                        "username": format!("rl-{tag}-{i}"),
+                        "email": "shared-signup@example.com",
+                        "password": "password123"
+                    }),
+                    None,
+                ))
+                .await
+                .expect("signup response");
+            signup_statuses.push(res.status());
+        }
+        assert_ne!(signup_statuses[0], StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(signup_statuses[1], StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(signup_statuses[2], StatusCode::TOO_MANY_REQUESTS);
+
+        let mut reset_statuses = Vec::new();
+        for _ in 0..3 {
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/forgot-password",
+                    &json!({ "email": "shared-reset@example.com" }),
+                    None,
+                ))
+                .await
+                .expect("forgot-password response");
+            reset_statuses.push(res.status());
+        }
+        assert_eq!(
+            reset_statuses,
+            vec![
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+        );
+
+        let mut exchange_statuses = Vec::new();
+        for _ in 0..3 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/device/token")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "203.0.113.99")
+                .body(Body::from(
+                    json!({ "code": "bogus", "code_verifier": "bogus" }).to_string(),
+                ))
+                .expect("device token request");
+            let res = harness
+                .router()
+                .oneshot(req)
+                .await
+                .expect("device token response");
+            exchange_statuses.push(res.status());
+        }
+        assert_eq!(
+            exchange_statuses,
+            vec![
+                StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+        );
+
+        let mut admin_statuses = Vec::new();
+        for _ in 0..3 {
+            let res = harness
+                .router()
+                .oneshot(json_request(
+                    "/admin/v1/auth/login",
+                    &json!({ "email": ADMIN.email, "password": "wrong" }),
+                    None,
+                ))
+                .await
+                .expect("admin login response");
+            admin_statuses.push(res.status());
+        }
+        assert_eq!(
+            admin_statuses,
+            vec![
+                StatusCode::UNAUTHORIZED,
+                StatusCode::UNAUTHORIZED,
+                StatusCode::TOO_MANY_REQUESTS,
+            ]
+        );
+    }
+
+    /// Two independently constructed `AnkhWebState` instances running
+    /// concurrently do not share public auth, device exchange, or admin login
+    /// rate-limit buckets.
+    #[test]
+    fn independent_states_isolate_rate_limit_buckets_concurrently() -> ankh_db::Result<()> {
+        let two = NonZeroU32::new(2).expect("non-zero");
+        let rate_limits = RateLimitConfig {
+            user_login_per_minute: two,
+            user_login_global_per_minute: two,
+            signup_per_hour: two,
+            signup_global_per_hour: two,
+            password_reset_per_hour: two,
+            password_reset_global_per_hour: two,
+            device_auth_exchange_per_minute: two,
+            admin_login_global_per_minute: two,
+        };
+
+        block_on(with_fresh_db(seed_identities, |fresh| async move {
+            let harness_a = TestAppHarness::new(test_state_with_rate_limits(
+                fresh.pool().clone(),
+                rate_limits,
+            ));
+            let harness_b = TestAppHarness::new(test_state_with_rate_limits(
+                fresh.pool().clone(),
+                rate_limits,
+            ));
+
+            // Run both independent instances concurrently against the exact
+            // same emails, IP, and admin login endpoint.
+            tokio::join!(
+                exercise_rate_limited_instance(harness_a, "inst-a"),
+                exercise_rate_limited_instance(harness_b, "inst-b"),
+            );
+
+            // A third independent instance constructed after both are exhausted
+            // still has fresh buckets for every endpoint.
+            let harness_c = TestAppHarness::new(test_state_with_rate_limits(
+                fresh.pool().clone(),
+                rate_limits,
+            ));
+            exercise_rate_limited_instance(harness_c, "inst-c").await;
             Ok(())
         }))
     }

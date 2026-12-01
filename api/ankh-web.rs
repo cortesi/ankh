@@ -12,6 +12,7 @@ use std::{
     error::Error,
     fmt::{Debug, Display},
     net::IpAddr,
+    num::NonZeroU32,
     pin::Pin,
     sync::Arc,
 };
@@ -181,9 +182,15 @@ pub struct AnkhWebConfig {
     pub cookie: CookieConfig,
     /// Device authorization behavior.
     pub device_auth: DeviceAuthConfig,
+    /// Authentication and admin login rate limits.
+    pub rate_limits: RateLimitConfig,
 }
 
-/// Shared state required by the mountable Ankh public routers.
+/// Shared state required by the mountable Ankh public and admin routers.
+///
+/// Cloning shares the same underlying rate-limiter buckets, pools, and sinks
+/// within one server instance, while separately constructed states have
+/// independent rate limiters.
 #[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct AnkhWebState {/* private fields */}
 
@@ -476,6 +483,41 @@ pub struct OrgMemberRemoved {
     pub namespace: String,
     /// Removed user ID.
     pub user_id: UserId,
+}
+
+/// Rate limits for public authentication, device exchange, and admin login
+/// endpoints.
+///
+/// Each field is a non-zero request quota for its fixed window (per minute or
+/// per hour) and defaults to the corresponding constant in `ankh-constants`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub struct RateLimitConfig {
+    /// Per-identifier login attempts allowed each minute (shared by web and
+    /// device login).
+    pub user_login_per_minute: NonZeroU32,
+    /// Total login attempts allowed each minute across all identifiers.
+    pub user_login_global_per_minute: NonZeroU32,
+    /// Per-email signup attempts allowed each hour.
+    pub signup_per_hour: NonZeroU32,
+    /// Total signup attempts allowed each hour across all emails.
+    pub signup_global_per_hour: NonZeroU32,
+    /// Per-email password reset attempts allowed each hour.
+    pub password_reset_per_hour: NonZeroU32,
+    /// Total password reset attempts allowed each hour across all emails.
+    pub password_reset_global_per_hour: NonZeroU32,
+    /// Per-IP device authorization exchange attempts allowed each minute.
+    pub device_auth_exchange_per_minute: NonZeroU32,
+    /// Total sysadmin login attempts allowed each minute.
+    pub admin_login_global_per_minute: NonZeroU32,
 }
 
 /// Request context extractor for audit logging.
