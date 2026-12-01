@@ -162,18 +162,14 @@ pub async fn update_org(db: &AnkhDb, id: OrgId, display_name: Option<&str>) -> R
     Ok(())
 }
 
-/// Deletes an organization.
-pub async fn delete_org(db: &AnkhDb, id: OrgId) -> Result<()> {
-    // Check if org is empty (only owner remains)
-    if !is_org_empty(db, id).await? {
-        return Err(Error::OrgNotEmpty(id.to_string()));
-    }
+/// Deletes an organization and its namespace atomically.
+pub async fn delete_org(db: &mut AnkhDb, id: OrgId) -> Result<()> {
+    let tx = db.client.transaction().await?;
 
-    // Get the namespace_id before deleting
-    let row = db
-        .client
+    // Lock the organization row to serialize with concurrent membership writes.
+    let row = tx
         .query_opt(
-            "SELECT namespace_id FROM organizations WHERE id = $1",
+            "SELECT namespace_id FROM organizations WHERE id = $1 FOR UPDATE",
             &[&id.0],
         )
         .await?;
@@ -183,26 +179,28 @@ pub async fn delete_org(db: &AnkhDb, id: OrgId) -> Result<()> {
         None => return Err(Error::OrgMissing(id.to_string())),
     };
 
-    // Delete org_members (will cascade from org delete, but be explicit)
-    db.client
-        .execute("DELETE FROM org_members WHERE org_id = $1", &[&id.0])
+    // Check if org is empty (only owner remains).
+    let count_row = tx
+        .query_one(
+            "SELECT COUNT(*) FROM org_members WHERE org_id = $1",
+            &[&id.0],
+        )
+        .await?;
+    let count: i64 = count_row.get(0);
+    if count > 1 {
+        return Err(Error::OrgNotEmpty(id.to_string()));
+    }
+
+    tx.execute("DELETE FROM org_members WHERE org_id = $1", &[&id.0])
+        .await?;
+    tx.execute("DELETE FROM org_invites WHERE org_id = $1", &[&id.0])
+        .await?;
+    tx.execute("DELETE FROM organizations WHERE id = $1", &[&id.0])
+        .await?;
+    tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
         .await?;
 
-    // Delete org_invites (will cascade from org delete, but be explicit)
-    db.client
-        .execute("DELETE FROM org_invites WHERE org_id = $1", &[&id.0])
-        .await?;
-
-    // Delete organization
-    db.client
-        .execute("DELETE FROM organizations WHERE id = $1", &[&id.0])
-        .await?;
-
-    // Delete namespace
-    db.client
-        .execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
-        .await?;
-
+    tx.commit().await?;
     Ok(())
 }
 
@@ -330,13 +328,14 @@ pub async fn add_org_member(
     Ok(())
 }
 
-/// Removes a member from an organization.
-pub async fn remove_org_member(db: &AnkhDb, org_id: OrgId, user_id: UserId) -> Result<()> {
-    // Check if user is owner
-    let row = db
-        .client
+/// Removes a member from an organization atomically.
+pub async fn remove_org_member(db: &mut AnkhDb, org_id: OrgId, user_id: UserId) -> Result<()> {
+    let tx = db.client.transaction().await?;
+
+    // Lock the membership row so a concurrent ownership transfer cannot race.
+    let row = tx
         .query_opt(
-            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
             &[&org_id.0, &user_id.0],
         )
         .await?;
@@ -355,19 +354,19 @@ pub async fn remove_org_member(db: &AnkhDb, org_id: OrgId, user_id: UserId) -> R
         }
     }
 
-    db.client
-        .execute(
-            "DELETE FROM org_members WHERE org_id = $1 AND user_id = $2",
-            &[&org_id.0, &user_id.0],
-        )
-        .await?;
+    tx.execute(
+        "DELETE FROM org_members WHERE org_id = $1 AND user_id = $2",
+        &[&org_id.0, &user_id.0],
+    )
+    .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
-/// Changes a member's role within an organization.
+/// Changes a member's role within an organization atomically.
 pub async fn set_org_member_role(
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     org_id: OrgId,
     user_id: UserId,
     role: OrgRole,
@@ -379,11 +378,12 @@ pub async fn set_org_member_role(
         ));
     }
 
-    // Check current role - cannot change owner's role
-    let row = db
-        .client
+    let tx = db.client.transaction().await?;
+
+    // Lock the membership row so a concurrent ownership transfer cannot race.
+    let row = tx
         .query_opt(
-            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
             &[&org_id.0, &user_id.0],
         )
         .await?;
@@ -403,28 +403,43 @@ pub async fn set_org_member_role(
     }
 
     let role_str = role.as_str();
-    db.client
-        .execute(
-            "UPDATE org_members SET role = $1, updated_at = now()
+    tx.execute(
+        "UPDATE org_members SET role = $1, updated_at = now()
          WHERE org_id = $2 AND user_id = $3",
-            &[&role_str, &org_id.0, &user_id.0],
-        )
-        .await?;
+        &[&role_str, &org_id.0, &user_id.0],
+    )
+    .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
-/// Transfers ownership of an organization to another member.
+/// Transfers ownership of an organization to another member atomically.
 pub async fn transfer_org_ownership(
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     org_id: OrgId,
     new_owner_id: UserId,
 ) -> Result<()> {
-    // Check that new owner is already a member
-    let row = db
-        .client
+    let tx = db.client.transaction().await?;
+
+    // Lock the organization row to serialize ownership transitions.
+    let org_exists = tx
         .query_opt(
-            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+            "SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE",
+            &[&org_id.0],
+        )
+        .await?;
+    if org_exists.is_none() {
+        return Err(Error::NotOrgMember(
+            new_owner_id.to_string(),
+            org_id.to_string(),
+        ));
+    }
+
+    // Check that new owner is already a member and lock their row.
+    let row = tx
+        .query_opt(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
             &[&org_id.0, &new_owner_id.0],
         )
         .await?;
@@ -440,23 +455,22 @@ pub async fn transfer_org_ownership(
     let admin_role = OrgRole::Admin.as_str();
 
     // Demote current owner to admin
-    db.client
-        .execute(
-            "UPDATE org_members SET role = $1, updated_at = now()
+    tx.execute(
+        "UPDATE org_members SET role = $1, updated_at = now()
          WHERE org_id = $2 AND role = $3",
-            &[&admin_role, &org_id.0, &owner_role],
-        )
-        .await?;
+        &[&admin_role, &org_id.0, &owner_role],
+    )
+    .await?;
 
     // Promote new owner
-    db.client
-        .execute(
-            "UPDATE org_members SET role = $1, updated_at = now()
+    tx.execute(
+        "UPDATE org_members SET role = $1, updated_at = now()
          WHERE org_id = $2 AND user_id = $3",
-            &[&owner_role, &org_id.0, &new_owner_id.0],
-        )
-        .await?;
+        &[&owner_role, &org_id.0, &new_owner_id.0],
+    )
+    .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 
@@ -484,7 +498,7 @@ pub async fn get_org_owner(db: &AnkhDb, org_id: OrgId) -> Result<OrgMember> {
 
 /// Creates an invite to join an organization.
 pub async fn create_org_invite(
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     org_id: OrgId,
     email: &str,
     invited_by: UserId,
@@ -498,7 +512,7 @@ pub async fn create_org_invite(
 
 /// Creates an invite with a specific token (for deterministic test seeding).
 pub async fn create_org_invite_with_token(
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     org_id: OrgId,
     email: &str,
     invited_by: UserId,
@@ -506,10 +520,22 @@ pub async fn create_org_invite_with_token(
     token: &str,
 ) -> Result<OrgInviteId> {
     let email_lower = email.to_lowercase();
+    let tx = db.client.transaction().await?;
+
+    // Lock the organization row so concurrent invites for the same email
+    // serialize.
+    let org_exists = tx
+        .query_opt(
+            "SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE",
+            &[&org_id.0],
+        )
+        .await?;
+    if org_exists.is_none() {
+        return Err(Error::OrgMissing(org_id.to_string()));
+    }
 
     // Check for existing pending invite
-    let existing = db
-        .client
+    let existing = tx
         .query_opt(
             "SELECT id FROM org_invites
          WHERE org_id = $1 AND email = $2
@@ -524,8 +550,7 @@ pub async fn create_org_invite_with_token(
     }
 
     // Check if user is already a member
-    let already_member = db
-        .client
+    let already_member = tx
         .query_opt(
             "SELECT u.id FROM org_members m
          JOIN users u ON u.id = m.user_id
@@ -544,21 +569,19 @@ pub async fn create_org_invite_with_token(
 
     // Remove expired pending invites so the partial unique index does not
     // block re-inviting the same email address.
-    db.client
-        .execute(
-            "DELETE FROM org_invites
+    tx.execute(
+        "DELETE FROM org_invites
          WHERE org_id = $1 AND email = $2
            AND accepted_at IS NULL AND revoked_at IS NULL
            AND expires_at <= CURRENT_TIMESTAMP",
-            &[&org_id.0, &email_lower],
-        )
-        .await?;
+        &[&org_id.0, &email_lower],
+    )
+    .await?;
 
     let token_hash = hash_secret(token);
     let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
 
-    let row = db
-        .client
+    let row = tx
         .query_one(
             "INSERT INTO org_invites (token_hash, org_id, email, invited_by, expires_at)
          VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP + ($5::BIGINT * INTERVAL '1 second'))
@@ -574,8 +597,25 @@ pub async fn create_org_invite_with_token(
         .await?;
 
     let invite_id = OrgInviteId(row.get(0));
-
+    tx.commit().await?;
     Ok(invite_id)
+}
+
+/// Validates a loaded invite row is active (unexpired, unaccepted, unrevoked).
+fn validate_org_invite_row(row: &Row, token_hash: String) -> Result<OrgInvite> {
+    let invite = org_invite_from_row(row);
+
+    if invite.expires_at <= Utc::now() {
+        return Err(Error::OrgInviteExpired(token_hash));
+    }
+    if invite.accepted_at.is_some() {
+        return Err(Error::OrgInviteAlreadyAccepted);
+    }
+    if invite.revoked_at.is_some() {
+        return Err(Error::OrgInviteRevoked);
+    }
+
+    Ok(invite)
 }
 
 /// Gets an org invite by token (validates but doesn't consume).
@@ -594,37 +634,34 @@ pub async fn get_org_invite(db: &AnkhDb, token: &str) -> Result<OrgInvite> {
         .await?;
 
     match row {
-        Some(row) => {
-            let invite = org_invite_from_row(&row);
-
-            // Check if expired
-            if invite.expires_at <= Utc::now() {
-                return Err(Error::OrgInviteExpired(token_hash));
-            }
-
-            // Check if already accepted
-            if invite.accepted_at.is_some() {
-                return Err(Error::OrgInviteAlreadyAccepted);
-            }
-
-            // Check if revoked
-            if invite.revoked_at.is_some() {
-                return Err(Error::OrgInviteRevoked);
-            }
-
-            Ok(invite)
-        }
+        Some(row) => validate_org_invite_row(&row, token_hash),
         None => Err(Error::OrgInviteNotFound(token_hash)),
     }
 }
 
-/// Accepts an org invite, adding the user to the organization.
-pub async fn accept_org_invite(db: &AnkhDb, token: &str, user_id: UserId) -> Result<()> {
-    let invite = get_org_invite(db, token).await?;
+/// Accepts an org invite atomically, adding the user to the organization.
+pub async fn accept_org_invite(db: &mut AnkhDb, token: &str, user_id: UserId) -> Result<()> {
+    let token_hash = hash_secret(token);
+    let tx = db.client.transaction().await?;
 
-    // Get the user's email
-    let user_row = db
-        .client
+    // Lock the invite row so concurrent acceptances cannot race.
+    let invite_row = tx
+        .query_opt(
+            "SELECT id, org_id, email, invited_by, created_at, expires_at,
+                accepted_at, revoked_at, accepted_by
+         FROM org_invites
+         WHERE token_hash = $1
+         FOR UPDATE",
+            &[&token_hash],
+        )
+        .await?;
+
+    let invite = match invite_row {
+        Some(row) => validate_org_invite_row(&row, token_hash)?,
+        None => return Err(Error::OrgInviteNotFound(token_hash)),
+    };
+
+    let user_row = tx
         .query_opt("SELECT email FROM users WHERE id = $1", &[&user_id.0])
         .await?;
 
@@ -633,7 +670,6 @@ pub async fn accept_org_invite(db: &AnkhDb, token: &str, user_id: UserId) -> Res
         None => return Err(Error::UserMissing(user_id.to_string())),
     };
 
-    // Check email matches
     if user_email.to_lowercase() != invite.email.to_lowercase() {
         return Err(Error::EmailMismatch {
             expected: invite.email,
@@ -641,10 +677,8 @@ pub async fn accept_org_invite(db: &AnkhDb, token: &str, user_id: UserId) -> Res
         });
     }
 
-    // Add user as member
     let member_role = OrgRole::Member.as_str();
-    let inserted = db
-        .client
+    let inserted = tx
         .execute(
             "INSERT INTO org_members (org_id, user_id, role, added_by)
          VALUES ($1, $2, $3, $4)
@@ -665,16 +699,14 @@ pub async fn accept_org_invite(db: &AnkhDb, token: &str, user_id: UserId) -> Res
         ));
     }
 
-    // Mark invite as accepted
-    let token_hash = hash_secret(token);
-    db.client
-        .execute(
-            "UPDATE org_invites SET accepted_at = now(), accepted_by = $1
-         WHERE token_hash = $2",
-            &[&user_id.0, &token_hash],
-        )
-        .await?;
+    tx.execute(
+        "UPDATE org_invites SET accepted_at = now(), accepted_by = $1
+         WHERE id = $2",
+        &[&user_id.0, &invite.id.0],
+    )
+    .await?;
 
+    tx.commit().await?;
     Ok(())
 }
 

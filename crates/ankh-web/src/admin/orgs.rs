@@ -188,7 +188,7 @@ pub async fn delete_org(
 ) -> AdminResult<impl IntoResponse> {
     let org_id = parse_org_id(id.as_str())?;
     let result = async {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -309,7 +309,7 @@ pub async fn remove_member(
     let org_id = parse_org_id(id.as_str())?;
     let user_id_value = parse_user_id(user_id.as_str())?;
     let result = async {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -379,7 +379,7 @@ pub async fn set_member_role(
     }
 
     let result = async {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -421,7 +421,7 @@ pub async fn transfer_ownership(
     let org_id = parse_org_id(id.as_str())?;
     let new_owner_id = parse_user_id(request.new_owner_id.as_str())?;
     let result = async {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -517,7 +517,7 @@ async fn create_invite_inner(
     org_id: ankh_db::OrgId,
     email: String,
 ) -> AdminResult<(String, String, String)> {
-    let db = state
+    let mut db = state
         .db_pool()
         .get()
         .await

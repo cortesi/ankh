@@ -155,7 +155,7 @@ async fn delete_user_with_identity_cleanup(
     user_id: UserId,
 ) -> AdminResult<()> {
     let (revoked, deleted) = {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await

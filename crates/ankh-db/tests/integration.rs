@@ -674,6 +674,96 @@ mod tests {
     }
 
     #[test]
+    fn transactional_org_and_user_mutations_preserve_invariants() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "tx-alice", "tx-alice@example.com").await?;
+            let bob = add_user(&mut db, "tx-bob", "tx-bob@example.com").await?;
+            let carol = add_user(&mut db, "tx-carol", "tx-carol@example.com").await?;
+
+            let org = db.create_org("tx-org", Some("Tx Org"), alice).await?;
+
+            // Invite for a missing org maps cleanly to OrgMissing.
+            let missing_org = OrgId(Uuid::new_v4());
+            assert!(matches!(
+                db.create_org_invite_with_token(
+                    missing_org,
+                    "tx-bob@example.com",
+                    alice,
+                    Duration::from_secs(3600),
+                    "missing-org-token",
+                )
+                .await,
+                Err(Error::OrgMissing(_))
+            ));
+
+            // Invite Bob and verify wrong-email acceptance rolls back cleanly.
+            db.create_org_invite_with_token(
+                org,
+                "tx-bob@example.com",
+                alice,
+                Duration::from_secs(3600),
+                "bob-invite-token",
+            )
+            .await?;
+            assert!(matches!(
+                db.accept_org_invite("bob-invite-token", carol).await,
+                Err(Error::EmailMismatch { .. })
+            ));
+            // Invite must remain active and Bob can still accept it.
+            db.accept_org_invite("bob-invite-token", bob).await?;
+            assert!(matches!(
+                db.accept_org_invite("bob-invite-token", bob).await,
+                Err(Error::OrgInviteAlreadyAccepted)
+            ));
+
+            // Non-empty org cannot be deleted; org and namespace remain intact.
+            assert!(matches!(
+                db.delete_org(org).await,
+                Err(Error::OrgNotEmpty(_))
+            ));
+            assert_eq!(db.get_org_by_id(org).await?.name, "tx-org");
+
+            // Transfer to non-member fails without demoting Alice.
+            assert!(matches!(
+                db.transfer_org_ownership(org, carol).await,
+                Err(Error::NotOrgMember(_, _))
+            ));
+            assert_eq!(db.get_org_owner(org).await?.user_id, alice);
+
+            // Remove Bob, then delete org and verify namespace is freed for
+            // reuse.
+            db.remove_org_member(org, bob).await?;
+            db.delete_org(org).await?;
+            assert!(matches!(
+                db.get_org_by_id(org).await,
+                Err(Error::OrgMissing(_))
+            ));
+            let recreated = db
+                .create_org("tx-org", Some("Tx Org Reborn"), alice)
+                .await?;
+            db.delete_org(recreated).await?;
+
+            // Delete users via both email and ID; personal namespaces are freed
+            // atomically.
+            db.delete_user("tx-carol@example.com").await?;
+            assert!(matches!(
+                db.delete_user("tx-carol@example.com").await,
+                Err(Error::UserMissing(_))
+            ));
+            let _carol_reborn = add_user(&mut db, "tx-carol", "tx-carol@example.com").await?;
+
+            db.delete_user_by_id(bob).await?;
+            assert!(matches!(
+                db.delete_user_by_id(bob).await,
+                Err(Error::UserMissing(_))
+            ));
+            let _bob_reborn = add_user(&mut db, "tx-bob", "tx-bob@example.com").await?;
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn schema_apply_and_initialize_are_idempotent() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let db = fresh.get().await?;

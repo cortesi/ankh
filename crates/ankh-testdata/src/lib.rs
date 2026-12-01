@@ -158,7 +158,7 @@ pub async fn seed_identity_rows(db: &mut AnkhDb) -> DbResult<SeededIdentityIds> 
 }
 
 /// Remove the known seeded identity rows so seeding is repeatable.
-async fn clear_identity_rows(db: &AnkhDb) -> DbResult<()> {
+async fn clear_identity_rows(db: &mut AnkhDb) -> DbResult<()> {
     drop_org_if_exists(db, DEFAULT_ORG.name).await?;
     drop_session_if_exists(db, ALICE_SESSION_TOKEN).await?;
     drop_session_if_exists(db, BOB_SESSION_TOKEN).await?;
@@ -206,7 +206,7 @@ async fn seed_default_org(db: &mut AnkhDb) -> DbResult<OrgId> {
 }
 
 /// Seed the deterministic pending organization invite.
-async fn seed_pending_org_invite(db: &AnkhDb, org_id: OrgId) -> DbResult<()> {
+async fn seed_pending_org_invite(db: &mut AnkhDb, org_id: OrgId) -> DbResult<()> {
     debug_assert_eq!(PENDING_ORG_INVITE.role, OrgRole::Member);
     let owner = db.get_org_owner(org_id).await?;
     db.create_org_invite_with_token(
@@ -221,7 +221,7 @@ async fn seed_pending_org_invite(db: &AnkhDb, org_id: OrgId) -> DbResult<()> {
 }
 
 /// Remove an organization fixture if present.
-async fn drop_org_if_exists(db: &AnkhDb, name: &str) -> DbResult<()> {
+async fn drop_org_if_exists(db: &mut AnkhDb, name: &str) -> DbResult<()> {
     let org = match db.get_org_by_name(name).await {
         Ok(org) => org,
         Err(DbError::OrgMissing(_)) => return Ok(()),
@@ -251,7 +251,7 @@ async fn drop_session_if_exists(db: &AnkhDb, session_token: &str) -> DbResult<()
 }
 
 /// Remove a user fixture if present.
-async fn drop_user_if_exists(db: &AnkhDb, email: &str) -> DbResult<()> {
+async fn drop_user_if_exists(db: &mut AnkhDb, email: &str) -> DbResult<()> {
     match db.delete_user(email).await {
         Ok(()) | Err(DbError::UserMissing(_)) => Ok(()),
         Err(error) => Err(error),

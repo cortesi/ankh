@@ -263,7 +263,7 @@ pub struct AnkhDb {/* private fields */}
 
 impl AnkhDb {
     /// Accept an organization invite.
-    pub async fn accept_org_invite(&self, token: &str, user_id: UserId) -> crate::Result<()>;
+    pub async fn accept_org_invite(&mut self, token: &str, user_id: UserId) -> crate::Result<()>;
 
     /// Return the account state of a user.
     pub async fn account_state(&self, user: UserRef<'_>) -> crate::Result<AccountState>;
@@ -387,7 +387,7 @@ impl AnkhDb {
 
     /// Create an organization invite.
     pub async fn create_org_invite(
-        &self,
+        &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
@@ -396,7 +396,7 @@ impl AnkhDb {
 
     /// Create an organization invite with a caller-supplied token.
     pub async fn create_org_invite_with_token(
-        &self,
+        &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
@@ -439,7 +439,7 @@ impl AnkhDb {
     pub async fn delete_invites_for_email(&self, email: &str) -> crate::Result<()>;
 
     /// Delete an organization.
-    pub async fn delete_org(&self, id: OrgId) -> crate::Result<()>;
+    pub async fn delete_org(&mut self, id: OrgId) -> crate::Result<()>;
 
     /// Delete a web session.
     pub async fn delete_session(&self, session_id: &str) -> crate::Result<()>;
@@ -451,10 +451,10 @@ impl AnkhDb {
     pub async fn delete_tokens_for_email(&self, email: &str, kind: TokenKind) -> crate::Result<()>;
 
     /// Delete a user by email address.
-    pub async fn delete_user(&self, email: &str) -> crate::Result<()>;
+    pub async fn delete_user(&mut self, email: &str) -> crate::Result<()>;
 
     /// Delete a user by ID.
-    pub async fn delete_user_by_id(&self, id: UserId) -> crate::Result<()>;
+    pub async fn delete_user_by_id(&mut self, id: UserId) -> crate::Result<()>;
 
     /// Ensure the singleton Ankh settings row exists.
     pub async fn ensure_settings_row(&self) -> crate::Result<()>;
@@ -589,7 +589,7 @@ impl AnkhDb {
     pub async fn peek_token(&self, token: &str, kind: TokenKind) -> crate::Result<String>;
 
     /// Remove an organization member.
-    pub async fn remove_org_member(&self, org_id: OrgId, user_id: UserId) -> crate::Result<()>;
+    pub async fn remove_org_member(&mut self, org_id: OrgId, user_id: UserId) -> crate::Result<()>;
 
     /// Revoke all device sessions for a user.
     pub async fn revoke_all_device_sessions(&self, user_id: UserId) -> crate::Result<u64>;
@@ -619,7 +619,7 @@ impl AnkhDb {
 
     /// Change an organization member role.
     pub async fn set_org_member_role(
-        &self,
+        &mut self,
         org_id: OrgId,
         user_id: UserId,
         role: OrgRole,
@@ -670,7 +670,7 @@ impl AnkhDb {
 
     /// Transfer organization ownership.
     pub async fn transfer_org_ownership(
-        &self,
+        &mut self,
         org_id: OrgId,
         new_owner_id: UserId,
     ) -> crate::Result<()>;

@@ -247,7 +247,7 @@ impl AnkhDb {
     }
 
     /// Delete a user by email address.
-    pub async fn delete_user(&self, email: &str) -> Result<()> {
+    pub async fn delete_user(&mut self, email: &str) -> Result<()> {
         pg::user::delete_user(self, email).await
     }
 
@@ -334,7 +334,7 @@ impl AnkhDb {
     }
 
     /// Delete a user by ID.
-    pub async fn delete_user_by_id(&self, id: UserId) -> Result<()> {
+    pub async fn delete_user_by_id(&mut self, id: UserId) -> Result<()> {
         pg::user::delete_user_by_id(self, id).await
     }
 
@@ -551,7 +551,7 @@ impl AnkhDb {
     }
 
     /// Delete an organization.
-    pub async fn delete_org(&self, id: OrgId) -> Result<()> {
+    pub async fn delete_org(&mut self, id: OrgId) -> Result<()> {
         pg::org::delete_org(self, id).await
     }
 
@@ -591,13 +591,13 @@ impl AnkhDb {
     }
 
     /// Remove an organization member.
-    pub async fn remove_org_member(&self, org_id: OrgId, user_id: UserId) -> Result<()> {
+    pub async fn remove_org_member(&mut self, org_id: OrgId, user_id: UserId) -> Result<()> {
         pg::org::remove_org_member(self, org_id, user_id).await
     }
 
     /// Change an organization member role.
     pub async fn set_org_member_role(
-        &self,
+        &mut self,
         org_id: OrgId,
         user_id: UserId,
         role: OrgRole,
@@ -606,7 +606,11 @@ impl AnkhDb {
     }
 
     /// Transfer organization ownership.
-    pub async fn transfer_org_ownership(&self, org_id: OrgId, new_owner_id: UserId) -> Result<()> {
+    pub async fn transfer_org_ownership(
+        &mut self,
+        org_id: OrgId,
+        new_owner_id: UserId,
+    ) -> Result<()> {
         pg::org::transfer_org_ownership(self, org_id, new_owner_id).await
     }
 
@@ -617,7 +621,7 @@ impl AnkhDb {
 
     /// Create an organization invite.
     pub async fn create_org_invite(
-        &self,
+        &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
@@ -628,7 +632,7 @@ impl AnkhDb {
 
     /// Create an organization invite with a caller-supplied token.
     pub async fn create_org_invite_with_token(
-        &self,
+        &mut self,
         org_id: OrgId,
         email: &str,
         invited_by: UserId,
@@ -644,7 +648,7 @@ impl AnkhDb {
     }
 
     /// Accept an organization invite.
-    pub async fn accept_org_invite(&self, token: &str, user_id: UserId) -> Result<()> {
+    pub async fn accept_org_invite(&mut self, token: &str, user_id: UserId) -> Result<()> {
         pg::org::accept_org_invite(self, token, user_id).await
     }
 

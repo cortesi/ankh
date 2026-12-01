@@ -141,12 +141,15 @@ pub async fn get_user_by_email(db: &AnkhDb, email: &str) -> Result<UserDetail> {
     user_detail_from_row(&row)
 }
 
-/// Removes a user identified by email, also deleting their personal namespace.
-pub async fn delete_user(db: &AnkhDb, email: &str) -> Result<()> {
-    // First get the namespace_id so we can clean it up after
-    let row = db
-        .client
-        .query_opt("SELECT namespace_id FROM users WHERE email = $1", &[&email])
+/// Removes a user identified by email and their personal namespace atomically.
+pub async fn delete_user(db: &mut AnkhDb, email: &str) -> Result<()> {
+    let tx = db.client.transaction().await?;
+
+    let row = tx
+        .query_opt(
+            "DELETE FROM users WHERE email = $1 RETURNING namespace_id",
+            &[&email],
+        )
         .await?;
 
     let namespace_id: uuid::Uuid = match row {
@@ -154,16 +157,10 @@ pub async fn delete_user(db: &AnkhDb, email: &str) -> Result<()> {
         None => return Err(Error::UserMissing(email.to_owned())),
     };
 
-    // Delete the user (cascades to sessions, tokens)
-    db.client
-        .execute("DELETE FROM users WHERE email = $1", &[&email])
+    tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
         .await?;
 
-    // Delete the orphaned namespace
-    db.client
-        .execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
-        .await?;
-
+    tx.commit().await?;
     Ok(())
 }
 
@@ -338,30 +335,25 @@ pub async fn list_users(
     Ok((users, next_cursor))
 }
 
-/// Deletes a user by ID, cascading to sessions and deleting the personal
-/// namespace.
-pub async fn delete_user_by_id(db: &AnkhDb, id: UserId) -> Result<()> {
-    let row = db
-        .client
+/// Deletes a user by ID and their personal namespace atomically.
+pub async fn delete_user_by_id(db: &mut AnkhDb, id: UserId) -> Result<()> {
+    let tx = db.client.transaction().await?;
+
+    let row = tx
         .query_opt(
-            "SELECT email, namespace_id FROM users WHERE id = $1",
+            "DELETE FROM users WHERE id = $1 RETURNING namespace_id",
             &[&id.0],
         )
         .await?;
 
-    let row = row.ok_or_else(|| Error::UserMissing(id.to_string()))?;
-    let email: String = row.get(0);
-    let namespace_id: uuid::Uuid = row.get(1);
+    let namespace_id: uuid::Uuid = match row {
+        Some(r) => r.get(0),
+        None => return Err(Error::UserMissing(id.to_string())),
+    };
 
-    // Delete the user (cascades to sessions, tokens)
-    db.client
-        .execute("DELETE FROM users WHERE email = $1", &[&email])
+    tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
         .await?;
 
-    // Delete the orphaned namespace
-    db.client
-        .execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
-        .await?;
-
+    tx.commit().await?;
     Ok(())
 }

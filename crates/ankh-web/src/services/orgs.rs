@@ -198,7 +198,7 @@ pub async fn leave_org(state: &AnkhWebState, session: &Session, org_id: String) 
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
 
     let removed = {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -207,7 +207,7 @@ pub async fn leave_org(state: &AnkhWebState, session: &Session, org_id: String) 
             .get_user_by_email(email.as_str())
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        remove_member_unchecked(&db, org_id, user.id, user.id, false, true).await?
+        remove_member_unchecked(&mut db, org_id, user.id, user.id, false, true).await?
     };
     dispatch_org_member_removed(state, removed).await;
     Ok(())
@@ -294,7 +294,7 @@ pub async fn invite_to_org(
     let email = session.email.clone();
     let invite_email = normalize_email(invite_email.as_str());
     validate_email(invite_email.as_str()).map_err(bad_request)?;
-    let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
+    let (mut db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
     let user = db
         .get_user_by_email(session.email.as_str())
         .await
@@ -378,7 +378,7 @@ pub async fn remove_org_member(
         .map_err(|_| bad_request(errors::INVALID_USER_ID))?;
 
     let removed = {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -391,7 +391,7 @@ pub async fn remove_org_member(
             return Err(bad_request(errors::PERSONAL_ORG_NO_MEMBERS));
         }
         remove_member_unchecked(
-            &db,
+            &mut db,
             ankh_types::OrgId(id),
             requester.id,
             member_id,
@@ -406,7 +406,7 @@ pub async fn remove_org_member(
 
 /// Remove a member without parsing route inputs.
 pub async fn remove_member_unchecked(
-    db: &ankh_db::AnkhDb,
+    db: &mut ankh_db::AnkhDb,
     org_id: ankh_types::OrgId,
     requester_id: ankh_types::UserId,
     member_id: ankh_types::UserId,
@@ -502,7 +502,7 @@ pub async fn accept_org_invite(
     token: String,
 ) -> ApiResult<OrgInfo> {
     let email = session.email.clone();
-    let db = state
+    let mut db = state
         .db_pool()
         .get()
         .await
