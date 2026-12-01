@@ -200,10 +200,22 @@ export function SignupPage({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let current = true;
     void api.auth
       .getWaitlistStatus()
-      .then(setWaitlistEnabled)
-      .catch(() => setWaitlistEnabled(false));
+      .then((enabled) => {
+        if (current) {
+          setWaitlistEnabled(enabled);
+        }
+      })
+      .catch(() => {
+        if (current) {
+          setWaitlistEnabled(false);
+        }
+      });
+    return () => {
+      current = false;
+    };
   }, [api]);
 
   if (user) {
@@ -490,6 +502,8 @@ export function VerifyEmailPage({
       setStatus("error");
       return;
     }
+    let current = true;
+    setStatus("idle");
     let request = verificationRequests.get(token);
     if (!request) {
       request = api.auth
@@ -498,7 +512,14 @@ export function VerifyEmailPage({
         .catch(() => "error" as const);
       verificationRequests.set(token, request);
     }
-    void request.then(setStatus);
+    void request.then((nextStatus) => {
+      if (current) {
+        setStatus(nextStatus);
+      }
+    });
+    return () => {
+      current = false;
+    };
   }, [api, token]);
 
   return frame({
@@ -887,10 +908,22 @@ export function DeviceSessionsPanel({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let current = true;
     void api.deviceSessions
       .listDeviceSessions()
-      .then(setSessions)
-      .catch(() => setSessions([]));
+      .then((nextSessions) => {
+        if (current) {
+          setSessions(nextSessions);
+        }
+      })
+      .catch(() => {
+        if (current) {
+          setSessions([]);
+        }
+      });
+    return () => {
+      current = false;
+    };
   }, [api]);
 
   return (

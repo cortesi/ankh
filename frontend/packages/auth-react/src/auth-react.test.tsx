@@ -593,6 +593,48 @@ describe("@ankh/auth-react", () => {
     expect(verifyEmail).toHaveBeenCalledTimes(1);
   });
 
+  it("ignores stale email verification responses when the token changes", async () => {
+    let rejectStale!: (reason?: unknown) => void;
+    const stalePromise = new Promise<void>((_resolve, reject) => {
+      rejectStale = reject;
+    });
+    const api = createMockApi({
+      auth: {
+        verifyEmail: vi.fn((token: string) =>
+          token === "stale-verify-token" ? stalePromise : Promise.resolve(),
+        ),
+      },
+    });
+
+    renderWithAuth(
+      <Routes>
+        <Route
+          element={
+            <>
+              <Link to="/verify-email?token=fresh-verify-token">Switch verify</Link>
+              <VerifyEmailPage />
+            </>
+          }
+          path="/verify-email"
+        />
+      </Routes>,
+      api,
+      "/verify-email?token=stale-verify-token",
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Switch verify" }));
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+
+    rejectStale(new Error("expired"));
+    await stalePromise.catch(() => undefined);
+    await waitFor(() =>
+      expect(screen.getByText("Your email has been verified.")).toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByText("This verification link is invalid or expired."),
+    ).not.toBeInTheDocument();
+  });
+
   it("resends verification emails and notifies callers", async () => {
     const notify = vi.fn();
     const resendVerification = vi.fn(async () => undefined);
