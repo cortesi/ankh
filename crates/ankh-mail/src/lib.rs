@@ -317,24 +317,47 @@ fn parse_text_template(template_name: &str, text: &str) -> Result<(String, Strin
     Ok((subject.to_owned(), raw_body.to_owned()))
 }
 
-/// Apply `{placeholder}` substitutions, erroring if any are left unresolved.
+/// Apply `{placeholder}` substitutions in a single pass, erroring if any
+/// placeholder is left unresolved.
+///
+/// Placeholders are `{name}` where `name` is non-empty and contains only ASCII
+/// alphanumerics or underscores. Literal `{...}` sequences containing anything
+/// else, such as CSS rules, are copied verbatim, and substituted values are not
+/// rescanned.
 fn substitute(
     template_name: &str,
     field: &str,
     template: &str,
     vars: &HashMap<String, String>,
 ) -> Result<String> {
-    let mut rendered = template.to_owned();
-    for (key, value) in vars {
-        rendered = rendered.replace(format!("{{{key}}}").as_str(), value);
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let name_len = after_open
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+
+        if name_len > 0 && after_open.as_bytes().get(name_len) == Some(&b'}') {
+            let name = &after_open[..name_len];
+            let value = vars.get(name).ok_or_else(|| {
+                Error::InvalidTemplate(format!(
+                    "{template_name}: missing placeholder value for `{{{name}}}` in {field}"
+                ))
+            })?;
+            rendered.push_str(value);
+            rest = &after_open[name_len + 1..];
+        } else {
+            rendered.push('{');
+            rendered.push_str(&after_open[..name_len]);
+            rest = &after_open[name_len..];
+        }
     }
 
-    if let Some(placeholder) = find_placeholder(rendered.as_str()) {
-        return Err(Error::InvalidTemplate(format!(
-            "{template_name}: missing placeholder value for `{placeholder}` in {field}"
-        )));
-    }
-
+    rendered.push_str(rest);
     Ok(rendered)
 }
 
@@ -352,27 +375,6 @@ fn apply_html_shell(
     let mut shell_vars = vars.clone();
     shell_vars.insert("html_body".to_owned(), html_body);
     substitute(template_name, "html_shell", shell, &shell_vars)
-}
-
-/// First `{name}` placeholder in `s`, where `name` is non-empty and contains
-/// only ASCII alphanumerics or underscores. Literal `{...}` sequences
-/// containing anything else, such as CSS rules, are ignored.
-fn find_placeholder(s: &str) -> Option<String> {
-    let mut rest = s;
-    while let Some(open) = rest.find('{') {
-        let after_open = &rest[open + 1..];
-        let close = after_open.find('}')?;
-        let candidate = &after_open[..close];
-        if !candidate.is_empty()
-            && candidate
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Some(format!("{{{candidate}}}"));
-        }
-        rest = &after_open[close + 1..];
-    }
-    None
 }
 
 /// Configuration for development mail artifacts.
@@ -740,6 +742,76 @@ mod tests {
             )
             .expect_err("missing placeholder");
         assert!(err.to_string().contains("missing placeholder"));
+    }
+
+    /// Substituted values containing `{...}` are copied verbatim without
+    /// rescanning or double-substitution.
+    #[test]
+    fn placeholder_values_with_braces_are_not_rescanned() {
+        let branding = branding().with_html_shell("<main>{app_name}: {html_body}</main>");
+        let org_name = "Team {alpha} & {app_name}";
+        let vars = HashMap::from([
+            ("org_name".to_owned(), org_name.to_owned()),
+            (
+                "invite_url".to_owned(),
+                format!("{}?org_invite=tok", branding.link_url("/signup")),
+            ),
+        ]);
+        let email = MailCatalog::shared()
+            .render_email(template::ORG_INVITE, "alice@example.test", &branding, &vars)
+            .expect("render with literal braces in var");
+        assert!(email.subject.contains(org_name));
+        assert!(email.text_body.contains(org_name));
+        assert!(email.text_body.contains("Example App"));
+        let html = email.html_body.as_deref().expect("html body");
+        assert!(html.starts_with("<main>Example App: "));
+        assert!(html.contains(org_name));
+    }
+
+    /// Placeholders nested inside literal braces (such as CSS rules or `{ {x}`)
+    /// are still substituted or reported as missing.
+    #[test]
+    fn placeholders_after_literal_braces_are_inspected() {
+        let ok_catalog = MailCatalog::with_overrides([(
+            "css_ok".to_owned(),
+            MailTemplate::new(
+                "Subject: { {app_name}\n---\nBody { {custom}",
+                Some("<style>@media { .btn { color: {accent}; } }</style><p>{app_name}</p>"),
+            ),
+        )]);
+        let vars = HashMap::from([
+            ("custom".to_owned(), "ok".to_owned()),
+            ("accent".to_owned(), "red".to_owned()),
+        ]);
+        let email = ok_catalog
+            .render_email("css_ok", "alice@example.test", &branding(), &vars)
+            .expect("render nested braces");
+        assert_eq!(email.subject, "{ Example App");
+        assert_eq!(email.text_body, "Body { ok");
+        assert_eq!(
+            email.html_body.as_deref(),
+            Some("<style>@media { .btn { color: red; } }</style><p>Example App</p>")
+        );
+
+        for (name, html) in [
+            (
+                "css_missing",
+                "<style>@media { .btn { color: {missing}; } }</style>",
+            ),
+            ("double_open_missing", "<p>{ {missing}</p>"),
+        ] {
+            let err_catalog = MailCatalog::with_overrides([(
+                name.to_owned(),
+                MailTemplate::new("Subject: Hi\n---\nBody", Some(html)),
+            )]);
+            let err = err_catalog
+                .render_email(name, "alice@example.test", &branding(), &HashMap::new())
+                .expect_err("missing placeholder after literal brace");
+            assert!(
+                err.to_string().contains("{missing}"),
+                "unexpected error for {name}: {err}"
+            );
+        }
     }
 
     /// Product overrides take precedence over embedded templates.
