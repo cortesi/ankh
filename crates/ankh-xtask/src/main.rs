@@ -233,8 +233,10 @@ fn ensure_test_postgres() -> Result<(), Box<dyn Error>> {
 
 /// Run frontend lint and format checks.
 fn run_frontend_lint() -> Result<(), Box<dyn Error>> {
-    run_pnpm_script_with_install(&frontend_root(), "lint")?;
-    run_pnpm_script_with_install(&frontend_root(), "format")
+    let frontend = frontend_root();
+    ensure_pnpm_dependencies(&frontend)?;
+    run_pnpm(&frontend, &["run", "lint"])?;
+    run_pnpm(&frontend, &["run", "format"])
 }
 
 /// Check that generated TypeScript declarations are fresh.
