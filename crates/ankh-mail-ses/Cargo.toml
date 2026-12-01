@@ -1,0 +1,27 @@
+[package]
+name = "ankh-mail-ses"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+ankh-mail = { version = "0.0.1", path = "../ankh-mail" }
+aws-config = { version = "1.8", features = ["behavior-version-latest"] }
+aws-sdk-sesv2 = { version = "1.150", default-features = false, features = [
+    "behavior-version-latest",
+    "default-https-client",
+    "rt-tokio",
+    "rustls",
+] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+axum = "0.8.9"
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
+
+[lib]
+doctest = false

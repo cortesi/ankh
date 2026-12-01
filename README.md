@@ -6,7 +6,7 @@ and auth UI substrate while each leaf product keeps its product routes, product
 tables, branding, and deployment shape.
 
 The shared crates and frontend packages are implemented and consumed by both
-leaf checkouts (`../restless` and `../verber-web`) through Cargo `path` and
+leaf checkouts (`../restless` and `../verber-mono/verber-web`) through Cargo `path` and
 frontend `file:` dependencies. `docs/contracts.md` is the authoritative contract
 for the shared surface and the sibling-checkout layout.
 
@@ -17,6 +17,7 @@ for the shared surface and the sibling-checkout layout.
 - `ankh-constants` — identity/session/mail/admin defaults.
 - `ankh-db` — canonical identity schema and database methods.
 - `ankh-mail` — transactional mail rendering and delivery.
+- `ankh-mail-ses` — mail delivery through Amazon SES.
 - `ankh-web` — Axum routers, extractors, services, hooks, and audit surfaces.
 - `ankh-cli` — common admin CLI plumbing.
 - `ankh-testdata` — deterministic identity fixtures and harness helpers.
@@ -48,4 +49,4 @@ cargo xtask demo --seed # build the demo UI + run the full stack with seeded ide
 
 Testing is local-only; there is no CI. When changing a surface consumed by the
 leaves, run `cargo xtask check-siblings` to validate `../restless` and
-`../verber-web`. See `DEV.md` for details.
+`../verber-mono/verber-web`. See `DEV.md` for details.

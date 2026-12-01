@@ -3,7 +3,7 @@
 // Package: ankh-mail
 // Publish: crates.io
 // Workspace dependencies: none
-// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-web
+// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-mail-ses, ankh-web
 
 //! Transactional mail rendering, delivery, and test capture.
 
@@ -92,6 +92,9 @@ pub enum Error {
     /// Dev mail artifact on disk is malformed.
     #[error("invalid dev mail artifact: {0}")]
     InvalidDevMail(String),
+    /// A delivery backend failed to send a message.
+    #[error("mail delivery failed: {0}")]
+    Delivery(String),
     /// IO failure while writing or reading dev mail artifacts.
     #[error("mail io error: {0}")]
     Io(std::io::Error),

@@ -78,7 +78,7 @@ Ankh is developed as a sibling checkout beside its consumers:
 ```text
 ../ankh
 ../restless
-../verber-web
+../verber-mono/verber-web
 ```
 
 Until the API is stable enough for pinned Git revisions, Restless and Verber
@@ -90,7 +90,7 @@ Both leaves build against most Ankh crates and the `@ankh/*` frontend packages,
 so any change to a consumed surface is a breaking change. Before committing such
 a change:
 
-- Update `../restless` and `../verber-web` in the same change.
+- Update `../restless` and `../verber-mono/verber-web` in the same change.
 - Remember that `ankh-types` DTO changes force each leaf to regenerate its
   checked-in `generated.d.ts` (the leaves prepend Ankh's shared declarations to
   their own product declarations).

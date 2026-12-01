@@ -6,13 +6,13 @@ of truth for the shared surface and no compatibility shims are required.
 
 ## Sibling Checkout Layout
 
-During path-dependency development, all three repositories are sibling
-checkouts:
+During path-dependency development, Ankh, Restless, and verber-mono are sibling
+checkouts. Verber Web is a project of verber-mono:
 
 ```text
 ../ankh
 ../restless
-../verber-web
+../verber-mono/verber-web
 ```
 
 Both leaves already consume Ankh through the sibling layout. A leaf checkout
@@ -26,7 +26,7 @@ Current leaf consumption:
   `xtask` crate consumes the `ankh_xtask::command` library module. Frontend
   `packages/web` `file:`-deps `@ankh/types`, `@ankh/ui`, and `@ankh/auth-react`.
 - Verber Web: path-deps the same Rust crate set (constants, names, types, db,
-  mail, web, cli, testdata, xtask); its `xtask` consumes the `ankh_xtask`
+  mail, web, cli, testdata, xtask) and `ankh-mail-ses`; its `xtask` consumes the `ankh_xtask`
   `admin`, `web`, `frontend`, and `command` library modules. Frontend
   `packages/web` `file:`-deps `@ankh/types`, `@ankh/ui`, and `@ankh/auth-react`.
 
@@ -41,7 +41,8 @@ Because both leaves build against these crates and packages, any change to a
 consumed surface is a breaking change that must be made in the same step as the
 matching leaf edits:
 
-1. Make the change in Ankh and update `../restless` and `../verber-web` together.
+1. Make the change in Ankh and update `../restless` and `../verber-mono/verber-web`
+   together.
 2. Ankh DTO changes (`ankh-types`) force regeneration of each leaf's checked-in
    `generated.d.ts`, since each leaf prepends Ankh's shared declarations to its
    own; run each leaf's `cargo xtask tidy` to catch staleness.
@@ -50,9 +51,9 @@ matching leaf edits:
 The sequential smoke gate after leaf consumption begins is:
 
 ```sh
-(cd ../ankh && cargo xtask test)
-(cd ../verber-web && cargo xtask test)
-(cd ../restless && cargo xtask test)
+(cd ../ankh && ncode test)
+(cd ../verber-mono/verber-web && ncode test)
+(cd ../restless && ncode test)
 ```
 
 ## Shared Rust Crates
@@ -67,6 +68,8 @@ The sequential smoke gate after leaf consumption begins is:
   pagination, identity models, and concrete `AnkhDb` methods.
 - `ankh-mail` owns provider-agnostic transactional mail, dev mail, recording
   mail, catalogs, branding, rendering, and readback helpers.
+- `ankh-mail-ses` owns mail delivery through the Amazon SES v2 `SendEmail`
+  operation.
 - `ankh-web` owns shared Axum extractors, auth/org/device/admin services,
   routers, hook dispatch, error envelopes, rate limits, and audit seams.
 - `ankh-cli` owns common admin client plumbing, config/profile handling,
@@ -227,9 +230,12 @@ waitlist release, and org invite mail. Templates use `{app_name}` rather than
 hardcoded product names. Leaves configure app name, public base URL, sender,
 support address, output directory, and any real copy overrides.
 
-SES delivery is a post-Stage-Ten adapter over the async `Mailer` trait. The
-initial mail contract deliberately excludes AWS configuration, SES-specific
-metadata, bounce handling, attachments, and batching.
+`ankh-mail-ses` adds `SesMailer`, an SES adapter over the async `Mailer` trait.
+It takes AWS credentials from the default provider chain, and a leaf sets the
+region and, for tests, an endpoint override. A refusal or a transport failure
+is `Error::Delivery`. `ankh-mail` itself stays free of AWS types. The mail
+contract excludes SES-specific metadata, bounce handling, attachments, and
+batching: the SES account suppression list handles bounces and complaints.
 
 ## Harness Contracts
 

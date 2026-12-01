@@ -21,9 +21,19 @@ Transactional mail rendering, delivery, and test capture.
 
 - Publish: crates.io
 - Workspace dependencies: none
-- Workspace dependents: ankh-cli (dev), ankh-demo, ankh-web
+- Workspace dependents: ankh-cli (dev), ankh-demo, ankh-mail-ses, ankh-web
 - Items: 42
 - Exposes: chrono
+
+## ankh-mail-ses
+
+Amazon SES delivery for Ankh mail.
+
+- Publish: crates.io
+- Workspace dependencies: ankh-mail
+- Workspace dependents: none
+- Items: 4
+- Exposes: ankh-mail
 
 ## ankh-names
 

@@ -23,6 +23,10 @@ pub enum Error {
     #[error("invalid dev mail artifact: {0}")]
     InvalidDevMail(String),
 
+    /// A delivery backend failed to send a message.
+    #[error("mail delivery failed: {0}")]
+    Delivery(String),
+
     /// IO failure while writing or reading dev mail artifacts.
     #[error("mail io error: {0}")]
     Io(#[from] io::Error),

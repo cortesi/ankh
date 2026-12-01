@@ -178,7 +178,7 @@ fn build_demo_frontend() -> Result<(), Box<dyn Error>> {
 
 /// Leaf consumer checkouts validated by `check-siblings`, relative to the Ankh
 /// root's parent.
-const SIBLING_CONSUMERS: [&str; 2] = ["restless", "verber-web"];
+const SIBLING_CONSUMERS: [&str; 2] = ["restless", "verber-mono/verber-web"];
 
 /// Run each present leaf consumer's own `tidy` and `test` gates against this
 /// Ankh tree.

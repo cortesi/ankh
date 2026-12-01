@@ -1,17 +1,18 @@
 # Contributing to Ankh
 
-Ankh is the shared identity layer consumed by `../restless` and `../verber-web`.
+Ankh is the shared identity layer consumed by `../restless` and `../verber-mono/verber-web`.
 It is developed greenfield: there are no backwards-compatibility constraints, but
 both leaf products build against Ankh today, so changes must keep them working.
 
 ## Sibling checkout layout
 
-All three repositories are developed as sibling checkouts:
+Ankh, Restless, and verber-mono are developed as sibling checkouts. Verber Web is a
+project of verber-mono:
 
 ```text
 ../ankh
 ../restless
-../verber-web
+../verber-mono/verber-web
 ```
 
 The leaves consume Ankh through Cargo `path` dependencies and frontend `file:`
@@ -38,7 +39,7 @@ Most Ankh crates and the `@ankh/*` frontend packages are consumed by both leaves
 so a change to any of them is a breaking change. When you change a consumed
 surface:
 
-1. Update `../restless` and `../verber-web` in the same change.
+1. Update `../restless` and `../verber-mono/verber-web` in the same change.
 2. Remember that `ankh-types` DTO changes force each leaf to regenerate its
    checked-in `generated.d.ts` (the leaves prepend Ankh's shared declarations to
    their own product declarations); `ncode tidy` in each leaf checks this.
