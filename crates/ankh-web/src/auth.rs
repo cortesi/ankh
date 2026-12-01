@@ -160,9 +160,10 @@ pub fn session_clear_cookie_header(config: &CookieConfig) -> HeaderValue {
 #[must_use]
 pub fn current_session_id(headers: &HeaderMap, config: &CookieConfig) -> Option<String> {
     headers
-        .get(COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookie| session_id_from_cookie(cookie, config.session_cookie_name.as_str()))
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookie| session_id_from_cookie(cookie, config.session_cookie_name.as_str()))
 }
 
 /// Extract a bearer token from request headers.
@@ -354,3 +355,44 @@ where
 
 /// Header key for a `Set-Cookie` response.
 pub const SET_COOKIE_HEADER: HeaderName = SET_COOKIE;
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for cookie extraction across multiple `Cookie` headers.
+
+    use axum::http::{HeaderMap, HeaderValue, header::COOKIE};
+
+    use super::current_session_id;
+    use crate::CookieConfig;
+
+    /// A session cookie in a subsequent `Cookie` header (HTTP/2 style) is
+    /// found.
+    #[test]
+    fn finds_session_cookie_across_multiple_cookie_headers() {
+        let config = CookieConfig::default();
+        let mut headers = HeaderMap::new();
+        headers.append(COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.append(
+            COOKIE,
+            HeaderValue::from_str(&format!("{}=tok-123; other=1", config.session_cookie_name))
+                .expect("cookie header"),
+        );
+
+        assert_eq!(
+            current_session_id(&headers, &config).as_deref(),
+            Some("tok-123")
+        );
+    }
+
+    /// Returns `None` when none of the `Cookie` headers carry the session
+    /// cookie.
+    #[test]
+    fn returns_none_when_session_cookie_absent_across_headers() {
+        let config = CookieConfig::default();
+        let mut headers = HeaderMap::new();
+        headers.append(COOKIE, HeaderValue::from_static("theme=dark"));
+        headers.append(COOKIE, HeaderValue::from_static("lang=en"));
+
+        assert_eq!(current_session_id(&headers, &config), None);
+    }
+}
