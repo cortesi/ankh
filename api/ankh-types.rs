@@ -73,6 +73,12 @@ impl AccountStateKind {
     pub fn parse(value: &str) -> Option<Self>;
 }
 
+impl TS for AccountStateKind {
+    type OptionInnerType = AccountStateKind;
+    type WithoutGenerics = AccountStateKind;
+    const IS_ENUM: bool = true;
+}
+
 /// Response body for the current auth identity endpoint.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct AuthMeResponse {
@@ -1292,6 +1298,11 @@ pub mod admin {
         pub created_at: DateTime<Utc>,
         /// When the email was verified, if ever.
         pub verified_at: Option<DateTime<Utc>>,
+        /// Account state.
+        pub state: AccountStateKind,
+        /// When the owner suspended the account. The value is null unless
+        /// `state` is `suspended`.
+        pub suspended_at: Option<DateTime<Utc>>,
         /// Most recent session activity, if any sessions exist.
         pub last_session_at: Option<DateTime<Utc>>,
     }
@@ -1315,6 +1326,11 @@ pub mod admin {
         pub created_at: DateTime<Utc>,
         /// When the email was verified, if ever.
         pub verified_at: Option<DateTime<Utc>>,
+        /// Account state.
+        pub state: AccountStateKind,
+        /// When the owner suspended the account. The value is null unless
+        /// `state` is `suspended`.
+        pub suspended_at: Option<DateTime<Utc>>,
     }
 
     impl TS for UserSummary {

@@ -25,7 +25,7 @@ mod tests {
     };
     use ankh_mail::{MailBranding, MailCatalog, PublicBaseUrl, RecordingMailer};
     use ankh_testdata::{ADMIN, ALICE, BOB, seed_identities};
-    use ankh_types::{DevicePlatform, admin::WhoamiResponse};
+    use ankh_types::{AccountStateKind, DevicePlatform, admin::WhoamiResponse};
     use ankh_web::{
         AnkhWebConfig, AnkhWebState, CookieConfig, MailState, test_support::TestAppHarness,
     };
@@ -505,6 +505,12 @@ mod tests {
                     .state
                     .is_suspended()
             );
+            let suspended = saved_client(&config_path, server.base_url())
+                .get_user(&bob_id)
+                .await
+                .expect("get suspended user");
+            assert_eq!(suspended.state, AccountStateKind::Suspended);
+            assert!(suspended.suspended_at.is_some());
             run_saved(
                 &config_path,
                 CommonCommand::Users {
@@ -523,6 +529,12 @@ mod tests {
                     .state
                     .is_suspended()
             );
+            let reinstated = saved_client(&config_path, server.base_url())
+                .get_user(&bob_id)
+                .await
+                .expect("get reinstated user");
+            assert_ne!(reinstated.state, AccountStateKind::Suspended);
+            assert_eq!(reinstated.suspended_at, None);
 
             // Orgs: create, update, add member, set role, transfer, remove
             // member, delete.

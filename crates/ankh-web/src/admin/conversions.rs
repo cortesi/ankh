@@ -32,24 +32,30 @@ pub fn sysadmin_identity(info: SysadminInfo) -> api::SysadminIdentity {
 /// Build an admin user summary from a database summary.
 #[must_use]
 pub fn user_summary(summary: DbUserSummary) -> api::UserSummary {
+    let account = summary.state.columns();
     api::UserSummary {
         id: summary.id.to_string(),
         username: summary.username,
         email: summary.email,
         created_at: summary.created_at,
         verified_at: summary.verified_at,
+        state: account.state,
+        suspended_at: account.suspended_at,
     }
 }
 
 /// Build an admin user detail from a database detail.
 #[must_use]
 pub fn user_detail(detail: DbUserDetail) -> api::UserDetail {
+    let account = detail.state.columns();
     api::UserDetail {
         id: detail.id.to_string(),
         username: detail.username,
         email: detail.email,
         created_at: detail.created_at,
         verified_at: detail.verified_at,
+        state: account.state,
+        suspended_at: account.suspended_at,
         last_session_at: detail.last_session_at,
     }
 }
@@ -165,5 +171,107 @@ pub fn org_invite(invite: DbOrgInvite) -> api::OrgInvite {
 pub const fn settings_response(settings: AppSettings) -> api::SettingsResponse {
     api::SettingsResponse {
         waitlist_enabled: settings.waitlist_enabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests for admin payload conversions.
+
+    use ankh_db::{
+        AccountState, AccountStateKind, NamespaceId, Standing, UserDetail as DbUserDetail, UserId,
+        UserSummary as DbUserSummary,
+    };
+    use chrono::{DateTime, TimeZone, Utc};
+    use uuid::Uuid;
+
+    use super::{user_detail, user_summary};
+
+    /// Return a fixed timestamp `minute` minutes into the test day.
+    fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 2, 3, minute, 0)
+            .single()
+            .expect("valid test timestamp")
+    }
+
+    /// Build a database user summary in `state`.
+    fn db_summary(state: AccountState) -> DbUserSummary {
+        DbUserSummary {
+            id: UserId(Uuid::nil()),
+            namespace_id: NamespaceId(Uuid::nil()),
+            username: "bob".to_owned(),
+            email: "bob@example.com".to_owned(),
+            created_at: at(0),
+            verified_at: state.verified_at(),
+            state,
+        }
+    }
+
+    /// Build a database user detail in `state`.
+    fn db_detail(state: AccountState) -> DbUserDetail {
+        DbUserDetail {
+            id: UserId(Uuid::nil()),
+            namespace_id: NamespaceId(Uuid::nil()),
+            username: "bob".to_owned(),
+            email: "bob@example.com".to_owned(),
+            created_at: at(0),
+            verified_at: state.verified_at(),
+            state,
+            last_session_at: Some(at(3)),
+        }
+    }
+
+    /// Proves each standing reports its state name and no suspension time.
+    #[test]
+    fn user_payloads_report_standing_without_suspension() {
+        let cases = [
+            (Standing::Unverified, AccountStateKind::Unverified),
+            (
+                Standing::UnverifiedWaitlisted,
+                AccountStateKind::UnverifiedWaitlisted,
+            ),
+            (
+                Standing::VerifiedWaitlisted { verified_at: at(1) },
+                AccountStateKind::VerifiedWaitlisted,
+            ),
+            (
+                Standing::Active { verified_at: at(1) },
+                AccountStateKind::Active,
+            ),
+        ];
+        for (standing, kind) in cases {
+            let state = AccountState::Standing(standing);
+
+            let summary = user_summary(db_summary(state));
+            assert_eq!(summary.state, kind);
+            assert_eq!(summary.suspended_at, None);
+            assert_eq!(summary.verified_at, standing.verified_at());
+
+            let detail = user_detail(db_detail(state));
+            assert_eq!(detail.state, kind);
+            assert_eq!(detail.suspended_at, None);
+            assert_eq!(detail.verified_at, standing.verified_at());
+            assert_eq!(detail.last_session_at, Some(at(3)));
+        }
+    }
+
+    /// Proves a suspended account reports its suspension time and keeps the
+    /// verification time of its prior standing.
+    #[test]
+    fn user_payloads_report_suspension() {
+        let state = AccountState::Suspended {
+            suspended_at: at(2),
+            prior: Standing::Active { verified_at: at(1) },
+        };
+
+        let summary = user_summary(db_summary(state));
+        assert_eq!(summary.state, AccountStateKind::Suspended);
+        assert_eq!(summary.suspended_at, Some(at(2)));
+        assert_eq!(summary.verified_at, Some(at(1)));
+
+        let detail = user_detail(db_detail(state));
+        assert_eq!(detail.state, AccountStateKind::Suspended);
+        assert_eq!(detail.suspended_at, Some(at(2)));
+        assert_eq!(detail.verified_at, Some(at(1)));
     }
 }

@@ -1,16 +1,19 @@
 //! Account state names and the device password login payloads.
 //!
-//! These payloads serve native device clients and the admin command line, so
-//! the TypeScript declaration set does not include them.
+//! The admin user payloads report account state names, so the TypeScript
+//! declaration set includes [`AccountStateKind`]. The other payloads serve
+//! native device clients and the admin command line, so the set does not
+//! include them.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::DevicePlatform;
 
 /// Stable name of an account state.
 ///
 /// The database stores these names, and the admin API reports them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountStateKind {
     /// The email address is not verified, and the account is not on the

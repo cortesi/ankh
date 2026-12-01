@@ -151,6 +151,13 @@ state, deletes each web session, and revokes each device session of the user.
 The admin route then dispatches `on_device_sessions_revoked`. A reinstatement
 changes only the state: the revoked sessions stay revoked.
 
+The admin user payloads `UserSummary` and `UserDetail` report the account
+state. `state` is the `AccountStateKind` name, and `suspended_at` is `null`
+unless `state` is `suspended`. `verified_at` keeps the verification time of a
+suspended account. The TypeScript declaration set includes `AccountStateKind`.
+The `users list` and `users get` commands of the admin command lines show the
+state and the suspension time.
+
 Account rules of the sign-in paths:
 
 - The web login refuses a suspended account with 403. An unverified or a

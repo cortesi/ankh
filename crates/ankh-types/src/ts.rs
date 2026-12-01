@@ -8,8 +8,8 @@ use dprint_plugin_typescript::{
 use ts_rs::{Config, TS};
 
 use crate::{
-    DeviceAuthGrantId, DeviceSessionId, InviteId, NamespaceId, NamespaceKind, OrgId, OrgInviteId,
-    OrgRole, SessionId, SysadminId, SysadminTokenId, TokenId, UserId,
+    AccountStateKind, DeviceAuthGrantId, DeviceSessionId, InviteId, NamespaceId, NamespaceKind,
+    OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, SysadminTokenId, TokenId, UserId,
     admin::{
         AddMemberRequest, AdminLoginRequest, CreateOrgInviteRequest, CreateOrgInviteResponse,
         CreateOrgRequest, DeviceSessionSummary, InviteAction, InviteUserRequest,
@@ -100,6 +100,7 @@ pub fn typescript_declaration_body() -> String {
     push::<SysadminSummary>(&mut output, &cfg);
     push::<ListSysadminsResponse>(&mut output, &cfg);
     push::<WhoamiResponse>(&mut output, &cfg);
+    push::<AccountStateKind>(&mut output, &cfg);
     push::<UserSummary>(&mut output, &cfg);
     push::<ListUsersResponse>(&mut output, &cfg);
     push::<UserDetail>(&mut output, &cfg);

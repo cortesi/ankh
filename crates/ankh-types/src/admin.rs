@@ -77,6 +77,11 @@ pub struct UserSummary {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountStateKind,
+    /// When the owner suspended the account. The value is null unless
+    /// `state` is `suspended`.
+    pub suspended_at: Option<DateTime<Utc>>,
 }
 
 /// Response body for listing users.
@@ -101,6 +106,11 @@ pub struct UserDetail {
     pub created_at: DateTime<Utc>,
     /// When the email was verified, if ever.
     pub verified_at: Option<DateTime<Utc>>,
+    /// Account state.
+    pub state: AccountStateKind,
+    /// When the owner suspended the account. The value is null unless
+    /// `state` is `suspended`.
+    pub suspended_at: Option<DateTime<Utc>>,
     /// Most recent session activity, if any sessions exist.
     pub last_session_at: Option<DateTime<Utc>>,
 }

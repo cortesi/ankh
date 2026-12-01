@@ -106,7 +106,15 @@ impl KvTable {
 impl RenderTable for Vec<UserSummary> {
     fn table(&self) -> Table {
         let mut table = Table::new();
-        table.set_header(vec!["ID", "Username", "Email", "Created", "Verified"]);
+        table.set_header(vec![
+            "ID",
+            "Username",
+            "Email",
+            "Created",
+            "Verified",
+            "State",
+            "Suspended",
+        ]);
         for user in self {
             table.add_row(vec![
                 Cell::new(&user.id),
@@ -114,6 +122,8 @@ impl RenderTable for Vec<UserSummary> {
                 Cell::new(&user.email),
                 Cell::new(fmt_ts_short(user.created_at)),
                 Cell::new(fmt_ts_opt_short(user.verified_at)),
+                Cell::new(user.state.as_str()),
+                Cell::new(fmt_ts_opt_short(user.suspended_at)),
             ]);
         }
         table
@@ -128,6 +138,8 @@ impl RenderTable for UserDetail {
             .row("Email", &self.email)
             .row("Created", fmt_ts_long(self.created_at))
             .row("Verified", fmt_ts_opt_long(self.verified_at))
+            .row("State", self.state.as_str())
+            .row("Suspended", fmt_ts_opt_long(self.suspended_at))
             .row("Last Session", fmt_ts_opt_long(self.last_session_at))
             .into_table()
     }
@@ -374,5 +386,87 @@ impl RenderTable for CreateOrgInviteResponse {
             .row("Email", &self.email)
             .row("Token", &self.token)
             .into_table()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests for admin output renderers.
+
+    use ankh_types::{
+        AccountStateKind,
+        admin::{UserDetail, UserSummary},
+    };
+    use chrono::{DateTime, TimeZone, Utc};
+
+    use super::{Format, Render};
+
+    /// Return a fixed timestamp `minute` minutes into the test day.
+    fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 2, 3, minute, 0)
+            .single()
+            .expect("valid test timestamp")
+    }
+
+    /// Build a user summary in `state`, suspended at `suspended_at`.
+    fn summary(
+        email: &str,
+        state: AccountStateKind,
+        suspended_at: Option<DateTime<Utc>>,
+    ) -> UserSummary {
+        UserSummary {
+            id: "user-id".to_owned(),
+            username: "user".to_owned(),
+            email: email.to_owned(),
+            created_at: at(0),
+            verified_at: Some(at(1)),
+            state,
+            suspended_at,
+        }
+    }
+
+    /// Proves the user list shows the state and the suspension time.
+    #[test]
+    fn user_list_shows_state_and_suspension() {
+        let users = vec![
+            summary("bob@example.com", AccountStateKind::Suspended, Some(at(2))),
+            summary("carol@example.com", AccountStateKind::Active, None),
+        ];
+
+        let table = users.render_to_string(Format::Table);
+        assert!(table.contains("State"));
+        assert!(table.contains("Suspended"));
+        assert!(table.contains("suspended"));
+        assert!(table.contains("2026-01-02 03:02"));
+        assert!(table.contains("active"));
+
+        let json = users.render_to_string(Format::Json);
+        assert!(json.contains(r#""state": "suspended""#));
+        assert!(json.contains(r#""suspended_at": "2026-01-02T03:02:00Z""#));
+        assert!(json.contains(r#""suspended_at": null"#));
+    }
+
+    /// Proves the user detail shows the state and the suspension time.
+    #[test]
+    fn user_detail_shows_state_and_suspension() {
+        let detail = UserDetail {
+            id: "user-id".to_owned(),
+            username: "bob".to_owned(),
+            email: "bob@example.com".to_owned(),
+            created_at: at(0),
+            verified_at: Some(at(1)),
+            state: AccountStateKind::Suspended,
+            suspended_at: Some(at(2)),
+            last_session_at: None,
+        };
+
+        let table = detail.render_to_string(Format::Table);
+        assert!(table.contains("State"));
+        assert!(table.contains("suspended"));
+        assert!(table.contains("2026-01-02 03:02:00"));
+
+        let json = detail.render_to_string(Format::Json);
+        assert!(json.contains(r#""state": "suspended""#));
+        assert!(json.contains(r#""suspended_at": "2026-01-02T03:02:00Z""#));
     }
 }

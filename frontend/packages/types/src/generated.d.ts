@@ -445,6 +445,13 @@ export type WhoamiResponse = {
   sysadmin: SysadminSummary;
 };
 
+export type AccountStateKind =
+  | "unverified"
+  | "unverified_waitlisted"
+  | "verified_waitlisted"
+  | "active"
+  | "suspended";
+
 export type UserSummary = {
   /**
    * User ID.
@@ -466,6 +473,15 @@ export type UserSummary = {
    * When the email was verified, if ever.
    */
   verified_at: string | null;
+  /**
+   * Account state.
+   */
+  state: AccountStateKind;
+  /**
+   * When the owner suspended the account. The value is null unless
+   * `state` is `suspended`.
+   */
+  suspended_at: string | null;
 };
 
 export type ListUsersResponse = {
@@ -500,6 +516,15 @@ export type UserDetail = {
    * When the email was verified, if ever.
    */
   verified_at: string | null;
+  /**
+   * Account state.
+   */
+  state: AccountStateKind;
+  /**
+   * When the owner suspended the account. The value is null unless
+   * `state` is `suspended`.
+   */
+  suspended_at: string | null;
   /**
    * Most recent session activity, if any sessions exist.
    */
