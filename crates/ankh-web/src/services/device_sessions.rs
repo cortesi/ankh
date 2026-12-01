@@ -166,6 +166,35 @@ pub async fn revoke_device_session(
     Ok(())
 }
 
+/// Revoke the device session of its own bearer, as a device sign-out does.
+pub async fn revoke_own_device_session(
+    state: &AnkhWebState,
+    session: &DeviceSession,
+) -> ApiResult<()> {
+    let db = state
+        .db_pool()
+        .get()
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    db.revoke_device_session(session.id, session.user_id)
+        .await
+        .map_err(|err| match err {
+            // A concurrent revoke ended the session between the check of the
+            // bearer and this revoke.
+            DbError::DeviceSessionMissing(_) => ApiError::unauthorized("Unauthorized"),
+            _ => ApiError::internal(err.to_string()),
+        })?;
+    dispatch_device_sessions_revoked(
+        state,
+        DeviceSessionsRevoked {
+            user_id: session.user_id,
+            session_ids: vec![session.id],
+        },
+    )
+    .await;
+    Ok(())
+}
+
 /// Mint a browser-hosted device session for the current web session.
 pub async fn create_browser_device_session(
     state: &AnkhWebState,

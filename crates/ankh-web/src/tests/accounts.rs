@@ -551,3 +551,84 @@ async fn admin_suspend_and_reinstate() -> ankh_db::Result<()> {
     })
     .await
 }
+
+/// Send `DELETE /api/v1/device/session` with `token`, and return its status.
+async fn device_sign_out(harness: &TestAppHarness, token: &str) -> StatusCode {
+    let response = harness
+        .router()
+        .oneshot(empty_bearer_request(
+            Method::DELETE,
+            "/api/v1/device/session",
+            token,
+        ))
+        .await
+        .expect("device sign-out response");
+    let (status, _headers, _body) = read_response(response).await;
+    status
+}
+
+/// Proves a device signs itself out: the route revokes the session of its
+/// bearer, returns 204, fires the revocation hook with that session, and
+/// refuses the revoked token with 401. Another session of the user stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_device_signs_itself_out() -> ankh_db::Result<()> {
+    with_recording_admin_harness(|harness, fresh, _audit, hooks| async move {
+        let (status, first) = device_login(&harness, ALICE.email, ALICE.password).await;
+        assert_eq!(status, StatusCode::OK, "body: {first}");
+        let (status, second) = device_login(&harness, ALICE.email, ALICE.password).await;
+        assert_eq!(status, StatusCode::OK, "body: {second}");
+        let token = first["token"].as_str().expect("token");
+        let session_id = first["session_id"].as_str().expect("session id");
+        let _sign_ins = hooks.take_calls();
+
+        assert_eq!(
+            device_sign_out(&harness, token).await,
+            StatusCode::NO_CONTENT
+        );
+        let user_id = fresh.get().await?.get_user_by_email(ALICE.email).await?.id;
+        assert_eq!(
+            hooks.take_calls(),
+            vec![format!("device_sessions_revoked:{user_id}:{session_id}")]
+        );
+        assert_eq!(
+            device_sign_out(&harness, token).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let sessions = fresh
+            .get()
+            .await?
+            .list_device_sessions_for_user(user_id)
+            .await?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].id.to_string(),
+            second["session_id"].as_str().expect("second session id")
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Proves the sign-out route refuses a request without a valid token.
+#[tokio::test(flavor = "current_thread")]
+async fn the_device_sign_out_needs_a_valid_token() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, _fresh| async move {
+        assert_eq!(
+            device_sign_out(&harness, "not-a-token").await,
+            StatusCode::UNAUTHORIZED
+        );
+        let response = harness
+            .router()
+            .oneshot(empty_request(
+                Method::DELETE,
+                "/api/v1/device/session",
+                None,
+            ))
+            .await
+            .expect("device sign-out response");
+        let (status, _headers, _body) = read_response(response).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        Ok(())
+    })
+    .await
+}

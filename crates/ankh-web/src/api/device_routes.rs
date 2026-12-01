@@ -16,7 +16,7 @@ use axum::{
 };
 
 use crate::{
-    AnkhWebState, RequireActiveUser,
+    AnkhWebState, DeviceBearerSession, RequireActiveUser,
     api::{ApiResult, DeviceAuthError},
     auth::current_session_id,
     services::device_sessions,
@@ -50,6 +50,15 @@ pub async fn revoke_device_session(
 ) -> ApiResult<Json<()>> {
     device_sessions::revoke_device_session(&state, &session, id).await?;
     Ok(Json(()))
+}
+
+/// Revoke the device session of the bearer, as a device sign-out does.
+pub async fn revoke_own_device_session(
+    Extension(state): Extension<AnkhWebState>,
+    DeviceBearerSession(session): DeviceBearerSession,
+) -> ApiResult<StatusCode> {
+    device_sessions::revoke_own_device_session(&state, &session).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Browser entrypoint for device PKCE authorization.

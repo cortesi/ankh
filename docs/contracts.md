@@ -201,6 +201,11 @@ user. A device sign-in at the limit gets 400. The default is
 and Restless keeps the default. `AnkhDb::create_device_session` applies the
 default limit, and `AnkhDb::create_device_session_with_limit` takes the limit.
 
+`DELETE /api/v1/device/session` signs a device out: it revokes the device
+session of its own bearer, through `DeviceBearerSession`, and returns 204. A
+missing, expired, or revoked token gets 401. It dispatches
+`on_device_sessions_revoked` with the one session.
+
 A web session revoked by ID, or deleted, no longer authenticates.
 
 `DevicePlatform` is validated in Rust and serialized as text. Known values are
@@ -254,6 +259,7 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `GET /api/v1/device/authorize`
 - `POST /api/v1/device/token`
 - `POST /api/v1/device/login`
+- `DELETE /api/v1/device/session`
 
 ## Admin Routes
 

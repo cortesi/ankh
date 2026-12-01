@@ -251,6 +251,10 @@ where
         )
         .route("/api/v1/device/token", routing::post(device_routes::token))
         .route("/api/v1/device/login", routing::post(device_routes::login))
+        .route(
+            "/api/v1/device/session",
+            routing::delete(device_routes::revoke_own_device_session),
+        )
 }
 
 #[cfg(test)]
