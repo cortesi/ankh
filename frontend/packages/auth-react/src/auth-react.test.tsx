@@ -24,6 +24,7 @@ import {
   AuthProvider,
   CurrentOrgProvider,
   Protected,
+  useAnkhApi,
   useAuth,
   useCurrentOrg,
 } from "./context";
@@ -146,6 +147,28 @@ function UserProbe() {
 describe("@ankh/auth-react", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("keeps the default AnkhApi instance stable across parent re-renders", () => {
+    const seen: AnkhApi[] = [];
+    function ApiProbe() {
+      seen.push(useAnkhApi());
+      return null;
+    }
+
+    const { rerender } = render(
+      <AnkhApiProvider>
+        <ApiProbe />
+      </AnkhApiProvider>,
+    );
+    rerender(
+      <AnkhApiProvider>
+        <ApiProbe />
+      </AnkhApiProvider>,
+    );
+
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBe(seen[1]);
   });
 
   it("hydrates auth state and updates after login", async () => {

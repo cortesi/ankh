@@ -67,8 +67,9 @@ const ApiContext = createContext<AnkhApi | null>(null);
 const AuthContext = createContext<AuthContextValue | null>(null);
 const CurrentOrgContext = createContext<CurrentOrgContextValue | null>(null);
 
-export function AnkhApiProvider({ api = createAnkhApi(), children }: AnkhApiProviderProps) {
-  return <ApiContext.Provider value={api}>{children}</ApiContext.Provider>;
+export function AnkhApiProvider({ api, children }: AnkhApiProviderProps) {
+  const resolvedApi = useMemo(() => api ?? createAnkhApi(), [api]);
+  return <ApiContext.Provider value={resolvedApi}>{children}</ApiContext.Provider>;
 }
 
 export function useAnkhApi() {
