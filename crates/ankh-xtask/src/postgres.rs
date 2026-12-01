@@ -224,9 +224,9 @@ where
         return Err(err);
     }
 
-    if fresh && bootstrap_databases(config, bootstrap).is_err() {
+    if fresh && let Err(err) = bootstrap_databases(config, bootstrap) {
         stop_postgres(&config.paths.data_dir)?;
-        return Err("failed to bootstrap databases".into());
+        return Err(format!("failed to bootstrap databases: {err}").into());
     }
 
     if seed_mode.should_seed(fresh)
