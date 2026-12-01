@@ -284,6 +284,54 @@ describe("@ankh/auth-react", () => {
     expect(listOrgs).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves stored currentOrgId while auth is hydrating and clears it when signed out", async () => {
+    const storageKey = "ankh.test.current-org-id";
+    window.localStorage.setItem(storageKey, ORG.id);
+    try {
+      const api = createMockApi({
+        auth: {
+          getCurrentUser: vi.fn(async () => ({ user: USER })),
+        },
+        orgs: {
+          listOrgs: vi.fn(async () => [PERSONAL_ORG, ORG]),
+        },
+      });
+
+      render(
+        <MemoryRouter>
+          <AuthProvider api={api}>
+            <CurrentOrgProvider storageKey={storageKey}>
+              <CurrentOrgProbe />
+            </CurrentOrgProvider>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByRole("button", { name: "test-org:2" })).toBeInTheDocument();
+      expect(window.localStorage.getItem(storageKey)).toBe(ORG.id);
+
+      cleanup();
+      const signedOutApi = createMockApi({
+        auth: {
+          getCurrentUser: vi.fn(async () => ({ user: null })),
+        },
+      });
+      render(
+        <MemoryRouter>
+          <AuthProvider api={signedOutApi}>
+            <CurrentOrgProvider storageKey={storageKey}>
+              <CurrentOrgProbe />
+            </CurrentOrgProvider>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => expect(window.localStorage.getItem(storageKey)).toBeNull());
+    } finally {
+      window.localStorage.removeItem(storageKey);
+    }
+  });
+
   it("submits login page through a custom frame slot", async () => {
     const api = createMockApi();
     renderWithAuth(

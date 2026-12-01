@@ -182,7 +182,7 @@ export function CurrentOrgProvider({
   storageKey = DEFAULT_STORAGE_KEY,
 }: CurrentOrgProviderProps) {
   const api = useAnkhApi();
-  const { user } = useAuth();
+  const { isLoading: isAuthLoading, user } = useAuth();
   const [orgs, setOrgs] = useState<OrgInfo[]>([]);
   const [currentOrgId, setCurrentOrgIdState] = useState<string | null>(() =>
     readStoredOrgId(storageKey),
@@ -190,6 +190,9 @@ export function CurrentOrgProvider({
   const [isLoading, setIsLoading] = useState(false);
 
   const reload = useCallback(async () => {
+    if (isAuthLoading) {
+      return;
+    }
     if (!user) {
       startTransition(() => {
         setOrgs([]);
@@ -218,7 +221,7 @@ export function CurrentOrgProvider({
         setIsLoading(false);
       });
     }
-  }, [api, routeOrgId, user]);
+  }, [api, isAuthLoading, routeOrgId, user]);
 
   useEffect(() => {
     void reload();
