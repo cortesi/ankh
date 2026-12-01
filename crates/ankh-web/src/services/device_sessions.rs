@@ -198,16 +198,14 @@ pub async fn create_browser_device_session(
             }
         }
 
-        let created = db
-            .create_device_session_with_limit(
-                user.id,
-                BROWSER_DEVICE_NAME,
-                &DevicePlatform::Web,
-                DEVICE_SESSION_TTL,
-                state.config().device_auth.session_limit,
-            )
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let created = create_session_for_device(
+            state,
+            &db,
+            user.id,
+            BROWSER_DEVICE_NAME,
+            &DevicePlatform::Web,
+        )
+        .await?;
         (created, revoked_ids)
     };
 

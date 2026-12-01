@@ -114,6 +114,34 @@ async fn device_sign_ins_stop_at_the_default_session_limit() -> ankh_db::Result<
     .await
 }
 
+/// Proves minting a browser device session returns 400 (not 500) when the user
+/// is already at the configured device session limit.
+#[tokio::test(flavor = "current_thread")]
+async fn browser_device_session_returns_bad_request_at_session_limit() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, fresh| async move {
+        fill_device_sessions(&fresh, DEVICE_SESSION_LIMIT).await?;
+        let cookie = login_cookie(&harness).await;
+        let response = harness
+            .router()
+            .oneshot(empty_request(
+                Method::POST,
+                "/api/v1/device-sessions",
+                Some(&cookie),
+            ))
+            .await
+            .expect("browser device session response");
+        let (status, _headers, body) = read_response(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Proves a config without a session limit lets each device sign in past the
 /// default limit, on the password login and on the code exchange.
 #[tokio::test(flavor = "current_thread")]
