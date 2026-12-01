@@ -1,11 +1,10 @@
 //! Auth handlers for `/api/v1`.
 
 use ankh_types::{
-    AuthMeResponse, ForgotPasswordRequest, LoginRequest, SignupRequest, ValidateResetTokenRequest,
-    VerificationRequest,
+    AuthMeResponse, ForgotPasswordRequest, LoginRequest, ResetPasswordRequest, SignupRequest,
+    ValidateResetTokenRequest, VerificationRequest,
 };
 use axum::{Extension, Json, http::HeaderMap, response::IntoResponse};
-use serde::Deserialize;
 
 use crate::{
     AnkhWebState, AuthSession, RequireActiveUser,
@@ -16,15 +15,6 @@ use crate::{
     },
     services::auth,
 };
-
-/// Password reset completion payload.
-#[derive(Deserialize)]
-pub struct ResetPasswordRequest {
-    /// One-time password reset token.
-    pub token: String,
-    /// Replacement plaintext password.
-    pub new_password: String,
-}
 
 /// Create a session-backed account and return the current user.
 pub async fn signup(

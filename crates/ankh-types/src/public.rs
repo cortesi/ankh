@@ -89,13 +89,6 @@ pub struct UserInfo {
     pub waitlisted: bool,
 }
 
-/// Authentication result for JSON auth endpoints.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
-pub struct AuthSuccess {
-    /// Authenticated user info.
-    pub user: UserInfo,
-}
-
 /// Response body for the current auth identity endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct AuthMeResponse {
@@ -141,13 +134,6 @@ pub struct VerificationRequest {
     pub token: String,
 }
 
-/// Request body for resending email verification.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
-pub struct ResendVerificationRequest {
-    /// Email address to send a verification link to.
-    pub email: String,
-}
-
 /// Request body for password reset email creation.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct ForgotPasswordRequest {
@@ -162,20 +148,13 @@ pub struct ValidateResetTokenRequest {
     pub token: String,
 }
 
-/// Response body for password reset token validation.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
-pub struct ValidateResetTokenResponse {
-    /// Email address associated with the reset token.
-    pub email: String,
-}
-
 /// Request body for completing a password reset.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
-pub struct PasswordResetRequest {
-    /// Raw password reset token.
+pub struct ResetPasswordRequest {
+    /// One-time password reset token.
     pub token: String,
-    /// New password.
-    pub password: String,
+    /// Replacement plaintext password.
+    pub new_password: String,
 }
 
 /// Organization summary for UI display.
@@ -248,13 +227,6 @@ pub struct OrgInviteDetails {
     pub org_display_name: Option<String>,
     /// Email the invite was sent to.
     pub invite_email: String,
-}
-
-/// Response body for accepting an organization invite.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
-pub struct AcceptOrgInviteResponse {
-    /// Organization joined by accepting the invite.
-    pub org: OrgInfo,
 }
 
 /// Device session info for UI display.

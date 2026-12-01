@@ -19,19 +19,6 @@ use serde_core::{de::Deserialize, ser::Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-/// Response body for accepting an organization invite.
-#[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct AcceptOrgInviteResponse {
-    /// Organization joined by accepting the invite.
-    pub org: OrgInfo,
-}
-
-impl TS for AcceptOrgInviteResponse {
-    type OptionInnerType = AcceptOrgInviteResponse;
-    type WithoutGenerics = AcceptOrgInviteResponse;
-    const IS_ENUM: bool = false;
-}
-
 /// Body of a 403 response that refuses a device sign-in for an inactive
 /// account.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -89,19 +76,6 @@ pub struct AuthMeResponse {
 impl TS for AuthMeResponse {
     type OptionInnerType = AuthMeResponse;
     type WithoutGenerics = AuthMeResponse;
-    const IS_ENUM: bool = false;
-}
-
-/// Authentication result for JSON auth endpoints.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct AuthSuccess {
-    /// Authenticated user info.
-    pub user: UserInfo,
-}
-
-impl TS for AuthSuccess {
-    type OptionInnerType = AuthSuccess;
-    type WithoutGenerics = AuthSuccess;
     const IS_ENUM: bool = false;
 }
 
@@ -571,29 +545,16 @@ impl TS for OrgRole {
 
 /// Request body for completing a password reset.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct PasswordResetRequest {
-    /// Raw password reset token.
+pub struct ResetPasswordRequest {
+    /// One-time password reset token.
     pub token: String,
-    /// New password.
-    pub password: String,
+    /// Replacement plaintext password.
+    pub new_password: String,
 }
 
-impl TS for PasswordResetRequest {
-    type OptionInnerType = PasswordResetRequest;
-    type WithoutGenerics = PasswordResetRequest;
-    const IS_ENUM: bool = false;
-}
-
-/// Request body for resending email verification.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct ResendVerificationRequest {
-    /// Email address to send a verification link to.
-    pub email: String,
-}
-
-impl TS for ResendVerificationRequest {
-    type OptionInnerType = ResendVerificationRequest;
-    type WithoutGenerics = ResendVerificationRequest;
+impl TS for ResetPasswordRequest {
+    type OptionInnerType = ResetPasswordRequest;
+    type WithoutGenerics = ResetPasswordRequest;
     const IS_ENUM: bool = false;
 }
 
@@ -702,19 +663,6 @@ pub struct ValidateResetTokenRequest {
 impl TS for ValidateResetTokenRequest {
     type OptionInnerType = ValidateResetTokenRequest;
     type WithoutGenerics = ValidateResetTokenRequest;
-    const IS_ENUM: bool = false;
-}
-
-/// Response body for password reset token validation.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct ValidateResetTokenResponse {
-    /// Email address associated with the reset token.
-    pub email: String,
-}
-
-impl TS for ValidateResetTokenResponse {
-    type OptionInnerType = ValidateResetTokenResponse;
-    type WithoutGenerics = ValidateResetTokenResponse;
     const IS_ENUM: bool = false;
 }
 

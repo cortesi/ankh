@@ -47,13 +47,6 @@ export type UserInfo = {
   waitlisted: boolean;
 };
 
-export type AuthSuccess = {
-  /**
-   * Authenticated user info.
-   */
-  user: UserInfo;
-};
-
 export type AuthMeResponse = {
   /**
    * Current user if a web session is authenticated.
@@ -109,13 +102,6 @@ export type VerificationRequest = {
   token: string;
 };
 
-export type ResendVerificationRequest = {
-  /**
-   * Email address to send a verification link to.
-   */
-  email: string;
-};
-
 export type ForgotPasswordRequest = {
   /**
    * Email address to send a reset link to.
@@ -130,22 +116,15 @@ export type ValidateResetTokenRequest = {
   token: string;
 };
 
-export type ValidateResetTokenResponse = {
+export type ResetPasswordRequest = {
   /**
-   * Email address associated with the reset token.
-   */
-  email: string;
-};
-
-export type PasswordResetRequest = {
-  /**
-   * Raw password reset token.
+   * One-time password reset token.
    */
   token: string;
   /**
-   * New password.
+   * Replacement plaintext password.
    */
-  password: string;
+  new_password: string;
 };
 
 export type OrgInfo = {
@@ -248,13 +227,6 @@ export type OrgInviteDetails = {
    * Email the invite was sent to.
    */
   invite_email: string;
-};
-
-export type AcceptOrgInviteResponse = {
-  /**
-   * Organization joined by accepting the invite.
-   */
-  org: OrgInfo;
 };
 
 export type DeviceSessionInfo = {

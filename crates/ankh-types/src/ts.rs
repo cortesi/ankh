@@ -21,13 +21,11 @@ use crate::{
         UpdateOrgRequest, UserDetail, UserSummary, WaitlistSettingsRequest, WhoamiResponse,
     },
     public::{
-        AcceptOrgInviteResponse, AuthMeResponse, AuthSuccess, CreateDeviceSessionResponse,
-        CreateOrgInput, DeviceAuthorizationRequest, DeviceAuthorizationResponse, DevicePlatform,
-        DeviceSessionInfo, DeviceTokenRequest, DeviceTokenResponse, ForgotPasswordRequest,
-        InviteInfo, LoginRequest as PublicLoginRequest, MemberInfo, OrgInfo, OrgInviteDetails,
-        OrgMemberInfo, PasswordResetRequest, ResendVerificationRequest, SignupRequest, UserInfo,
-        ValidateResetTokenRequest, ValidateResetTokenResponse, VerificationRequest,
-        WaitlistStatusResponse,
+        AuthMeResponse, CreateDeviceSessionResponse, CreateOrgInput, DeviceAuthorizationRequest,
+        DeviceAuthorizationResponse, DevicePlatform, DeviceSessionInfo, DeviceTokenRequest,
+        DeviceTokenResponse, ForgotPasswordRequest, InviteInfo, LoginRequest as PublicLoginRequest,
+        MemberInfo, OrgInfo, OrgInviteDetails, OrgMemberInfo, ResetPasswordRequest, SignupRequest,
+        UserInfo, ValidateResetTokenRequest, VerificationRequest, WaitlistStatusResponse,
     },
 };
 
@@ -69,24 +67,23 @@ pub fn typescript_declaration_body() -> String {
     push::<DevicePlatform>(&mut output, &cfg);
 
     push::<UserInfo>(&mut output, &cfg);
-    push::<AuthSuccess>(&mut output, &cfg);
+
     push::<AuthMeResponse>(&mut output, &cfg);
     push::<SignupRequest>(&mut output, &cfg);
     push::<PublicLoginRequest>(&mut output, &cfg);
     push::<WaitlistStatusResponse>(&mut output, &cfg);
     push::<VerificationRequest>(&mut output, &cfg);
-    push::<ResendVerificationRequest>(&mut output, &cfg);
+
     push::<ForgotPasswordRequest>(&mut output, &cfg);
     push::<ValidateResetTokenRequest>(&mut output, &cfg);
-    push::<ValidateResetTokenResponse>(&mut output, &cfg);
-    push::<PasswordResetRequest>(&mut output, &cfg);
+    push::<ResetPasswordRequest>(&mut output, &cfg);
     push::<OrgInfo>(&mut output, &cfg);
     push::<CreateOrgInput>(&mut output, &cfg);
     push::<OrgMemberInfo>(&mut output, &cfg);
     push::<MemberInfo>(&mut output, &cfg);
     push::<InviteInfo>(&mut output, &cfg);
     push::<OrgInviteDetails>(&mut output, &cfg);
-    push::<AcceptOrgInviteResponse>(&mut output, &cfg);
+
     push::<DeviceSessionInfo>(&mut output, &cfg);
     push::<CreateDeviceSessionResponse>(&mut output, &cfg);
     push::<DeviceAuthorizationRequest>(&mut output, &cfg);
@@ -192,6 +189,12 @@ mod tests {
         assert!(declarations.contains("export type UserInfo"));
         assert!(declarations.contains("export type DeviceSessionInfo"));
         assert!(declarations.contains("export type ListDeviceSessionsResponse"));
+        assert!(declarations.contains("export type ResetPasswordRequest"));
+        assert!(!declarations.contains("export type PasswordResetRequest"));
+        assert!(!declarations.contains("export type AuthSuccess"));
+        assert!(!declarations.contains("export type AcceptOrgInviteResponse"));
+        assert!(!declarations.contains("export type ValidateResetTokenResponse"));
+        assert!(!declarations.contains("export type ResendVerificationRequest"));
         assert!(!declarations.contains("PlayerSession"));
     }
 
