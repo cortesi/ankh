@@ -1,6 +1,15 @@
 import { useAuth } from "@ankh/auth-react";
 import { Alert, Button } from "@ankh/ui";
-import { createContext, useContext, useState, type PropsWithChildren, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type PropsWithChildren,
+  type ReactNode,
+} from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 export type Notify = (message: string, variant?: "success" | "error") => void;
@@ -26,11 +35,27 @@ export function Layout({ children }: PropsWithChildren) {
   const { isLoading, logout, user } = useAuth();
   const navigate = useNavigate();
   const [toast, setToast] = useState<Toast | null>(null);
+  const timerRef = useRef<number | null>(null);
 
-  const notify: Notify = (message, variant = "success") => {
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    },
+    [],
+  );
+
+  const notify = useCallback<Notify>((message, variant = "success") => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
     setToast({ message, variant });
-    window.setTimeout(() => setToast(null), 4000);
-  };
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setToast(null);
+    }, 4000);
+  }, []);
 
   return (
     <NotifyContext.Provider value={notify}>
