@@ -15,6 +15,7 @@ import { Navigate, useLocation } from "react-router-dom";
 import { Alert, Spinner } from "@ankh/ui";
 
 import { type AnkhApi, createAnkhApi } from "./api";
+import { AuthContext } from "./auth-context";
 
 export interface AuthContextValue {
   user: UserInfo | null;
@@ -64,7 +65,6 @@ export interface ProtectedProps {
 const DEFAULT_STORAGE_KEY = "ankh.current-org-id";
 
 const ApiContext = createContext<AnkhApi | null>(null);
-const AuthContext = createContext<AuthContextValue | null>(null);
 const CurrentOrgContext = createContext<CurrentOrgContextValue | null>(null);
 
 export function AnkhApiProvider({ api, children }: AnkhApiProviderProps) {

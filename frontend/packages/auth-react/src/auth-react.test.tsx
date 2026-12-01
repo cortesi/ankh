@@ -726,6 +726,125 @@ describe("@ankh/auth-react", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("refreshes auth state after verifying email so verified status updates", async () => {
+    let verified = false;
+    const getCurrentUser = vi.fn(async () => ({
+      user: { ...USER, email_verified: verified },
+    }));
+    const verifyEmail = vi.fn(async () => {
+      verified = true;
+    });
+    const api = createMockApi({
+      auth: {
+        getCurrentUser,
+        verifyEmail,
+      },
+    });
+
+    function DashboardProbe() {
+      const { user } = useAuth();
+      return <p>{user?.email_verified ? "verified" : "unverified"}</p>;
+    }
+
+    renderWithAuth(
+      <Routes>
+        <Route element={<VerifyEmailPage dashboardPath="/dashboard" />} path="/verify-email" />
+        <Route element={<DashboardProbe />} path="/dashboard" />
+      </Routes>,
+      api,
+      "/verify-email?token=refresh-verify-token",
+    );
+
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+    expect(verifyEmail).toHaveBeenCalledTimes(1);
+    expect(getCurrentUser).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("link", { name: "Return to dashboard" }));
+    expect(await screen.findByText("verified")).toBeInTheDocument();
+  });
+
+  it("verifies email without AuthProvider when mounted under AnkhApiProvider", async () => {
+    const verifyEmail = vi.fn(async () => undefined);
+    const api = createMockApi({
+      auth: {
+        verifyEmail,
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/verify-email?token=standalone-token"]}>
+        <AnkhApiProvider api={api}>
+          <Routes>
+            <Route element={<VerifyEmailPage />} path="/verify-email" />
+          </Routes>
+        </AnkhApiProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+    expect(verifyEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("scopes verification deduplication per api instance and retries after errors", async () => {
+    let attempts = 0;
+    const verifyEmail1 = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Temporary network error");
+      }
+    });
+    const api1 = createMockApi({
+      auth: {
+        verifyEmail: verifyEmail1,
+      },
+    });
+
+    renderWithAuth(
+      <React.StrictMode>
+        <Routes>
+          <Route element={<VerifyEmailPage />} path="/verify-email" />
+        </Routes>
+      </React.StrictMode>,
+      api1,
+      "/verify-email?token=shared-token",
+    );
+
+    expect(
+      await screen.findByText("This verification link is invalid or expired."),
+    ).toBeInTheDocument();
+    expect(verifyEmail1).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    renderWithAuth(
+      <Routes>
+        <Route element={<VerifyEmailPage />} path="/verify-email" />
+      </Routes>,
+      api1,
+      "/verify-email?token=shared-token",
+    );
+
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+    expect(verifyEmail1).toHaveBeenCalledTimes(2);
+
+    cleanup();
+    const verifyEmail2 = vi.fn(async () => undefined);
+    const api2 = createMockApi({
+      auth: {
+        verifyEmail: verifyEmail2,
+      },
+    });
+    renderWithAuth(
+      <Routes>
+        <Route element={<VerifyEmailPage />} path="/verify-email" />
+      </Routes>,
+      api2,
+      "/verify-email?token=shared-token",
+    );
+
+    expect(await screen.findByText("Your email has been verified.")).toBeInTheDocument();
+    expect(verifyEmail2).toHaveBeenCalledTimes(1);
+  });
+
   it("resends verification emails and notifies callers", async () => {
     const notify = vi.fn();
     const resendVerification = vi.fn(async () => undefined);

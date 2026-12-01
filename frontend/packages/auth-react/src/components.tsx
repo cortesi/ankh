@@ -24,7 +24,8 @@ import {
   TableRow,
 } from "@ankh/ui";
 
-import { asMessage } from "./api";
+import { type AnkhApi, asMessage } from "./api";
+import { useOptionalAuth } from "./auth-context";
 import { useAnkhApi, useAuth, useCurrentOrg } from "./context";
 import {
   ORG_DISPLAY_NAME_MAX_LENGTH,
@@ -87,7 +88,16 @@ export interface VerificationBannerProps {
   notify?: Notify;
 }
 
-const verificationRequests = new Map<string, Promise<"success" | "error">>();
+const verificationRequests = new WeakMap<AnkhApi, Map<string, Promise<"success" | "error">>>();
+
+function getVerificationRequests(api: AnkhApi) {
+  let requests = verificationRequests.get(api);
+  if (!requests) {
+    requests = new Map<string, Promise<"success" | "error">>();
+    verificationRequests.set(api, requests);
+  }
+  return requests;
+}
 
 export function DefaultFrame({ children, description, title }: FrameProps) {
   return (
@@ -502,6 +512,8 @@ export function VerifyEmailPage({
   frame = DefaultFrame,
 }: SharedPageProps) {
   const api = useAnkhApi();
+  const auth = useOptionalAuth();
+  const refreshAuth = auth?.refresh;
   const [searchParams] = useSearchParams();
   const [status, setStatus] = useState<"idle" | "success" | "error">("idle");
   const token = searchParams.get("token");
@@ -513,13 +525,27 @@ export function VerifyEmailPage({
     }
     let current = true;
     setStatus("idle");
-    let request = verificationRequests.get(token);
+    const requests = getVerificationRequests(api);
+    let request = requests.get(token);
     if (!request) {
-      request = api.auth
+      const created: Promise<"success" | "error"> = api.auth
         .verifyEmail(token)
-        .then(() => "success" as const)
-        .catch(() => "error" as const);
-      verificationRequests.set(token, request);
+        .then(async () => {
+          try {
+            await refreshAuth?.();
+          } catch {
+            // Verification already succeeded; leave auth refresh errors non-fatal.
+          }
+          return "success" as const;
+        })
+        .catch(() => {
+          if (requests.get(token) === created) {
+            requests.delete(token);
+          }
+          return "error" as const;
+        });
+      requests.set(token, created);
+      request = created;
     }
     void request.then((nextStatus) => {
       if (current) {
@@ -529,7 +555,7 @@ export function VerifyEmailPage({
     return () => {
       current = false;
     };
-  }, [api, token]);
+  }, [api, refreshAuth, token]);
 
   return frame({
     title: "Verify email",
