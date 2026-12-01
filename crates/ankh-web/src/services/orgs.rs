@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ankh_constants::ORG_INVITE_TTL;
+use ankh_constants::{ORG_DISPLAY_NAME_MAX_LEN, ORG_INVITE_TTL};
 use ankh_db::{Error as DbError, OrgRole, Session};
 use ankh_mail::template;
 pub use ankh_types::{
@@ -56,12 +56,24 @@ pub async fn list_my_orgs(state: &AnkhWebState, session: &Session) -> ApiResult<
     Ok(result)
 }
 
+/// Validate an optional organization display name against the schema length
+/// limit.
+pub fn validate_org_display_name(display_name: Option<&str>) -> Result<(), &'static str> {
+    if let Some(name) = display_name
+        && name.chars().count() > ORG_DISPLAY_NAME_MAX_LEN
+    {
+        return Err(errors::ORG_DISPLAY_NAME_TOO_LONG);
+    }
+    Ok(())
+}
+
 /// Create a new organization with the current user as owner.
 pub async fn create_org(
     state: &AnkhWebState,
     session: &Session,
     input: CreateOrgInput,
 ) -> ApiResult<OrgInfo> {
+    validate_org_display_name(input.display_name.as_deref()).map_err(bad_request)?;
     let email = session.email.clone();
     let mut db = state
         .db_pool()

@@ -2072,5 +2072,132 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn email_and_product_reserved_username_validation_match_policy() {
+        use crate::{errors, services::auth};
+
+        for valid in [
+            "user@example.com",
+            "  User+Tag@Sub.Example.Co.UK  ",
+            "a@b.co",
+        ] {
+            assert!(
+                auth::validate_email(valid).is_ok(),
+                "expected valid email: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            "missing-at.com",
+            "@example.com",
+            "user@",
+            "user@localhost",
+            "user@.example.com",
+            "user@example.com.",
+            "user@example..com",
+            "a@b@example.com",
+            "a b@example.com",
+            "user@exa mple.com",
+        ] {
+            assert_eq!(
+                auth::validate_email(invalid),
+                Err(errors::INVALID_EMAIL),
+                "expected invalid email: {invalid}"
+            );
+        }
+
+        let policy = ankh_names::NamePolicy::with_product_reserved(["customword"]);
+        assert_eq!(
+            auth::validate_username("admin", &policy),
+            Err(errors::RESERVED_USERNAME)
+        );
+        assert_eq!(
+            auth::validate_username("customword", &policy),
+            Err(errors::RESERVED_USERNAME)
+        );
+        assert!(auth::validate_username("alice-ok", &policy).is_ok());
+    }
+
+    /// Public and admin org create/update reject display names exceeding 100
+    /// Unicode characters with 400 Bad Request instead of failing with a 500
+    /// schema check violation.
+    #[test]
+    fn org_display_name_length_is_validated_across_public_and_admin_endpoints()
+    -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, fresh| async move {
+            let cookie = login_cookie(&harness).await;
+            let token = admin_token(&harness).await;
+            let (alice_id, default_org_id) = {
+                let db = fresh.get().await?;
+                let alice = db.get_user_by_email(ALICE.email).await?;
+                let org = db.get_org_by_name(DEFAULT_ORG.name).await?;
+                (alice.id.to_string(), org.id.to_string())
+            };
+
+            let too_long = "é".repeat(ankh_constants::ORG_DISPLAY_NAME_MAX_LEN + 1);
+            let max_ok = "é".repeat(ankh_constants::ORG_DISPLAY_NAME_MAX_LEN);
+
+            // Public create rejects 101 Unicode chars with 400 and accepts 100.
+            let pub_bad = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/orgs",
+                    &json!({ "name": "pub-too-long", "display_name": too_long }),
+                    Some(&cookie),
+                ))
+                .await
+                .expect("public create too long");
+            assert_eq!(read_response(pub_bad).await.0, StatusCode::BAD_REQUEST);
+
+            let pub_ok = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/orgs",
+                    &json!({ "name": "pub-max-ok", "display_name": max_ok }),
+                    Some(&cookie),
+                ))
+                .await
+                .expect("public create max ok");
+            assert_eq!(read_response(pub_ok).await.0, StatusCode::OK);
+
+            // Admin create and update reject 101 Unicode chars with 400.
+            let admin_create_bad = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::POST,
+                    "/admin/v1/orgs",
+                    &json!({
+                        "name": "admin-too-long",
+                        "display_name": too_long,
+                        "owner_id": alice_id,
+                    }),
+                    &token,
+                ))
+                .await
+                .expect("admin create too long");
+            assert_eq!(
+                read_response(admin_create_bad).await.0,
+                StatusCode::BAD_REQUEST
+            );
+
+            let admin_update_bad = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::PATCH,
+                    &format!("/admin/v1/orgs/{default_org_id}"),
+                    &json!({ "display_name": too_long }),
+                    &token,
+                ))
+                .await
+                .expect("admin update too long");
+            assert_eq!(
+                read_response(admin_update_bad).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            Ok(())
+        }))
+    }
+
     mod accounts;
 }

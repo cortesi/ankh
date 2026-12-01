@@ -38,6 +38,9 @@ pub const INTERNAL_ERROR: &str = "Internal server error";
 pub const RATE_LIMITED: &str = "Too many requests. Please try again later.";
 /// Error shown when an org name is already taken.
 pub const ORG_NAME_TAKEN: &str = "Organization name already taken";
+/// Error shown when an organization display name exceeds the schema length
+/// limit.
+pub const ORG_DISPLAY_NAME_TOO_LONG: &str = "Display name must be at most 100 characters";
 /// Error shown for invalid org ID format.
 pub const INVALID_ORG_ID: &str = "Invalid organization ID";
 /// Error shown when an org is not found.

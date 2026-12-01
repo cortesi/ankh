@@ -46,7 +46,7 @@ pub async fn signup(
     invite_token: Option<String>,
     org_invite_token: Option<String>,
 ) -> ApiResult<AuthSuccess> {
-    validate_username(username.as_str()).map_err(bad_request)?;
+    validate_username(username.as_str(), state.db_pool().name_policy()).map_err(bad_request)?;
     let username = ankh_names::normalize_name(username.as_str());
     let email = normalize_email(email.as_str());
     validate_email(email.as_str()).map_err(bad_request)?;
@@ -528,7 +528,16 @@ pub async fn reset_password(
 pub fn validate_email(email: &str) -> Result<(), &'static str> {
     let email = normalize_email(email);
     let (local, domain) = email.split_once('@').ok_or(errors::INVALID_EMAIL)?;
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.chars().any(char::is_whitespace)
+        || domain.chars().any(char::is_whitespace)
+    {
+        return Err(errors::INVALID_EMAIL);
+    }
+    let mut labels = domain.split('.');
+    if labels.clone().count() < 2 || labels.any(str::is_empty) {
         return Err(errors::INVALID_EMAIL);
     }
     Ok(())
@@ -542,13 +551,14 @@ pub fn validate_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validate username format and reserved names.
-pub fn validate_username(username: &str) -> Result<(), &'static str> {
+/// Validate username format and reserved names against the configured namespace
+/// policy.
+pub fn validate_username(
+    username: &str,
+    policy: &ankh_names::NamePolicy,
+) -> Result<(), &'static str> {
     ankh_names::validate_name_format(username).map_err(|_| errors::INVALID_USERNAME)?;
-    if ankh_names::NamePolicy::shared()
-        .validate_namespace_name(username)
-        .is_err()
-    {
+    if policy.validate_namespace_name(username).is_err() {
         return Err(errors::RESERVED_USERNAME);
     }
     Ok(())

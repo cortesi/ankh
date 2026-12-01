@@ -43,6 +43,9 @@ pub const DEVICE_SESSION_LIMIT: u32 = 10;
 /// Maximum length of a device session label.
 pub const DEVICE_NAME_MAX_LEN: usize = 64;
 
+/// Maximum character length of an organization display name.
+pub const ORG_DISPLAY_NAME_MAX_LEN: usize = 100;
+
 /// Minimum accepted password length.
 pub const MIN_PASSWORD_LEN: usize = 8;
 

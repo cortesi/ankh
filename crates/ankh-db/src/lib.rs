@@ -82,6 +82,12 @@ impl AnkhDb {
         Self { client, config }
     }
 
+    /// Return the configured namespace validation policy for this handle.
+    #[must_use]
+    pub fn name_policy(&self) -> &NamePolicy {
+        &self.config.name_policy
+    }
+
     /// Return the underlying checked-out Postgres client for colocated product
     /// SQL.
     #[must_use]

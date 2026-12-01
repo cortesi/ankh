@@ -12,7 +12,7 @@ Shared identity, session, device, mail, and admin constants.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli (dev), ankh-db, ankh-testdata, ankh-web
-- Items: 30
+- Items: 31
 - Exposes: none
 
 ## ankh-mail
@@ -73,7 +73,7 @@ Canonical Ankh identity database schema and query layer.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
-- Items: 167
+- Items: 169
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata

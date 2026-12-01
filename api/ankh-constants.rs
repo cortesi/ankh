@@ -48,6 +48,9 @@ pub const EMAIL_VERIFICATION_TTL: Duration = _;
 /// Minimum accepted password length.
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+/// Maximum character length of an organization display name.
+pub const ORG_DISPLAY_NAME_MAX_LEN: usize = 100;
+
 /// Time-to-live for organization invite links.
 pub const ORG_INVITE_TTL: Duration = _;
 

@@ -28,7 +28,10 @@ use super::{
 };
 use crate::{
     AnkhWebState, NamespaceDeleted, OrgMemberRemoved,
-    services::auth::{normalize_email, validate_email},
+    services::{
+        auth::{normalize_email, validate_email},
+        orgs::validate_org_display_name,
+    },
 };
 
 /// Query parameters for listing orgs.
@@ -111,6 +114,7 @@ pub async fn create_org(
     Json(request): Json<CreateOrgRequest>,
 ) -> AdminResult<impl IntoResponse> {
     let owner_id = parse_user_id(request.owner_id.as_str())?;
+    validate_org_display_name(request.display_name.as_deref()).map_err(AdminError::bad_request)?;
     let result = async {
         let mut db = state
             .db_pool()
@@ -159,6 +163,7 @@ pub async fn update_org(
     Json(request): Json<UpdateOrgRequest>,
 ) -> AdminResult<impl IntoResponse> {
     let org_id = parse_org_id(id.as_str())?;
+    validate_org_display_name(request.display_name.as_deref()).map_err(AdminError::bad_request)?;
     let result = async {
         let db = state
             .db_pool()

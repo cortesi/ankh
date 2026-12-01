@@ -580,6 +580,10 @@ impl AnkhDb {
     /// Mark a user's email verified.
     pub async fn mark_email_verified(&self, email: &str) -> crate::Result<()>;
 
+    /// Return the configured namespace validation policy for this handle.
+    #[must_use]
+    pub fn name_policy(&self) -> &NamePolicy;
+
     /// Build an Ankh DB handle from a checked-out pool object.
     #[must_use]
     pub fn new(client: Object) -> Self;
@@ -726,6 +730,10 @@ pub struct AnkhDbPool {/* private fields */}
 impl AnkhDbPool {
     /// Fetch a pooled Ankh database connection.
     pub async fn get(&self) -> crate::Result<AnkhDb>;
+
+    /// Return the configured namespace validation policy for this pool.
+    #[must_use]
+    pub fn name_policy(&self) -> &NamePolicy;
 }
 
 /// Global identity settings stored in the database.

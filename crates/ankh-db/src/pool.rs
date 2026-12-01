@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 
+use ankh_names::NamePolicy;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::{Config, NoTls};
 
@@ -33,6 +34,12 @@ impl AnkhDbPool {
             self.pool.get().await?,
             self.config.clone(),
         ))
+    }
+
+    /// Return the configured namespace validation policy for this pool.
+    #[must_use]
+    pub fn name_policy(&self) -> &NamePolicy {
+        &self.config.name_policy
     }
 }
 
