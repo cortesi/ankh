@@ -52,7 +52,7 @@ Shared API payload and identifier types for Ankh services.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web
-- Items: 310
+- Items: 314
 - Exposes: chrono, serde_core, swc_common, ts-rs, uuid
 
 ## ankh-cli

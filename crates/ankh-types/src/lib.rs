@@ -21,5 +21,6 @@ pub use public::{
     DeviceAuthorizationResponse, DevicePlatform, DeviceSessionInfo, DeviceTokenRequest,
     DeviceTokenResponse, ForgotPasswordRequest, InviteInfo, LoginRequest, MemberInfo, OrgInfo,
     OrgInviteDetails, OrgMemberInfo, ResetPasswordRequest, SignupRequest, UserInfo,
-    ValidateResetTokenRequest, VerificationRequest, WaitlistStatusResponse,
+    ValidateResetTokenRequest, ValidateResetTokenResponse, VerificationRequest,
+    WaitlistStatusResponse,
 };

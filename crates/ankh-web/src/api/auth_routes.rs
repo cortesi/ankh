@@ -2,7 +2,8 @@
 
 use ankh_types::{
     AuthMeResponse, ForgotPasswordRequest, LoginRequest, ResetPasswordRequest, SignupRequest,
-    ValidateResetTokenRequest, VerificationRequest,
+    ValidateResetTokenRequest, ValidateResetTokenResponse, VerificationRequest,
+    WaitlistStatusResponse,
 };
 use axum::{Extension, Json, http::HeaderMap, response::IntoResponse};
 
@@ -80,8 +81,11 @@ pub async fn me(
 }
 
 /// Report whether waitlist mode is enabled.
-pub async fn waitlist_status(Extension(state): Extension<AnkhWebState>) -> ApiResult<Json<bool>> {
-    Ok(Json(auth::waitlist_status(&state).await?))
+pub async fn waitlist_status(
+    Extension(state): Extension<AnkhWebState>,
+) -> ApiResult<Json<WaitlistStatusResponse>> {
+    let waitlist_enabled = auth::waitlist_status(&state).await?;
+    Ok(Json(WaitlistStatusResponse { waitlist_enabled }))
 }
 
 /// Consume an email verification token.
@@ -115,10 +119,9 @@ pub async fn forgot_password(
 pub async fn validate_reset_token(
     Extension(state): Extension<AnkhWebState>,
     Json(request): Json<ValidateResetTokenRequest>,
-) -> ApiResult<Json<bool>> {
-    Ok(Json(
-        auth::validate_reset_token(&state, request.token).await?,
-    ))
+) -> ApiResult<Json<ValidateResetTokenResponse>> {
+    let valid = auth::validate_reset_token(&state, request.token).await?;
+    Ok(Json(ValidateResetTokenResponse { valid }))
 }
 
 /// Reset the password for the supplied token and clear any active session.

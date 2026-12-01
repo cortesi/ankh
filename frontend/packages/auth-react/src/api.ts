@@ -10,6 +10,7 @@ import type {
   OrgMemberInfo,
   SignupRequest,
   UserInfo,
+  ValidateResetTokenResponse,
   WaitlistStatusResponse,
 } from "@ankh/types";
 
@@ -108,18 +109,18 @@ export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhA
       login: (body) => post<UserInfo>(request, "/api/v1/auth/login", body),
       logout: () => post<void>(request, "/api/v1/auth/logout", {}),
       getCurrentUser: () => request<AuthMeResponse>("/api/v1/auth/me"),
-      getWaitlistStatus: async () => {
-        const response = await request<boolean | WaitlistStatusResponse>(
-          "/api/v1/auth/waitlist-status",
-        );
-        return typeof response === "boolean" ? response : response.waitlist_enabled;
-      },
+      getWaitlistStatus: async () =>
+        (await request<WaitlistStatusResponse>("/api/v1/auth/waitlist-status")).waitlist_enabled,
       verifyEmail: (token) => post<void>(request, "/api/v1/auth/verify-email", { token }),
       resendVerification: () => post<void>(request, "/api/v1/auth/resend-verification", {}),
       requestPasswordReset: (email) =>
         post<void>(request, "/api/v1/auth/forgot-password", { email }),
-      validateResetToken: (token) =>
-        post<boolean>(request, "/api/v1/auth/validate-reset-token", { token }),
+      validateResetToken: async (token) =>
+        (
+          await post<ValidateResetTokenResponse>(request, "/api/v1/auth/validate-reset-token", {
+            token,
+          })
+        ).valid,
       resetPassword: (token, newPassword) =>
         post<void>(request, "/api/v1/auth/reset-password", {
           token,

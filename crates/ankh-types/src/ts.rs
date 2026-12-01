@@ -25,7 +25,8 @@ use crate::{
         DeviceAuthorizationResponse, DevicePlatform, DeviceSessionInfo, DeviceTokenRequest,
         DeviceTokenResponse, ForgotPasswordRequest, InviteInfo, LoginRequest as PublicLoginRequest,
         MemberInfo, OrgInfo, OrgInviteDetails, OrgMemberInfo, ResetPasswordRequest, SignupRequest,
-        UserInfo, ValidateResetTokenRequest, VerificationRequest, WaitlistStatusResponse,
+        UserInfo, ValidateResetTokenRequest, ValidateResetTokenResponse, VerificationRequest,
+        WaitlistStatusResponse,
     },
 };
 
@@ -76,6 +77,7 @@ pub fn typescript_declaration_body() -> String {
 
     push::<ForgotPasswordRequest>(&mut output, &cfg);
     push::<ValidateResetTokenRequest>(&mut output, &cfg);
+    push::<ValidateResetTokenResponse>(&mut output, &cfg);
     push::<ResetPasswordRequest>(&mut output, &cfg);
     push::<OrgInfo>(&mut output, &cfg);
     push::<CreateOrgInput>(&mut output, &cfg);
@@ -193,7 +195,8 @@ mod tests {
         assert!(!declarations.contains("export type PasswordResetRequest"));
         assert!(!declarations.contains("export type AuthSuccess"));
         assert!(!declarations.contains("export type AcceptOrgInviteResponse"));
-        assert!(!declarations.contains("export type ValidateResetTokenResponse"));
+        assert!(declarations.contains("export type WaitlistStatusResponse"));
+        assert!(declarations.contains("export type ValidateResetTokenResponse"));
         assert!(!declarations.contains("export type ResendVerificationRequest"));
         assert!(!declarations.contains("PlayerSession"));
     }

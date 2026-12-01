@@ -116,6 +116,13 @@ export type ValidateResetTokenRequest = {
   token: string;
 };
 
+export type ValidateResetTokenResponse = {
+  /**
+   * Whether the supplied password reset token is currently valid.
+   */
+  valid: boolean;
+};
+
 export type ResetPasswordRequest = {
   /**
    * One-time password reset token.

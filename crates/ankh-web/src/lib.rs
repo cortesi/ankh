@@ -1312,6 +1312,42 @@ mod tests {
         }))
     }
 
+    /// The public waitlist status endpoint returns a typed JSON object
+    /// envelope.
+    #[test]
+    fn waitlist_status_returns_typed_envelope() -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, fresh| async move {
+            let response = harness
+                .router()
+                .oneshot(empty_request(
+                    Method::GET,
+                    "/api/v1/auth/waitlist-status",
+                    None,
+                ))
+                .await
+                .expect("waitlist status response");
+            let (status, _headers, body) = read_response(response).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_json(&body), json!({ "waitlist_enabled": false }));
+
+            fresh.get().await?.set_waitlist_enabled(true).await?;
+
+            let response = harness
+                .router()
+                .oneshot(empty_request(
+                    Method::GET,
+                    "/api/v1/auth/waitlist-status",
+                    None,
+                ))
+                .await
+                .expect("waitlist status response after enable");
+            let (status, _headers, body) = read_response(response).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_json(&body), json!({ "waitlist_enabled": true }));
+            Ok(())
+        }))
+    }
+
     /// The verification token emailed at signup verifies the account.
     #[test]
     fn verify_email_with_emailed_token() -> ankh_db::Result<()> {
@@ -1400,7 +1436,22 @@ mod tests {
                 ))
                 .await
                 .expect("validate response");
-            assert_eq!(read_response(validate).await.0, StatusCode::OK);
+            let (status, _headers, body) = read_response(validate).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_json(&body), json!({ "valid": true }));
+
+            let invalid_validate = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/validate-reset-token",
+                    &json!({ "token": "not-a-valid-token" }),
+                    None,
+                ))
+                .await
+                .expect("invalid validate response");
+            let (status, _headers, body) = read_response(invalid_validate).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_json(&body), json!({ "valid": false }));
 
             let reset = harness
                 .router()
@@ -1412,6 +1463,19 @@ mod tests {
                 .await
                 .expect("reset response");
             assert_eq!(read_response(reset).await.0, StatusCode::OK);
+
+            let consumed_validate = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/auth/validate-reset-token",
+                    &json!({ "token": token }),
+                    None,
+                ))
+                .await
+                .expect("consumed validate response");
+            let (status, _headers, body) = read_response(consumed_validate).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_json(&body), json!({ "valid": false }));
 
             // The new password works and the old one no longer does.
             let new_login = harness

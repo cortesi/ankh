@@ -666,6 +666,19 @@ impl TS for ValidateResetTokenRequest {
     const IS_ENUM: bool = false;
 }
 
+/// Response body for password reset token validation.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ValidateResetTokenResponse {
+    /// Whether the supplied password reset token is currently valid.
+    pub valid: bool,
+}
+
+impl TS for ValidateResetTokenResponse {
+    type OptionInnerType = ValidateResetTokenResponse;
+    type WithoutGenerics = ValidateResetTokenResponse;
+    const IS_ENUM: bool = false;
+}
+
 /// Request body for email verification.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct VerificationRequest {

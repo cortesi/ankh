@@ -1418,6 +1418,38 @@ describe("@ankh/auth-react", () => {
     );
   });
 
+  it("decodes WaitlistStatusResponse from the waitlist-status endpoint", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ waitlist_enabled: true })
+      .mockResolvedValueOnce({ waitlist_enabled: false });
+    const api = createAnkhApi(request as never);
+
+    expect(await api.auth.getWaitlistStatus()).toBe(true);
+    expect(await api.auth.getWaitlistStatus()).toBe(false);
+    expect(request).toHaveBeenNthCalledWith(1, "/api/v1/auth/waitlist-status");
+    expect(request).toHaveBeenNthCalledWith(2, "/api/v1/auth/waitlist-status");
+  });
+
+  it("decodes ValidateResetTokenResponse from the validate-reset-token endpoint", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ valid: true })
+      .mockResolvedValueOnce({ valid: false });
+    const api = createAnkhApi(request as never);
+
+    expect(await api.auth.validateResetToken("good-token")).toBe(true);
+    expect(await api.auth.validateResetToken("bad-token")).toBe(false);
+    expect(request).toHaveBeenNthCalledWith(1, "/api/v1/auth/validate-reset-token", {
+      method: "POST",
+      body: JSON.stringify({ token: "good-token" }),
+    });
+    expect(request).toHaveBeenNthCalledWith(2, "/api/v1/auth/validate-reset-token", {
+      method: "POST",
+      body: JSON.stringify({ token: "bad-token" }),
+    });
+  });
+
   it("fetches OrgMemberInfo from the membership endpoint", async () => {
     const request = vi.fn(async () => ({
       user_id: "user-1",

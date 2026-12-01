@@ -148,6 +148,13 @@ pub struct ValidateResetTokenRequest {
     pub token: String,
 }
 
+/// Response body for password reset token validation.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct ValidateResetTokenResponse {
+    /// Whether the supplied password reset token is currently valid.
+    pub valid: bool,
+}
+
 /// Request body for completing a password reset.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct ResetPasswordRequest {
@@ -314,7 +321,9 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{DevicePlatform, DeviceSessionInfo};
+    use super::{
+        DevicePlatform, DeviceSessionInfo, ValidateResetTokenResponse, WaitlistStatusResponse,
+    };
 
     /// Proves known device platforms serialize as stable strings.
     #[test]
@@ -348,5 +357,36 @@ mod tests {
         };
 
         assert_eq!(session.platform, DevicePlatform::Web);
+    }
+
+    /// Proves waitlist status serializes as a typed JSON object envelope.
+    #[test]
+    fn waitlist_status_response_serializes_object_envelope() {
+        let payload = WaitlistStatusResponse {
+            waitlist_enabled: true,
+        };
+        let serialized = serde_json::to_value(&payload).expect("serialize waitlist status");
+
+        assert_eq!(serialized, json!({ "waitlist_enabled": true }));
+        assert_eq!(
+            serde_json::from_value::<WaitlistStatusResponse>(serialized)
+                .expect("deserialize waitlist status"),
+            payload
+        );
+    }
+
+    /// Proves reset token validation serializes as a typed JSON object
+    /// envelope.
+    #[test]
+    fn validate_reset_token_response_serializes_object_envelope() {
+        let payload = ValidateResetTokenResponse { valid: true };
+        let serialized = serde_json::to_value(&payload).expect("serialize reset token validity");
+
+        assert_eq!(serialized, json!({ "valid": true }));
+        assert_eq!(
+            serde_json::from_value::<ValidateResetTokenResponse>(serialized)
+                .expect("deserialize reset token validity"),
+            payload
+        );
     }
 }
