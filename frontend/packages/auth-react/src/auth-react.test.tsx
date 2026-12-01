@@ -191,7 +191,9 @@ describe("@ankh/auth-react", () => {
     expect(validateOrgName("api")).toBe("This name is reserved");
     expect(validateOrgName("control")).toBeNull();
     expect(validateOrgName("control", ["control"])).toBe("This name is reserved");
+    expect(validateOrgName("control", [" Control "])).toBe("This name is reserved");
     expect(validateUsername("control", ["control"])).toBe("This username is reserved");
+    expect(validateUsername("control", [" CONTROL "])).toBe("This username is reserved");
     expect(validateOrgName("valid-org")).toBeNull();
   });
 

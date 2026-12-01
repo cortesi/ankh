@@ -4,7 +4,10 @@ const RESERVED_NAMESPACE_NAMES: ReadonlySet<string> = new Set(SHARED_RESERVED_NA
 
 /** Whether `name` is reserved by Ankh's shared list or by the product's `productReserved`. */
 function isReserved(name: string, productReserved: readonly string[]) {
-  return RESERVED_NAMESPACE_NAMES.has(name) || productReserved.includes(name);
+  return (
+    RESERVED_NAMESPACE_NAMES.has(name) ||
+    productReserved.some((entry) => normalizeName(entry) === name)
+  );
 }
 
 export const PASSWORD_MIN_LENGTH = 8;
