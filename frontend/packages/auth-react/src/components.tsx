@@ -648,6 +648,7 @@ export function NewOrgForm({ className, notify, onCreated, reservedNames = [] }:
               setError(nameError);
               return;
             }
+            setError(null);
             try {
               const org = await api.orgs.createOrg({
                 name: normalizedName,

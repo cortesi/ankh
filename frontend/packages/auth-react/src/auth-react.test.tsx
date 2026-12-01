@@ -12,6 +12,7 @@ import {
   DeviceSessionsPanel,
   ForgotPasswordPage,
   LoginPage,
+  NewOrgForm,
   OrgMembersPanel,
   ResetPasswordPage,
   SignupPage,
@@ -945,6 +946,39 @@ describe("@ankh/auth-react", () => {
       await screen.findByText("If an account exists, a reset link is on its way."),
     ).toBeInTheDocument();
     expect(requestPasswordReset).toHaveBeenCalledWith("alice@example.com");
+  });
+
+  it("clears a prior error when NewOrgForm submits a valid organization", async () => {
+    const createOrg = vi.fn(async () => ORG);
+    const notify = vi.fn();
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        createOrg,
+      },
+    });
+
+    renderWithAuth(
+      <CurrentOrgProvider storageKey={null}>
+        <NewOrgForm notify={notify} />
+      </CurrentOrgProvider>,
+      api,
+    );
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "api" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
+    expect(await screen.findByText("This name is reserved")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "acme" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
+
+    await waitFor(() =>
+      expect(createOrg).toHaveBeenCalledWith({ name: "acme", display_name: null }),
+    );
+    expect(screen.queryByText("This name is reserved")).not.toBeInTheDocument();
+    expect(notify).toHaveBeenCalledWith("Created Test Org.", "success");
   });
 });
 
