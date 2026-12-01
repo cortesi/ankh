@@ -6,9 +6,10 @@ use std::slice::from_ref;
 
 use ankh_types::admin::{
     AccountStateResponse, CreateOrgInviteResponse, DeviceSessionSummary, InviteAction,
-    InviteUserResponse, ListMembersResponse, OrgDetail, OrgInvite, OrgMember, OrgSummary,
-    ReleaseUserResponse, SessionSummary, SettingsResponse, SysadminSummary, UserDetail,
-    UserSummary,
+    InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
+    ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse, OrgDetail,
+    OrgInvite, OrgMember, OrgSummary, ReleaseUserResponse, SessionSummary, SettingsResponse,
+    SysadminSummary, UserDetail, UserSummary,
 };
 use chrono::{DateTime, Utc};
 use comfy_table::{Cell, Table};
@@ -130,6 +131,12 @@ impl RenderTable for Vec<UserSummary> {
     }
 }
 
+impl RenderTable for ListUsersResponse {
+    fn table(&self) -> Table {
+        self.users.table()
+    }
+}
+
 impl RenderTable for UserDetail {
     fn table(&self) -> Table {
         KvTable::new()
@@ -170,6 +177,12 @@ impl RenderTable for Vec<SessionSummary> {
     }
 }
 
+impl RenderTable for ListSessionsResponse {
+    fn table(&self) -> Table {
+        self.sessions.table()
+    }
+}
+
 impl RenderTable for Vec<DeviceSessionSummary> {
     fn table(&self) -> Table {
         let mut table = Table::new();
@@ -199,6 +212,12 @@ impl RenderTable for Vec<DeviceSessionSummary> {
     }
 }
 
+impl RenderTable for ListDeviceSessionsResponse {
+    fn table(&self) -> Table {
+        self.sessions.table()
+    }
+}
+
 /// Build the sysadmin listing table from a sequence of summaries.
 fn sysadmin_table<'a>(admins: impl IntoIterator<Item = &'a SysadminSummary>) -> Table {
     let mut table = Table::new();
@@ -217,6 +236,12 @@ fn sysadmin_table<'a>(admins: impl IntoIterator<Item = &'a SysadminSummary>) -> 
 impl RenderTable for Vec<SysadminSummary> {
     fn table(&self) -> Table {
         sysadmin_table(self)
+    }
+}
+
+impl RenderTable for ListSysadminsResponse {
+    fn table(&self) -> Table {
+        self.sysadmins.table()
     }
 }
 
@@ -285,12 +310,28 @@ pub fn verbose(verbose: bool, msg: &str) {
     }
 }
 
-/// Print pagination info.
-pub fn print_cursor(cursor: Option<&str>, quiet: bool) {
-    if let Some(cursor) = cursor
+/// Format the human-readable pagination cursor footer for table output.
+///
+/// Returns `None` in JSON mode (where `next_cursor` is serialized inside the
+/// response object), in quiet mode, or when no cursor is present.
+fn format_cursor(cursor: Option<&str>, format: Format, quiet: bool) -> Option<String> {
+    if matches!(format, Format::Table)
         && !quiet
+        && let Some(cursor) = cursor
     {
-        println!("\nNext cursor: {cursor}");
+        Some(format!("\nNext cursor: {cursor}"))
+    } else {
+        None
+    }
+}
+
+/// Print pagination info in table mode when not quiet.
+///
+/// Does nothing in JSON mode (so stdout remains valid JSON with `next_cursor`
+/// carried in the response object) or when `quiet` is set.
+pub fn print_cursor(cursor: Option<&str>, format: Format, quiet: bool) {
+    if let Some(line) = format_cursor(cursor, format, quiet) {
+        println!("{line}");
     }
 }
 
@@ -309,6 +350,12 @@ impl RenderTable for Vec<OrgSummary> {
             ]);
         }
         table
+    }
+}
+
+impl RenderTable for ListOrgsResponse {
+    fn table(&self) -> Table {
+        self.orgs.table()
     }
 }
 
@@ -379,6 +426,12 @@ impl RenderTable for Vec<OrgInvite> {
     }
 }
 
+impl RenderTable for ListOrgInvitesResponse {
+    fn table(&self) -> Table {
+        self.invites.table()
+    }
+}
+
 impl RenderTable for CreateOrgInviteResponse {
     fn table(&self) -> Table {
         KvTable::new()
@@ -395,11 +448,11 @@ mod tests {
 
     use ankh_types::{
         AccountStateKind,
-        admin::{UserDetail, UserSummary},
+        admin::{ListOrgInvitesResponse, ListUsersResponse, OrgInvite, UserDetail, UserSummary},
     };
     use chrono::{DateTime, TimeZone, Utc};
 
-    use super::{Format, Render};
+    use super::{Format, Render, format_cursor};
 
     /// Return a fixed timestamp `minute` minutes into the test day.
     fn at(minute: u32) -> DateTime<Utc> {
@@ -468,5 +521,62 @@ mod tests {
         let json = detail.render_to_string(Format::Json);
         assert!(json.contains(r#""state": "suspended""#));
         assert!(json.contains(r#""suspended_at": "2026-01-02T03:02:00Z""#));
+    }
+
+    /// Proves paginated list responses render tables of items in table mode and
+    /// full response objects containing `next_cursor` in JSON mode.
+    #[test]
+    fn list_response_preserves_next_cursor_in_json_mode() {
+        let response = ListUsersResponse {
+            users: vec![summary("bob@example.com", AccountStateKind::Active, None)],
+            next_cursor: Some("cursor-abc".to_owned()),
+        };
+
+        let table = response.render_to_string(Format::Table);
+        assert!(table.contains("bob@example.com"));
+        assert!(!table.contains("cursor-abc"));
+
+        let json = response.render_to_string(Format::Json);
+        let parsed: ListUsersResponse =
+            serde_json::from_str(&json).expect("paginated list JSON parses as ListUsersResponse");
+        assert_eq!(parsed, response);
+    }
+
+    /// Proves non-paginated list responses serialize consistently as objects in
+    /// JSON mode while rendering the item table in table mode.
+    #[test]
+    fn org_invites_response_renders_table_and_json_envelope() {
+        let response = ListOrgInvitesResponse {
+            invites: vec![OrgInvite {
+                id: "inv-1".to_owned(),
+                email: "carol@example.com".to_owned(),
+                created_at: at(0),
+                expires_at: at(5),
+                accepted_at: None,
+                revoked_at: None,
+            }],
+        };
+
+        let table = response.render_to_string(Format::Table);
+        assert!(table.contains("carol@example.com"));
+
+        let json = response.render_to_string(Format::Json);
+        let parsed: ListOrgInvitesResponse =
+            serde_json::from_str(&json).expect("org invites JSON parses as ListOrgInvitesResponse");
+        assert_eq!(parsed, response);
+    }
+
+    /// Cursor footers are formatted only in non-quiet table mode, never in JSON
+    /// mode or when no cursor exists.
+    #[test]
+    fn cursor_footer_is_only_formatted_in_non_quiet_table_mode() {
+        assert_eq!(
+            format_cursor(Some("cur-1"), Format::Table, false).as_deref(),
+            Some("\nNext cursor: cur-1")
+        );
+        assert_eq!(format_cursor(Some("cur-1"), Format::Table, true), None);
+        assert_eq!(format_cursor(Some("cur-1"), Format::Json, false), None);
+        assert_eq!(format_cursor(Some("cur-1"), Format::Json, true), None);
+        assert_eq!(format_cursor(None, Format::Table, false), None);
     }
 }

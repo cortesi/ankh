@@ -869,8 +869,11 @@ pub fn get_client(runtime: &CommonRuntime) -> crate::Result<AdminClient>;
 /// Print a message if not in quiet mode.
 pub fn info(quiet: bool, msg: &str);
 
-/// Print pagination info.
-pub fn print_cursor(cursor: Option<&str>, quiet: bool);
+/// Print pagination info in table mode when not quiet.
+///
+/// Does nothing in JSON mode (so stdout remains valid JSON with `next_cursor`
+/// carried in the response object) or when `quiet` is set.
+pub fn print_cursor(cursor: Option<&str>, format: Format, quiet: bool);
 
 /// Execute a common command with the provided runtime configuration.
 pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> crate::Result<()>;

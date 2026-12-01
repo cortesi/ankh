@@ -25,7 +25,10 @@ mod tests {
     };
     use ankh_mail::{MailBranding, MailCatalog, PublicBaseUrl, RecordingMailer};
     use ankh_testdata::{ADMIN, ALICE, BOB, seed_identities};
-    use ankh_types::{AccountStateKind, DevicePlatform, admin::WhoamiResponse};
+    use ankh_types::{
+        AccountStateKind, DevicePlatform,
+        admin::{ListUsersResponse, WhoamiResponse},
+    };
     use ankh_web::{
         AnkhWebConfig, AnkhWebState, CookieConfig, MailState, test_support::TestAppHarness,
     };
@@ -655,6 +658,33 @@ mod tests {
                 .expect("list users with query");
             assert_eq!(users.users.len(), 1);
             assert_eq!(users.users[0].email, BOB.email);
+
+            let page1 = client
+                .list_users(&ListUsersParams {
+                    limit: Some(1),
+                    ..ListUsersParams::default()
+                })
+                .await
+                .expect("list first user page");
+            assert_eq!(page1.users.len(), 1);
+            let page1_json = page1.render_to_string(Format::Json);
+            let parsed_page1: ListUsersResponse = serde_json::from_str(&page1_json)
+                .expect("paginated user list JSON parses as ListUsersResponse");
+            assert_eq!(parsed_page1, page1);
+            let next_cursor = parsed_page1
+                .next_cursor
+                .expect("first page includes next_cursor in JSON output");
+
+            let page2 = client
+                .list_users(&ListUsersParams {
+                    limit: Some(1),
+                    cursor: Some(next_cursor),
+                    ..ListUsersParams::default()
+                })
+                .await
+                .expect("list second user page");
+            assert_eq!(page2.users.len(), 1);
+            assert_ne!(page2.users[0].id, page1.users[0].id);
 
             let sysadmins = client
                 .list_sysadmins(&ListSysadminsParams {
