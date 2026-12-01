@@ -365,9 +365,14 @@ impl FakeAuditSink {
     /// Record an audit event label.
     pub fn record(&self, event: impl Into<String>);
 
-    /// Return and clear every recorded audit event.
+    /// Return and clear every recorded audit event label.
     #[must_use]
     pub fn take_events(&self) -> Vec<String>;
+
+    /// Return and clear every structured [`AdminAuditEvent`] recorded via
+    /// [`AdminAudit::record`].
+    #[must_use]
+    pub fn take_records(&self) -> Vec<AdminAuditEvent>;
 }
 
 impl AdminAudit for FakeAuditSink {}

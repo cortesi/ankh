@@ -1937,26 +1937,11 @@ mod tests {
     /// `"unknown"`) in audit events even when the invite operation fails.
     #[test]
     fn admin_invite_user_audits_target_email_on_failure() -> ankh_db::Result<()> {
-        use std::sync::Mutex;
-
         use ankh_db::UserRef;
         use chrono::Utc;
 
-        #[derive(Clone, Default)]
-        struct CapturingAudit {
-            events: Arc<Mutex<Vec<AdminAuditEvent>>>,
-        }
-
-        #[async_trait]
-        impl AdminAudit for CapturingAudit {
-            async fn record(&self, event: AdminAuditEvent) -> Result<(), String> {
-                self.events.lock().expect("audit mutex").push(event);
-                Ok(())
-            }
-        }
-
         block_on(with_fresh_db(seed_identities, |fresh| async move {
-            let audit = CapturingAudit::default();
+            let audit = FakeAuditSink::new();
             let state = test_state(fresh.pool().clone()).with_admin_audit(Arc::new(audit.clone()));
             let harness = TestAppHarness::new(state);
 
@@ -1986,8 +1971,8 @@ mod tests {
                 String::from_utf8_lossy(&body)
             );
 
-            let events = audit.events.lock().expect("audit mutex");
-            let invite_event = events
+            let records = audit.take_records();
+            let invite_event = records
                 .iter()
                 .find(|event| event.action == "user.invite")
                 .expect("user.invite audit event");
@@ -2195,6 +2180,45 @@ mod tests {
                 read_response(admin_update_bad).await.0,
                 StatusCode::BAD_REQUEST
             );
+            Ok(())
+        }))
+    }
+
+    /// `GET /api/v1/orgs/{id}/membership` recognizes the caller's personal org
+    /// as owned while still denying another user's personal org.
+    #[test]
+    fn get_my_membership_recognizes_personal_org_owner() -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, fresh| async move {
+            let alice_cookie = login_cookie(&harness).await;
+            let bob_cookie = signup_cookie(
+                &harness,
+                "membership-bob@example.com",
+                "membership-bob",
+                "bob-password",
+            )
+            .await;
+
+            let alice = fresh.get().await?.get_user_by_email(ALICE.email).await?;
+            let path = format!("/api/v1/orgs/{}/membership", alice.namespace_id);
+
+            let own = harness
+                .router()
+                .oneshot(empty_request(Method::GET, &path, Some(&alice_cookie)))
+                .await
+                .expect("own personal org membership");
+            let (status, _headers, body) = read_response(own).await;
+            assert_eq!(status, StatusCode::OK);
+            let payload = parse_json(&body);
+            assert_eq!(payload["user_id"], json!(alice.id.to_string()));
+            assert_eq!(payload["username"], json!(alice.username));
+            assert_eq!(payload["role"], json!("owner"));
+
+            let other = harness
+                .router()
+                .oneshot(empty_request(Method::GET, &path, Some(&bob_cookie)))
+                .await
+                .expect("foreign personal org membership");
+            assert_eq!(read_response(other).await.0, StatusCode::UNAUTHORIZED);
             Ok(())
         }))
     }

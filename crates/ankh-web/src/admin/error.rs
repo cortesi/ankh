@@ -26,9 +26,6 @@ pub struct AdminErrorDetail {
     pub code: &'static str,
     /// Human-readable error message.
     pub message: String,
-    /// Optional additional details.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
 }
 
 /// Admin API error type that can be converted into an HTTP response.
@@ -40,8 +37,6 @@ pub struct AdminError {
     code: &'static str,
     /// Human-readable error message.
     message: String,
-    /// Optional extra details for debugging.
-    details: Option<String>,
     /// Optional request ID for correlation.
     request_id: Option<String>,
 }
@@ -53,7 +48,6 @@ impl AdminError {
             status,
             code,
             message: message.into(),
-            details: None,
             request_id: None,
         }
     }
@@ -110,23 +104,21 @@ impl AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
-        let (message, details) = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
+        let message = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(
                 error = %self.message,
-                details = ?self.details,
                 request_id = ?self.request_id,
                 "internal admin error"
             );
-            (errors::INTERNAL_ERROR.to_owned(), None)
+            errors::INTERNAL_ERROR.to_owned()
         } else {
-            (self.message, self.details)
+            self.message
         };
         let body = AdminErrorResponse {
             request_id: self.request_id,
             error: AdminErrorDetail {
                 code: self.code,
                 message,
-                details,
             },
         };
         (self.status, Json(body)).into_response()

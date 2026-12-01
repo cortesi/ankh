@@ -108,6 +108,8 @@ impl ProductHooks for NoopProductHooks {
 pub struct FakeAuditSink {
     /// Recorded audit event labels protected for cloneable test access.
     events: Arc<Mutex<Vec<String>>>,
+    /// Structured audit events recorded through [`AdminAudit::record`].
+    records: Arc<Mutex<Vec<AdminAuditEvent>>>,
 }
 
 impl FakeAuditSink {
@@ -123,11 +125,19 @@ impl FakeAuditSink {
         events.push(event.into());
     }
 
-    /// Return and clear every recorded audit event.
+    /// Return and clear every recorded audit event label.
     #[must_use]
     pub fn take_events(&self) -> Vec<String> {
         let mut events = self.events.lock().expect("fake audit mutex poisoned");
         events.drain(..).collect()
+    }
+
+    /// Return and clear every structured [`AdminAuditEvent`] recorded via
+    /// [`AdminAudit::record`].
+    #[must_use]
+    pub fn take_records(&self) -> Vec<AdminAuditEvent> {
+        let mut records = self.records.lock().expect("fake audit mutex poisoned");
+        records.drain(..).collect()
     }
 }
 
@@ -140,6 +150,8 @@ impl AdminAudit for FakeAuditSink {
             event.target_type,
             event.result.as_str()
         ));
+        let mut records = self.records.lock().expect("fake audit mutex poisoned");
+        records.push(event);
         Ok(())
     }
 }

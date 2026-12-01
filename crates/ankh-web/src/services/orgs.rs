@@ -182,6 +182,14 @@ pub async fn get_my_membership(
         .get_user_by_email(email.as_str())
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
+    if user.namespace_id.0 == org_id.0 {
+        return Ok(OrgMemberInfo {
+            user_id: user.id.to_string(),
+            username: user.username,
+            role: OrgRole::Owner.as_str().to_owned(),
+        });
+    }
+
     let member = db
         .get_org_member(org_id, user.id)
         .await
