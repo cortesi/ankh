@@ -15,6 +15,7 @@ use crate::{
     auth::{bad_request, unauthorized},
     errors,
     hooks::OrgMemberRemoved,
+    services::auth::{normalize_email, validate_email},
     state::AnkhWebState,
 };
 
@@ -291,7 +292,8 @@ pub async fn invite_to_org(
     invite_email: String,
 ) -> ApiResult<InviteInfo> {
     let email = session.email.clone();
-    let invite_email = invite_email.trim().to_lowercase();
+    let invite_email = normalize_email(invite_email.as_str());
+    validate_email(invite_email.as_str()).map_err(bad_request)?;
     let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
     let user = db
         .get_user_by_email(session.email.as_str())

@@ -1611,6 +1611,25 @@ mod tests {
             };
             let owner = login_cookie(&harness).await; // Alice owns the seeded org.
 
+            // Malformed or empty invite emails are rejected with 400 before
+            // touching DB/mail.
+            for bad_email in ["", "   ", "not-an-email"] {
+                let bad = harness
+                    .router()
+                    .oneshot(json_request(
+                        &format!("/api/v1/orgs/{org_id}/invites"),
+                        &json!({ "invite_email": bad_email }),
+                        Some(&owner),
+                    ))
+                    .await
+                    .expect("bad invite response");
+                assert_eq!(
+                    read_response(bad).await.0,
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 for invite_email={bad_email:?}"
+                );
+            }
+
             // Create an invite and read back its id.
             let invite = harness
                 .router()
