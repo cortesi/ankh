@@ -199,11 +199,12 @@ pub async fn create_browser_device_session(
         }
 
         let created = db
-            .create_device_session(
+            .create_device_session_with_limit(
                 user.id,
                 BROWSER_DEVICE_NAME,
                 &DevicePlatform::Web,
                 DEVICE_SESSION_TTL,
+                state.config().device_auth.session_limit,
             )
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -304,6 +305,7 @@ pub async fn exchange_device_token(
     }
 
     let created = create_session_for_device(
+        state,
         &db,
         grant.user_id,
         grant.device_name.as_str(),
@@ -349,7 +351,8 @@ pub async fn device_login(
         return Err(DeviceAuthError::Inactive(inactive));
     }
 
-    let created = create_session_for_device(&db, user.id, device_name, &request.platform).await?;
+    let created =
+        create_session_for_device(state, &db, user.id, device_name, &request.platform).await?;
     Ok(DeviceLoginResponse {
         token: created.token,
         session_id: created.session.id.to_string(),
@@ -357,21 +360,29 @@ pub async fn device_login(
     })
 }
 
-/// Create a device session with the default TTL for a device sign-in.
+/// Create a device session for a device sign-in, with the default TTL and the
+/// configured session limit.
 async fn create_session_for_device(
+    state: &AnkhWebState,
     db: &AnkhDb,
     user_id: UserId,
     device_name: &str,
     platform: &DevicePlatform,
 ) -> ApiResult<CreatedDeviceSession> {
-    db.create_device_session(user_id, device_name, platform, DEVICE_SESSION_TTL)
-        .await
-        .map_err(|err| match err {
-            DbError::DeviceSessionLimitReached(_) => {
-                ApiError::bad_request("device session limit reached")
-            }
-            _ => ApiError::internal(err.to_string()),
-        })
+    db.create_device_session_with_limit(
+        user_id,
+        device_name,
+        platform,
+        DEVICE_SESSION_TTL,
+        state.config().device_auth.session_limit,
+    )
+    .await
+    .map_err(|err| match err {
+        DbError::DeviceSessionLimitReached(_) => {
+            ApiError::bad_request("device session limit reached")
+        }
+        _ => ApiError::internal(err.to_string()),
+    })
 }
 
 /// Validate a device name, and return it without surrounding whitespace.

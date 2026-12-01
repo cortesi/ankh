@@ -58,7 +58,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AdminAudit, AdminAuditEvent, AnkhWebConfig, AnkhWebState, CookieConfig,
+        AdminAudit, AdminAuditEvent, AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig,
         DeviceSessionsRevoked, FakeAuditSink, FakeHookRecorder, MailState, NamespaceDeleted,
         NamespaceStatusChanged, ProductHooks, test_support::TestAppHarness,
     };
@@ -123,6 +123,11 @@ mod tests {
 
     /// Build a web state object with recording mail and test cookie behavior.
     fn test_state(pool: AnkhDbPool) -> AnkhWebState {
+        test_state_with_session_limit(pool, DeviceAuthConfig::default().session_limit)
+    }
+
+    /// Build a test web state object with an explicit device session limit.
+    fn test_state_with_session_limit(pool: AnkhDbPool, session_limit: Option<u32>) -> AnkhWebState {
         let branding = MailBranding::new(
             "Ankh",
             PublicBaseUrl::new("http://127.0.0.1:52700").expect("valid base url"),
@@ -138,9 +143,29 @@ mod tests {
                     secure: false,
                     ..CookieConfig::default()
                 },
-                ..AnkhWebConfig::default()
+                device_auth: DeviceAuthConfig {
+                    session_limit,
+                    ..DeviceAuthConfig::default()
+                },
             },
         )
+    }
+
+    /// Run an async test body inside a fresh Ankh database with an explicit
+    /// device session limit.
+    async fn with_session_limit_harness<T, Run, RunFuture>(
+        session_limit: Option<u32>,
+        run: Run,
+    ) -> ankh_db::Result<T>
+    where
+        Run: FnOnce(TestAppHarness, FreshDb) -> RunFuture,
+        RunFuture: Future<Output = ankh_db::Result<T>>,
+    {
+        with_fresh_db(seed_identities, |fresh| async move {
+            let state = test_state_with_session_limit(fresh.pool().clone(), session_limit);
+            run(TestAppHarness::new(state), fresh).await
+        })
+        .await
     }
 
     /// Run an async test body inside a fresh Ankh database.

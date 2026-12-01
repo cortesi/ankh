@@ -347,13 +347,27 @@ impl AnkhDb {
         request: DeviceAuthGrantRequest<'_>,
     ) -> crate::Result<CreatedDeviceAuthGrant>;
 
-    /// Create a device session.
+    /// Create a device session, within the default limit of
+    /// [`DEVICE_SESSION_LIMIT`] active sessions for each user.
     pub async fn create_device_session(
         &self,
         user_id: UserId,
         device_name: &str,
         platform: &DevicePlatform,
         ttl: Duration,
+    ) -> crate::Result<CreatedDeviceSession>;
+
+    /// Create a device session, within `limit` active sessions for the user.
+    ///
+    /// `None` applies no limit. A user at the limit gets
+    /// [`Error::DeviceSessionLimitReached`].
+    pub async fn create_device_session_with_limit(
+        &self,
+        user_id: UserId,
+        device_name: &str,
+        platform: &DevicePlatform,
+        ttl: Duration,
+        limit: Option<u32>,
     ) -> crate::Result<CreatedDeviceSession>;
 
     /// Create an account invite.

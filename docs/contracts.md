@@ -188,6 +188,12 @@ missing, expired, or revoked sessions, and sessions of a suspended user. Each
 valid use sets `last_used_at` to now and `expires_at` to now plus
 `DEVICE_SESSION_TTL`, in one update. So a device in use stays signed in.
 
+`DeviceAuthConfig::session_limit` limits the active device sessions of each
+user. A device sign-in at the limit gets 400. The default is
+`DEVICE_SESSION_LIMIT`. A leaf sets `None` for no limit: Verber Web does,
+and Restless keeps the default. `AnkhDb::create_device_session` applies the
+default limit, and `AnkhDb::create_device_session_with_limit` takes the limit.
+
 A web session revoked by ID, or deleted, no longer authenticates.
 
 `DevicePlatform` is validated in Rust and serialized as text. Known values are

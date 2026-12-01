@@ -320,6 +320,12 @@ pub struct DeviceAuthConfig {
     /// Browser login path used when a device authorize request has no web
     /// session.
     pub login_path: String,
+    /// Maximum active device sessions for each user, or `None` for no limit.
+    ///
+    /// Every device sign-in applies it: the code exchange, the password
+    /// login, and the browser device session. The default is
+    /// [`DEVICE_SESSION_LIMIT`].
+    pub session_limit: Option<u32>,
 }
 
 /// Extractor that requires a valid device bearer session.

@@ -3,7 +3,7 @@
 
 use std::{str, time::Duration};
 
-use ankh_constants::{DEVICE_SESSION_TTL, USER_LOGIN_RATE_PER_MINUTE};
+use ankh_constants::{DEVICE_SESSION_LIMIT, DEVICE_SESSION_TTL, USER_LOGIN_RATE_PER_MINUTE};
 use ankh_db::{AccountEvent, UserRef};
 use axum::{Router, routing::get};
 use chrono::Utc;
@@ -50,6 +50,97 @@ fn authorize_uri() -> String {
         "/api/v1/device/authorize?code_challenge={TEST_DEVICE_CHALLENGE}&\
          state=state-123&redirect_port=41012&device_name=Desktop&platform=macos"
     )
+}
+
+/// Authorize a device in the browser as Alice, exchange the code, and return
+/// the status and JSON body of the exchange.
+async fn exchange_device_code(harness: &TestAppHarness) -> (StatusCode, Value) {
+    let cookie = login_cookie(harness).await;
+    let response = harness
+        .router()
+        .oneshot(empty_request(Method::GET, &authorize_uri(), Some(&cookie)))
+        .await
+        .expect("authorize response");
+    let (status, headers, _body) = read_response(response).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let location = headers
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("redirect location");
+    let code = query_value(location, "code");
+    let response = harness
+        .router()
+        .oneshot(json_request(
+            "/api/v1/device/token",
+            &json!({ "code": code, "code_verifier": TEST_DEVICE_VERIFIER }),
+            None,
+        ))
+        .await
+        .expect("token response");
+    let (status, _headers, body) = read_response(response).await;
+    (status, parse_json(&body))
+}
+
+/// Give Alice `count` active device sessions, without a limit.
+async fn fill_device_sessions(fresh: &FreshDb, count: u32) -> ankh_db::Result<()> {
+    let db = fresh.get().await?;
+    let alice = db.get_user_by_email(ALICE.email).await?;
+    for index in 0..count {
+        db.create_device_session_with_limit(
+            alice.id,
+            format!("Device {index}").as_str(),
+            &DevicePlatform::Linux,
+            SESSION_TTL,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Proves the default config refuses a device sign-in at the session limit,
+/// on the password login and on the code exchange.
+#[tokio::test(flavor = "current_thread")]
+async fn device_sign_ins_stop_at_the_default_session_limit() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, fresh| async move {
+        fill_device_sessions(&fresh, DEVICE_SESSION_LIMIT).await?;
+
+        let (status, body) = device_login(&harness, ALICE.email, ALICE.password).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let (status, body) = exchange_device_code(&harness).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        Ok(())
+    })
+    .await
+}
+
+/// Proves a config without a session limit lets each device sign in past the
+/// default limit, on the password login and on the code exchange.
+#[tokio::test(flavor = "current_thread")]
+async fn device_sign_ins_have_no_limit_when_configured_off() -> ankh_db::Result<()> {
+    with_session_limit_harness(None, |harness, fresh| async move {
+        fill_device_sessions(&fresh, DEVICE_SESSION_LIMIT).await?;
+
+        let (status, body) = device_login(&harness, ALICE.email, ALICE.password).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let (status, body) = exchange_device_code(&harness).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        let db = fresh.get().await?;
+        let alice = db.get_user_by_email(ALICE.email).await?;
+        let active = db
+            .list_device_sessions_for_user(alice.id)
+            .await?
+            .iter()
+            .filter(|session| session.revoked_at.is_none())
+            .count();
+        assert_eq!(
+            active,
+            usize::try_from(DEVICE_SESSION_LIMIT).expect("fits") + 2
+        );
+        Ok(())
+    })
+    .await
 }
 
 /// Proves an active account gets a normal, listable device session.

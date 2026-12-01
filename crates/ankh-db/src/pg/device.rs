@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ankh_constants::{DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_LIMIT, DEVICE_SESSION_TTL};
+use ankh_constants::{DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_TTL};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -191,12 +191,16 @@ pub async fn consume_device_auth_grant(
 }
 
 /// Create a device session for the supplied user.
+///
+/// With `limit` set, the user must have fewer active device sessions than
+/// `limit`. With `limit` unset, the count is not checked.
 pub async fn create_device_session(
     db: &AnkhDb,
     user_id: UserId,
     device_name: &str,
     platform: &DevicePlatform,
     ttl: Duration,
+    limit: Option<u32>,
 ) -> Result<CreatedDeviceSession> {
     delete_expired_device_sessions(db).await?;
 
@@ -209,21 +213,22 @@ pub async fn create_device_session(
         return Err(Error::UserMissing(user_id.to_string()));
     }
 
-    let active_count: i64 = db
-        .client
-        .query_one(
-            "SELECT COUNT(*)
-             FROM device_sessions
-             WHERE user_id = $1
-               AND revoked_at IS NULL
-               AND expires_at > CURRENT_TIMESTAMP",
-            &[&user_id.0],
-        )
-        .await?
-        .get(0);
-
-    if active_count >= i64::from(DEVICE_SESSION_LIMIT) {
-        return Err(Error::DeviceSessionLimitReached(user_id.to_string()));
+    if let Some(limit) = limit {
+        let active_count: i64 = db
+            .client
+            .query_one(
+                "SELECT COUNT(*)
+                 FROM device_sessions
+                 WHERE user_id = $1
+                   AND revoked_at IS NULL
+                   AND expires_at > CURRENT_TIMESTAMP",
+                &[&user_id.0],
+            )
+            .await?
+            .get(0);
+        if active_count >= i64::from(limit) {
+            return Err(Error::DeviceSessionLimitReached(user_id.to_string()));
+        }
     }
 
     let token = random_base64_url(TOKEN_BYTES)?;

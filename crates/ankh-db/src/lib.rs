@@ -17,6 +17,7 @@ pub use account::{
     AccountColumns, AccountEvent, AccountEventKind, AccountState, AccountTransitionError, Standing,
     transition,
 };
+use ankh_constants::DEVICE_SESSION_LIMIT;
 use ankh_names::NamePolicy;
 pub use ankh_types::{
     AccountStateKind, DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId,
@@ -679,7 +680,8 @@ impl AnkhDb {
         pg::device::consume_device_auth_grant(self, code, code_verifier).await
     }
 
-    /// Create a device session.
+    /// Create a device session, within the default limit of
+    /// [`DEVICE_SESSION_LIMIT`] active sessions for each user.
     pub async fn create_device_session(
         &self,
         user_id: UserId,
@@ -687,7 +689,29 @@ impl AnkhDb {
         platform: &DevicePlatform,
         ttl: Duration,
     ) -> Result<CreatedDeviceSession> {
-        pg::device::create_device_session(self, user_id, device_name, platform, ttl).await
+        self.create_device_session_with_limit(
+            user_id,
+            device_name,
+            platform,
+            ttl,
+            Some(DEVICE_SESSION_LIMIT),
+        )
+        .await
+    }
+
+    /// Create a device session, within `limit` active sessions for the user.
+    ///
+    /// `None` applies no limit. A user at the limit gets
+    /// [`Error::DeviceSessionLimitReached`].
+    pub async fn create_device_session_with_limit(
+        &self,
+        user_id: UserId,
+        device_name: &str,
+        platform: &DevicePlatform,
+        ttl: Duration,
+        limit: Option<u32>,
+    ) -> Result<CreatedDeviceSession> {
+        pg::device::create_device_session(self, user_id, device_name, platform, ttl, limit).await
     }
 
     /// Validate a device session bearer token, and extend its life.
