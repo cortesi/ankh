@@ -380,7 +380,7 @@ Current modules:
 
 | Module | Schema version table | Routes | CLI group |
 | --- | --- | --- | --- |
-| `pinpoint` | `pinpoint_schema_version` | `PUT /api/v1/bug-reports/{report_id}` | `bug-reports` |
+| `pinpoint` | `pinpoint_schema_version` | `PUT /api/v1/bug-reports/{report_id}` (`pinpoint_web::router`); `/admin/v1/bug-reports` and its subroutes (`pinpoint_web::admin_router`) | `bug-reports` (`pinpoint_cli::BugReportsCommand`, run with `run_bug_reports`) |
 
 ## Harness Contracts
 
