@@ -383,14 +383,28 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setError(null);
     if (!token) {
       setTokenState("invalid");
       return;
     }
+    let current = true;
+    setTokenState("checking");
     void api.auth
       .validateResetToken(token)
-      .then((valid) => setTokenState(valid ? "valid" : "invalid"))
-      .catch(() => setTokenState("invalid"));
+      .then((valid) => {
+        if (current) {
+          setTokenState(valid ? "valid" : "invalid");
+        }
+      })
+      .catch(() => {
+        if (current) {
+          setTokenState("invalid");
+        }
+      });
+    return () => {
+      current = false;
+    };
   }, [api, token]);
 
   return frame({

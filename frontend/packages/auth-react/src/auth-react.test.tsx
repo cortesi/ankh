@@ -357,6 +357,64 @@ describe("@ankh/auth-react", () => {
     expect(resetPassword).toHaveBeenCalledWith("reset-token", "password456");
   });
 
+  it("resets token validation state and ignores stale responses when reset token changes", async () => {
+    let resolveStale!: (valid: boolean) => void;
+    const stalePromise = new Promise<boolean>((resolve) => {
+      resolveStale = resolve;
+    });
+    let resolveFresh!: (valid: boolean) => void;
+    const freshPromise = new Promise<boolean>((resolve) => {
+      resolveFresh = resolve;
+    });
+
+    const api = createMockApi({
+      auth: {
+        validateResetToken: vi.fn((token: string) => {
+          if (token === "stale-token") {
+            return stalePromise;
+          }
+          if (token === "fresh-token") {
+            return freshPromise;
+          }
+          return Promise.resolve(false);
+        }),
+      },
+    });
+
+    renderWithAuth(
+      <Routes>
+        <Route
+          element={
+            <>
+              <Link to="/reset-password?token=stale-token">Use stale</Link>
+              <Link to="/reset-password?token=fresh-token">Use fresh</Link>
+              <ResetPasswordPage />
+            </>
+          }
+          path="/reset-password"
+        />
+      </Routes>,
+      api,
+      "/reset-password",
+    );
+
+    expect(await screen.findByText("This reset link is invalid or expired.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Use stale" }));
+    expect(await screen.findByText("Checking reset link...")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Use fresh" }));
+    expect(await screen.findByText("Checking reset link...")).toBeInTheDocument();
+
+    resolveFresh(true);
+    expect(await screen.findByLabelText("New password")).toBeInTheDocument();
+
+    resolveStale(false);
+    await stalePromise;
+    await waitFor(() => expect(screen.getByLabelText("New password")).toBeInTheDocument());
+    expect(screen.queryByText("This reset link is invalid or expired.")).not.toBeInTheDocument();
+  });
+
   it("mounts an Ankh-only auth, org, and device harness", async () => {
     const member: MemberInfo = {
       user_id: "user-2",
