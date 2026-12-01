@@ -764,8 +764,7 @@ async fn cmd_users_list(
     };
     let response = client.list_users(&params).await?;
 
-    response.users.render(runtime.format);
-    output::print_cursor(response.next_cursor.as_deref(), runtime.quiet);
+    render_paginated(&response.users, runtime, response.next_cursor.as_deref());
 
     Ok(())
 }
@@ -855,8 +854,7 @@ async fn cmd_sessions_list(
     };
     let response = client.list_sessions(&params).await?;
 
-    response.sessions.render(runtime.format);
-    output::print_cursor(response.next_cursor.as_deref(), runtime.quiet);
+    render_paginated(&response.sessions, runtime, response.next_cursor.as_deref());
 
     Ok(())
 }
@@ -888,8 +886,7 @@ async fn cmd_device_sessions_list(
     };
     let response = client.list_device_sessions(&params).await?;
 
-    response.sessions.render(runtime.format);
-    output::print_cursor(response.next_cursor.as_deref(), runtime.quiet);
+    render_paginated(&response.sessions, runtime, response.next_cursor.as_deref());
 
     Ok(())
 }
@@ -917,8 +914,11 @@ async fn cmd_sysadmins_list(
     };
     let response = client.list_sysadmins(&params).await?;
 
-    response.sysadmins.render(runtime.format);
-    output::print_cursor(response.next_cursor.as_deref(), runtime.quiet);
+    render_paginated(
+        &response.sysadmins,
+        runtime,
+        response.next_cursor.as_deref(),
+    );
 
     Ok(())
 }
@@ -954,8 +954,7 @@ async fn cmd_orgs_list(runtime: &CommonRuntime, limit: i64, cursor: Option<Strin
     };
     let response = client.list_orgs(&params).await?;
 
-    response.orgs.render(runtime.format);
-    output::print_cursor(response.next_cursor.as_deref(), runtime.quiet);
+    render_paginated(&response.orgs, runtime, response.next_cursor.as_deref());
 
     Ok(())
 }
@@ -1225,4 +1224,36 @@ fn emit_connection_info(
             config_path.display()
         ),
     );
+}
+
+/// Return whether a CLI list command should print the human-readable cursor
+/// hint.
+const fn should_print_cursor(format: Format, quiet: bool) -> bool {
+    matches!(format, Format::Table) && !quiet
+}
+
+/// Render a paginated list and print the cursor footer only in table mode so
+/// JSON output stays valid JSON.
+fn render_paginated<T: Render>(items: &T, runtime: &CommonRuntime, next_cursor: Option<&str>) {
+    items.render(runtime.format);
+    if should_print_cursor(runtime.format, runtime.quiet) {
+        output::print_cursor(next_cursor, runtime.quiet);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for CLI list output pagination handling.
+
+    use super::{Format, should_print_cursor};
+
+    /// Cursor footers are printed only in non-quiet table mode, never in JSON
+    /// mode.
+    #[test]
+    fn cursor_footer_is_suppressed_in_json_and_quiet_modes() {
+        assert!(should_print_cursor(Format::Table, false));
+        assert!(!should_print_cursor(Format::Table, true));
+        assert!(!should_print_cursor(Format::Json, false));
+        assert!(!should_print_cursor(Format::Json, true));
+    }
 }
