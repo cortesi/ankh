@@ -626,6 +626,54 @@ mod tests {
     }
 
     #[test]
+    fn cancel_org_invite_is_scoped_to_org() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let owner = add_user(&mut db, "owner", "owner@example.com").await?;
+            let org_a = db.create_org("org-a", Some("Org A"), owner).await?;
+            let org_b = db.create_org("org-b", Some("Org B"), owner).await?;
+
+            let invite_id = db
+                .create_org_invite_with_token(
+                    org_a,
+                    "invitee@example.com",
+                    owner,
+                    Duration::from_secs(3600),
+                    "scoped-cancel-token",
+                )
+                .await?;
+
+            // Cancelling with a different org ID must fail with
+            // OrgInviteNotFound and leave the invite active in its owning org.
+            let cross_org_err = db
+                .cancel_org_invite(org_b, invite_id)
+                .await
+                .expect_err("cross-org cancel must fail");
+            assert!(matches!(cross_org_err, Error::OrgInviteNotFound(_)));
+            assert_eq!(
+                db.get_org_invite("scoped-cancel-token").await?.id,
+                invite_id
+            );
+
+            // Cancelling with the owning org ID succeeds and revokes the
+            // invite.
+            db.cancel_org_invite(org_a, invite_id).await?;
+            assert!(matches!(
+                db.get_org_invite("scoped-cancel-token").await,
+                Err(Error::OrgInviteRevoked)
+            ));
+
+            // Cancelling an already-revoked invite returns OrgInviteNotFound.
+            let repeat_err = db
+                .cancel_org_invite(org_a, invite_id)
+                .await
+                .expect_err("repeat cancel must fail");
+            assert!(matches!(repeat_err, Error::OrgInviteNotFound(_)));
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn schema_apply_and_initialize_are_idempotent() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let db = fresh.get().await?;

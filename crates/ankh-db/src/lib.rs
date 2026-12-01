@@ -648,9 +648,9 @@ impl AnkhDb {
         pg::org::accept_org_invite(self, token, user_id).await
     }
 
-    /// Cancel an organization invite.
-    pub async fn cancel_org_invite(&self, invite_id: OrgInviteId) -> Result<()> {
-        pg::org::cancel_org_invite(self, invite_id).await
+    /// Cancel an organization invite belonging to `org_id`.
+    pub async fn cancel_org_invite(&self, org_id: OrgId, invite_id: OrgInviteId) -> Result<()> {
+        pg::org::cancel_org_invite(self, org_id, invite_id).await
     }
 
     /// List organization invites.

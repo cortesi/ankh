@@ -316,8 +316,12 @@ impl AnkhDb {
     /// Apply schema and initialize the database for Ankh identity operations.
     pub async fn bootstrap(&self) -> crate::Result<()>;
 
-    /// Cancel an organization invite.
-    pub async fn cancel_org_invite(&self, invite_id: OrgInviteId) -> crate::Result<()>;
+    /// Cancel an organization invite belonging to `org_id`.
+    pub async fn cancel_org_invite(
+        &self,
+        org_id: OrgId,
+        invite_id: OrgInviteId,
+    ) -> crate::Result<()>;
 
     /// Return the underlying checked-out Postgres client for colocated product
     /// SQL.

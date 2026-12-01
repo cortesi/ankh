@@ -229,7 +229,7 @@ async fn drop_org_if_exists(db: &AnkhDb, name: &str) -> DbResult<()> {
     };
 
     for invite in db.list_org_invites(org.id).await? {
-        drop(db.cancel_org_invite(invite.id).await);
+        drop(db.cancel_org_invite(org.id, invite.id).await);
     }
     for member in db.list_org_members(org.id).await? {
         if member.role != OrgRole::Owner {

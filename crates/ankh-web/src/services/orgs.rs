@@ -354,15 +354,7 @@ pub async fn cancel_org_invite(
         .map_err(|_| bad_request(errors::INVALID_INVITE_ID))?;
     let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
 
-    let invites = db
-        .list_org_invites(org_id)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    if !invites.iter().any(|invite| invite.id == invite_id) {
-        return Err(ApiError::not_found(errors::INVALID_ORG_INVITE));
-    }
-
-    db.cancel_org_invite(invite_id)
+    db.cancel_org_invite(org_id, invite_id)
         .await
         .map_err(|err| match err {
             DbError::OrgInviteNotFound(_) => ApiError::not_found(errors::INVALID_ORG_INVITE),

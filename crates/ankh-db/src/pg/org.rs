@@ -678,14 +678,14 @@ pub async fn accept_org_invite(db: &AnkhDb, token: &str, user_id: UserId) -> Res
     Ok(())
 }
 
-/// Cancels (revokes) an org invite.
-pub async fn cancel_org_invite(db: &AnkhDb, invite_id: OrgInviteId) -> Result<()> {
+/// Cancels (revokes) an org invite belonging to `org_id`.
+pub async fn cancel_org_invite(db: &AnkhDb, org_id: OrgId, invite_id: OrgInviteId) -> Result<()> {
     let updated = db
         .client
         .execute(
             "UPDATE org_invites SET revoked_at = now()
-         WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL",
-            &[&invite_id.0],
+         WHERE id = $1 AND org_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL",
+            &[&invite_id.0, &org_id.0],
         )
         .await?;
 
