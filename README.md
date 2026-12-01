@@ -38,8 +38,8 @@ for the shared surface and the sibling-checkout layout.
 
 ```sh
 cargo xtask db start    # start the local Postgres used by integration tests
-ncode tidy        # Rust + frontend formatting and lints
-ncode test        # Rust tests (auto-starts Postgres) + frontend smoke tests
+ncode tidy              # Rust + frontend formatting and lints
+ncode test              # Rust tests (auto-starts Postgres) + frontend smoke tests
 cargo xtask demo --seed # build the demo UI + run the full stack with seeded identities
 ```
 

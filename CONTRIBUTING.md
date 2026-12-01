@@ -21,12 +21,12 @@ for the authoritative shared-surface contract.
 
 ## Local gates
 
-Testing is local-only; there is no CI. The `cargo xtask` commands are the gates:
+Testing is local-only; there is no CI. `ncode` and `cargo xtask` provide the local gates:
 
 ```sh
 cargo xtask db start    # start the local Postgres used by integration tests
-ncode tidy        # Rust + frontend formatting and lints
-ncode test        # Rust tests (auto-starts Postgres) + frontend smoke tests
+ncode tidy              # Rust + frontend formatting and lints
+ncode test              # Rust tests (auto-starts Postgres) + frontend smoke tests
 cargo xtask demo --seed # run the full stack locally with seeded demo identities
 ```
 
