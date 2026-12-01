@@ -196,6 +196,47 @@ mod tests {
     }
 
     #[test]
+    fn org_invite_errors_do_not_leak_raw_token() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            let org = db.create_org("team-one", None, alice).await?;
+
+            let missing_token = "secret-missing-org-invite-token";
+            let missing_err = db
+                .get_org_invite(missing_token)
+                .await
+                .expect_err("unknown invite token must fail");
+            assert!(matches!(missing_err, Error::OrgInviteNotFound(_)));
+            assert!(
+                !missing_err.to_string().contains(missing_token),
+                "OrgInviteNotFound must not contain raw token: {missing_err}"
+            );
+
+            let expired_token = "secret-expired-org-invite-token";
+            db.create_org_invite_with_token(
+                org,
+                "expired@example.com",
+                alice,
+                Duration::ZERO,
+                expired_token,
+            )
+            .await?;
+            let expired_err = db
+                .get_org_invite(expired_token)
+                .await
+                .expect_err("expired invite token must fail");
+            assert!(matches!(expired_err, Error::OrgInviteExpired(_)));
+            assert!(
+                !expired_err.to_string().contains(expired_token),
+                "OrgInviteExpired must not contain raw token: {expired_err}"
+            );
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn device_auth_grant_consume_is_single_use_and_verifier_checked() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;

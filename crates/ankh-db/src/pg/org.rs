@@ -566,7 +566,7 @@ pub async fn get_org_invite(db: &AnkhDb, token: &str) -> Result<OrgInvite> {
 
             // Check if expired
             if invite.expires_at < Utc::now() {
-                return Err(Error::OrgInviteExpired(token.to_owned()));
+                return Err(Error::OrgInviteExpired(token_hash));
             }
 
             // Check if already accepted
@@ -581,7 +581,7 @@ pub async fn get_org_invite(db: &AnkhDb, token: &str) -> Result<OrgInvite> {
 
             Ok(invite)
         }
-        None => Err(Error::OrgInviteNotFound(token.to_owned())),
+        None => Err(Error::OrgInviteNotFound(token_hash)),
     }
 }
 
