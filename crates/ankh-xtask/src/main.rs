@@ -67,7 +67,7 @@ enum TaskCommand {
     /// Run frontend lint and format checks.
     #[command(name = "frontend-lint")]
     FrontendLint,
-    /// Run the leaf consumers' gates against this Ankh working tree.
+    /// Run the gates of the leaves and the modules against this Ankh working tree.
     #[command(name = "check-siblings")]
     CheckSiblings,
     /// Run the local demo server (the full Ankh stack) against the dev
@@ -200,17 +200,17 @@ fn build_demo_frontend() -> Result<(), Box<dyn Error>> {
     run_pnpm(&frontend, &["--filter", "@ankh/demo-web", "run", "build"])
 }
 
-/// Leaf consumer checkouts validated by `check-siblings`, relative to the Ankh
-/// root's parent.
-const SIBLING_CONSUMERS: [&str; 2] = ["restless", "verber-mono/verber-web"];
+/// Consumer checkouts validated by `check-siblings`, relative to the Ankh
+/// root's parent: the leaves and the modules.
+const SIBLING_CONSUMERS: [&str; 3] = ["pinpoint", "restless", "verber-mono/verber-web"];
 
-/// Run each present leaf consumer's own `tidy` and `test` gates against this
+/// Run each present consumer's own `tidy` and `test` gates against this
 /// Ankh tree.
 ///
-/// Both leaves consume Ankh through sibling path/`file:` dependencies, so an
-/// Ankh change can break them. Each leaf's `cargo xtask tidy`/`test` is its
-/// full gate (Rust, generated TypeScript freshness, and frontend), so this
-/// delegates rather than reimplementing them.
+/// The leaves and the modules consume Ankh through sibling path or `file:`
+/// dependencies, so an Ankh change can break them. The `ncode tidy` and the
+/// `ncode test` of each consumer are its full gate, so this delegates rather
+/// than reimplementing them.
 fn run_check_siblings() -> Result<(), Box<dyn Error>> {
     let Some(siblings_root) = workspace_root().parent().map(Path::to_path_buf) else {
         return Err("cannot resolve the parent directory of the Ankh workspace".into());

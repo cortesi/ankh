@@ -98,9 +98,13 @@ Ankh is developed as a sibling checkout beside its consumers:
 
 ```text
 ../ankh
+../pinpoint
 ../restless
 ../verber-mono/verber-web
 ```
+
+`pinpoint` is a module: it adds the bug reporter to each leaf on top of Ankh
+(see "Module Contract" in `docs/contracts.md`).
 
 Until the API is stable enough for pinned Git revisions, Restless and Verber
 consume Ankh through Rust path dependencies and frontend `file:` dependencies.
@@ -115,7 +119,7 @@ a change:
 - Remember that `ankh-types` DTO changes force each leaf to regenerate its
   checked-in `generated.d.ts` (the leaves prepend Ankh's shared declarations to
   their own product declarations).
-- Run `cargo xtask check-siblings`, which runs each present leaf's own
+- Run `cargo xtask check-siblings`, which runs each present leaf's and module's own
   `ncode tidy` and `ncode test` gates (Rust, generated-TypeScript
   freshness, and frontend) against this Ankh working tree. Missing siblings are
   skipped with a note.

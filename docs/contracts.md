@@ -11,11 +11,12 @@ checkouts. Verber Web is a project of verber-mono:
 
 ```text
 ../ankh
+../pinpoint
 ../restless
 ../verber-mono/verber-web
 ```
 
-Both leaves already consume Ankh through the sibling layout. A leaf checkout
+`pinpoint` is a module (see "Module Contract"). Both leaves already consume Ankh through the sibling layout. A leaf checkout
 that consumes Ankh without the sibling checkout is not a supported development
 shape during extraction.
 
@@ -105,9 +106,10 @@ Ankh owns:
 - `org_invites`
 
 Leaf schemas keep their own `schema_version` tables and product resources.
-Leaves bootstrap in this order: `AnkhDb::apply_schema`, leaf
-`apply_product_schema`, `AnkhDb::initialize`, then leaf `initialize`. Ankh never
-writes leaf schema versions, and leaves never write `ankh_schema_version`.
+Leaves bootstrap in this order: `AnkhDb::apply_schema`, the schema of each
+module (see "Module Contract"), leaf `apply_product_schema`, `AnkhDb::initialize`,
+the `initialize` of each module, then leaf `initialize`. Ankh never writes leaf
+or module schema versions, and leaves never write `ankh_schema_version`.
 
 ## Account State Contract
 
@@ -340,6 +342,45 @@ region and, for tests, an endpoint override. A refusal or a transport failure
 is `Error::Delivery`. `ankh-mail` itself stays free of AWS types. The mail
 contract excludes SES-specific metadata, bounce handling, attachments, and
 batching: the SES account suppression list handles bounces and complaints.
+
+## Module Contract
+
+A module is a sibling project that adds a shared feature to each leaf on top
+of Ankh, such as `pinpoint`, the bug reporter. A module depends on Ankh, and
+Ankh never depends on a module or holds module code. A leaf composes each
+module as it composes Ankh:
+
+- **Schema order.** A module owns its tables and a `<module>_schema_version`
+  table, such as `pinpoint_schema_version`. Its tables can reference Ankh
+  tables, so the leaf applies the module schema after `AnkhDb::apply_schema`
+  and before its own product schema. A reference to `users` uses
+  `ON DELETE SET NULL` or `ON DELETE CASCADE`, so that the deletion of a user
+  never fails on a module foreign key. The leaf initializes in the same order:
+  `AnkhDb::initialize`, the module, then the leaf.
+- **Readiness.** The `health_ready` probe of the leaf compares the newest
+  version in each module version table with the version constant of the module,
+  beside the Ankh and the product versions. A missing table reads as not ready.
+- **Database pool.** A module uses the `AnkhDbPool` of the `AnkhWebState`. Its
+  queries take the client of a pooled `AnkhDb`.
+- **Router mount.** A module gives Axum routers without their own state type.
+  The leaf merges them beside `ankh_web::router()` and
+  `ankh_web::admin_router()`, and layers the `AnkhWebState` and the module
+  state as extensions. Module routes authenticate with the Ankh extractors:
+  `DeviceBearerSession` for devices, `RequireSession` or `RequireActiveUser`
+  for web sessions, and `SysadminAuth` for the admin routes. Module routes
+  live under `/api/v1/` and `/admin/v1/`, and never reuse an Ankh path.
+- **CLI groups.** A module gives its admin command group as a clap
+  `Subcommand` type and a runner on the `AdminClient` and the `GlobalArgs` of
+  `ankh-cli`, so the group has the shared global flags. The leaf binary, such as `vadmin`
+  or `rcli`, adds the group as a top-level variant beside the Ankh groups.
+- **Sibling check.** Each module is in `SIBLING_CONSUMERS` of the Ankh xtask,
+  so `cargo xtask check-siblings` runs its gates against the Ankh tree.
+
+Current modules:
+
+| Module | Schema version table | Routes | CLI group |
+| --- | --- | --- | --- |
+| `pinpoint` | `pinpoint_schema_version` | `PUT /api/v1/bug-reports/{report_id}` | `bug-reports` |
 
 ## Harness Contracts
 
