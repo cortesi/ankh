@@ -1788,6 +1788,69 @@ mod tests {
         }))
     }
 
+    /// Admin org invite creation validates/normalizes emails and maps existing
+    /// members to 409 Conflict instead of 500.
+    #[test]
+    fn admin_org_invite_validates_email_and_conflicts_on_member() -> ankh_db::Result<()> {
+        block_on(with_seeded_harness(|harness, fresh| async move {
+            let org_id = fresh
+                .get()
+                .await?
+                .get_org_by_name(DEFAULT_ORG.name)
+                .await?
+                .id
+                .to_string();
+            let token = admin_token(&harness).await;
+
+            // Malformed email -> 400.
+            let invalid = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::POST,
+                    &format!("/admin/v1/orgs/{org_id}/invites"),
+                    &json!({ "email": "not-an-email" }),
+                    &token,
+                ))
+                .await
+                .expect("invalid email invite");
+            assert_eq!(read_response(invalid).await.0, StatusCode::BAD_REQUEST);
+
+            // Existing org member -> 409 Conflict.
+            let member = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::POST,
+                    &format!("/admin/v1/orgs/{org_id}/invites"),
+                    &json!({ "email": ALICE.email }),
+                    &token,
+                ))
+                .await
+                .expect("existing member invite");
+            assert_eq!(read_response(member).await.0, StatusCode::CONFLICT);
+
+            // Uppercase + surrounding whitespace is normalized on creation.
+            let mixed = harness
+                .router()
+                .oneshot(json_bearer_request(
+                    Method::POST,
+                    &format!("/admin/v1/orgs/{org_id}/invites"),
+                    &json!({ "email": "  MixedCase@Example.COM  " }),
+                    &token,
+                ))
+                .await
+                .expect("mixed-case invite");
+            let (status, _headers, body) = read_response(mixed).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "body: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(parse_json(&body)["email"], json!("mixedcase@example.com"));
+            Ok(())
+        }))
+    }
+
     /// A waitlisted user signs up successfully but is blocked (403) from
     /// product routes, while still reaching endpoints they need (e.g.
     /// `me`).

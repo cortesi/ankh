@@ -26,7 +26,10 @@ use super::{
     middleware::SysadminAuth,
     pagination::{clamp_limit, default_limit},
 };
-use crate::{AnkhWebState, NamespaceDeleted, OrgMemberRemoved};
+use crate::{
+    AnkhWebState, NamespaceDeleted, OrgMemberRemoved,
+    services::auth::{normalize_email, validate_email},
+};
 
 /// Query parameters for listing orgs.
 #[derive(Debug, Deserialize)]
@@ -486,7 +489,9 @@ pub async fn create_invite(
     Json(request): Json<CreateOrgInviteRequest>,
 ) -> AdminResult<impl IntoResponse> {
     let org_id = parse_org_id(id.as_str())?;
-    let result = create_invite_inner(&state, org_id, request.email).await;
+    let email = normalize_email(request.email.as_str());
+    validate_email(email.as_str()).map_err(AdminError::bad_request)?;
+    let result = create_invite_inner(&state, org_id, email).await;
     audit_mutation(
         &state,
         admin.id,
@@ -535,6 +540,7 @@ async fn create_invite_inner(
             DbError::OrgInviteAlreadyPending(_) => {
                 AdminError::conflict("pending invite already exists for this email")
             }
+            DbError::AlreadyOrgMember(_, _) => AdminError::conflict("user is already a member"),
             _ => AdminError::internal(format!("create invite error: {error}")),
         })?;
 
