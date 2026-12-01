@@ -494,25 +494,32 @@ pub async fn create_org_invite_with_token(
     let already_member = db
         .client
         .query_opt(
-            "SELECT 1 FROM org_members m
+            "SELECT u.id FROM org_members m
          JOIN users u ON u.id = m.user_id
          WHERE m.org_id = $1 AND u.email = $2",
             &[&org_id.0, &email_lower],
         )
         .await?;
 
-    if already_member.is_some() {
-        // Find the user_id to return proper error
-        let user_row = db
-            .client
-            .query_one("SELECT id FROM users WHERE email = $1", &[&email_lower])
-            .await?;
-        let user_id: Uuid = user_row.get(0);
+    if let Some(row) = already_member {
+        let user_id: Uuid = row.get(0);
         return Err(Error::AlreadyOrgMember(
             user_id.to_string(),
             org_id.to_string(),
         ));
     }
+
+    // Remove expired pending invites so the partial unique index does not
+    // block re-inviting the same email address.
+    db.client
+        .execute(
+            "DELETE FROM org_invites
+         WHERE org_id = $1 AND email = $2
+           AND accepted_at IS NULL AND revoked_at IS NULL
+           AND expires_at <= CURRENT_TIMESTAMP",
+            &[&org_id.0, &email_lower],
+        )
+        .await?;
 
     let token_hash = hash_secret(token);
     let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);

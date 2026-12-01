@@ -130,6 +130,72 @@ mod tests {
     }
 
     #[test]
+    fn org_invite_replaces_expired_pending_invite_and_rejects_duplicates() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            let org = db.create_org("team-one", None, alice).await?;
+
+            // Create an immediately-expired invite, then re-invite the same
+            // email.
+            let expired_id = db
+                .create_org_invite_with_token(
+                    org,
+                    "invitee@example.com",
+                    alice,
+                    Duration::ZERO,
+                    "expired-org-invite-token",
+                )
+                .await?;
+            let fresh_id = db
+                .create_org_invite_with_token(
+                    org,
+                    "invitee@example.com",
+                    alice,
+                    LONG_TTL,
+                    "fresh-org-invite-token",
+                )
+                .await?;
+            assert_ne!(expired_id, fresh_id);
+
+            let invite = db.get_org_invite("fresh-org-invite-token").await?;
+            assert_eq!(invite.id, fresh_id);
+            assert_eq!(invite.email, "invitee@example.com");
+
+            // While an active invite exists, re-inviting fails with
+            // OrgInviteAlreadyPending.
+            let dup = db
+                .create_org_invite_with_token(
+                    org,
+                    "invitee@example.com",
+                    alice,
+                    LONG_TTL,
+                    "another-token",
+                )
+                .await;
+            assert!(matches!(dup, Err(Error::OrgInviteAlreadyPending(_))));
+
+            // Inviting an existing member fails with AlreadyOrgMember.
+            let member_err = db
+                .create_org_invite_with_token(
+                    org,
+                    "alice@example.com",
+                    alice,
+                    LONG_TTL,
+                    "member-token",
+                )
+                .await;
+            assert!(matches!(
+                member_err,
+                Err(Error::AlreadyOrgMember(user_id, err_org_id))
+                    if user_id == alice.to_string() && err_org_id == org.to_string()
+            ));
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn device_auth_grant_consume_is_single_use_and_verifier_checked() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;
