@@ -132,7 +132,7 @@ pub async fn delete_expired_tokens(db: &AnkhDb) -> Result<u64> {
     let deleted = db
         .client
         .execute(
-            "DELETE FROM tokens WHERE expires_at < CURRENT_TIMESTAMP",
+            "DELETE FROM tokens WHERE expires_at <= CURRENT_TIMESTAMP",
             &[],
         )
         .await?;

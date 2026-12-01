@@ -381,6 +381,59 @@ mod tests {
     }
 
     #[test]
+    fn delete_expired_tokens_and_org_invites_removes_only_expired_rows() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            let org = db.create_org("team-expiry", None, alice).await?;
+
+            db.create_token(
+                "alice@example.com",
+                TokenKind::EmailVerification,
+                Duration::ZERO,
+            )
+            .await?;
+            let active_token = db
+                .create_token("alice@example.com", TokenKind::PasswordReset, LONG_TTL)
+                .await?;
+            assert_eq!(db.delete_expired_tokens().await?, 1);
+            assert_eq!(
+                db.peek_token(&active_token, TokenKind::PasswordReset)
+                    .await?,
+                "alice@example.com"
+            );
+
+            db.create_org_invite_with_token(
+                org,
+                "expired@example.com",
+                alice,
+                Duration::ZERO,
+                "expired-invite-tok",
+            )
+            .await?;
+            db.create_org_invite_with_token(
+                org,
+                "active@example.com",
+                alice,
+                LONG_TTL,
+                "active-invite-tok",
+            )
+            .await?;
+            assert_eq!(db.delete_expired_org_invites().await?, 1);
+            assert!(matches!(
+                db.get_org_invite("expired-invite-tok").await,
+                Err(Error::OrgInviteNotFound(_))
+            ));
+            assert_eq!(
+                db.get_org_invite("active-invite-tok").await?.email,
+                "active@example.com"
+            );
+
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn device_auth_grant_consume_is_single_use_and_verifier_checked() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;

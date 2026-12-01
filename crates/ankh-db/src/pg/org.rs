@@ -598,7 +598,7 @@ pub async fn get_org_invite(db: &AnkhDb, token: &str) -> Result<OrgInvite> {
             let invite = org_invite_from_row(&row);
 
             // Check if expired
-            if invite.expires_at < Utc::now() {
+            if invite.expires_at <= Utc::now() {
                 return Err(Error::OrgInviteExpired(token_hash));
             }
 
@@ -717,7 +717,10 @@ pub async fn list_org_invites(db: &AnkhDb, org_id: OrgId) -> Result<Vec<OrgInvit
 pub async fn delete_expired_org_invites(db: &AnkhDb) -> Result<u64> {
     let deleted = db
         .client
-        .execute("DELETE FROM org_invites WHERE expires_at < now()", &[])
+        .execute(
+            "DELETE FROM org_invites WHERE expires_at <= CURRENT_TIMESTAMP",
+            &[],
+        )
         .await?;
 
     Ok(deleted)
