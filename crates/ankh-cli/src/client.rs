@@ -46,9 +46,10 @@ pub struct AdminClient {
 impl AdminClient {
     /// Create a new admin client.
     pub fn new(base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
         Self {
             client: Client::new(),
-            base_url: base_url.into(),
+            base_url,
             token: None,
             trace_id: None,
         }
@@ -488,7 +489,9 @@ pub struct ListOrgsParams {
 mod tests {
     //! Tests for client response helpers.
 
-    use super::truncate_body;
+    use reqwest::Method;
+
+    use super::{AdminClient, truncate_body};
 
     /// Short bodies are returned unchanged.
     #[test]
@@ -513,5 +516,23 @@ mod tests {
         let out = truncate_body(&body);
         assert!(out.ends_with("..."));
         assert!(out.len() <= 203);
+    }
+
+    /// Trailing slashes on `base_url` are stripped so request URLs never
+    /// contain `//`.
+    #[test]
+    fn strips_trailing_slashes_from_base_url() {
+        for base in [
+            "https://api.example.com",
+            "https://api.example.com/",
+            "https://api.example.com///",
+        ] {
+            let client = AdminClient::new(base);
+            let req = client
+                .request(Method::GET, "/admin/v1/users")
+                .build()
+                .expect("build request");
+            assert_eq!(req.url().as_str(), "https://api.example.com/admin/v1/users");
+        }
     }
 }
