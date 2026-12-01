@@ -657,6 +657,93 @@ describe("@ankh/auth-react", () => {
     expect(screen.queryByText("Org route")).not.toBeInTheDocument();
   });
 
+  it("shows an error without an accept button when the invite token is missing", async () => {
+    const getOrgInviteDetails = vi.fn();
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        getOrgInviteDetails,
+      },
+    });
+
+    renderWithAuth(
+      <Routes>
+        <Route element={<AcceptOrgInvitePage />} path="/accept-org-invite" />
+      </Routes>,
+      api,
+      "/accept-org-invite",
+    );
+
+    expect(await screen.findByText("This invite link is invalid or expired.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept invite" })).not.toBeInTheDocument();
+    expect(getOrgInviteDetails).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale invite detail responses and resets state when the token changes", async () => {
+    let resolveStale!: (value: {
+      org_name: string;
+      org_display_name: string | null;
+      invite_email: string;
+    }) => void;
+    const stalePromise = new Promise<{
+      org_name: string;
+      org_display_name: string | null;
+      invite_email: string;
+    }>((resolve) => {
+      resolveStale = resolve;
+    });
+
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        getOrgInviteDetails: vi.fn((token: string) => {
+          if (token === "stale-token") {
+            return stalePromise;
+          }
+          return Promise.resolve({
+            org_name: "fresh-org",
+            org_display_name: "Fresh Org",
+            invite_email: "invitee@example.com",
+          });
+        }),
+      },
+    });
+
+    renderWithAuth(
+      <Routes>
+        <Route
+          element={
+            <>
+              <Link to="/accept-org-invite?token=fresh-token">Switch invite</Link>
+              <AcceptOrgInvitePage />
+            </>
+          }
+          path="/accept-org-invite"
+        />
+      </Routes>,
+      api,
+      "/accept-org-invite?token=stale-token",
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Switch invite" }));
+    expect(await screen.findByText("You were invited to join Fresh Org.")).toBeInTheDocument();
+
+    resolveStale({
+      org_name: "stale-org",
+      org_display_name: "Stale Org",
+      invite_email: "invitee@example.com",
+    });
+    await stalePromise;
+    await waitFor(() =>
+      expect(screen.getByText("You were invited to join Fresh Org.")).toBeInTheDocument(),
+    );
+    expect(screen.queryByText("You were invited to join Stale Org.")).not.toBeInTheDocument();
+  });
+
   it("surfaces errors when removing a member or cancelling an invite fails", async () => {
     const notify = vi.fn();
     const member: MemberInfo = {

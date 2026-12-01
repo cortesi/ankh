@@ -564,13 +564,28 @@ export function AcceptOrgInvitePage({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    setDetails(null);
     if (!token) {
+      setError("This invite link is invalid or expired.");
       return;
     }
+    let current = true;
+    setError(null);
     void api.orgs
       .getOrgInviteDetails(token)
-      .then((invite) => setDetails(invite.org_display_name ?? invite.org_name))
-      .catch((caught) => setError(asMessage(caught)));
+      .then((invite) => {
+        if (current) {
+          setDetails(invite.org_display_name ?? invite.org_name);
+        }
+      })
+      .catch((caught) => {
+        if (current) {
+          setError(asMessage(caught));
+        }
+      });
+    return () => {
+      current = false;
+    };
   }, [api, token]);
 
   return frame({
@@ -579,7 +594,7 @@ export function AcceptOrgInvitePage({
       <>
         {details ? <p>You were invited to join {details}.</p> : null}
         <Notice error={error} />
-        {!user ? (
+        {!token ? null : !user ? (
           <nav className="ankh-auth-links">
             <Link
               to={`${loginPath}?redirect=${encodeURIComponent(`/accept-org-invite?token=${token}`)}`}
