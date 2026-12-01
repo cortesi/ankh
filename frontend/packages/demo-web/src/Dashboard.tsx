@@ -65,14 +65,26 @@ export function Dashboard() {
       />
 
       {currentOrg ? (
-        <section>
-          <h2>Members of {currentOrg.display_name ?? currentOrg.name}</h2>
-          <OrgMembersPanel
-            canManage={canManageOrg(currentOrg)}
-            notify={notify}
-            orgId={currentOrg.id}
-          />
-        </section>
+        currentOrg.is_personal ? (
+          <Card>
+            <CardHeader>
+              <CardTitle>Members</CardTitle>
+              <CardDescription>
+                Personal workspaces do not have team members or invites. Create or switch to a
+                shared organization to manage membership.
+              </CardDescription>
+            </CardHeader>
+          </Card>
+        ) : (
+          <section>
+            <h2>Members of {currentOrg.display_name ?? currentOrg.name}</h2>
+            <OrgMembersPanel
+              canManage={canManageOrg(currentOrg)}
+              notify={notify}
+              orgId={currentOrg.id}
+            />
+          </section>
+        )
       ) : null}
 
       <section>
