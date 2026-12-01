@@ -11,6 +11,7 @@ function isReserved(name: string, productReserved: readonly string[]) {
 }
 
 export const PASSWORD_MIN_LENGTH = 8;
+export const ORG_DISPLAY_NAME_MAX_LENGTH = 100;
 
 export function normalizeName(value: string) {
   return value.trim().toLowerCase();
@@ -21,7 +22,19 @@ export function validateEmail(value: string) {
   if (!normalized) {
     return "Email is required";
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+  if (/\s/.test(normalized)) {
+    return "Invalid email address";
+  }
+  const parts = normalized.split("@");
+  if (parts.length !== 2) {
+    return "Invalid email address";
+  }
+  const [local, domain] = parts;
+  if (!local || !domain) {
+    return "Invalid email address";
+  }
+  const labels = domain.split(".");
+  if (labels.length < 2 || labels.some((label) => !label)) {
     return "Invalid email address";
   }
   return null;
@@ -66,6 +79,15 @@ export function validateOrgName(value: string, productReserved: readonly string[
   }
   if (isReserved(normalized, productReserved)) {
     return "This name is reserved";
+  }
+  return null;
+}
+
+/** Validate an optional organization display name against the schema length limit. */
+export function validateOrgDisplayName(value: string) {
+  const trimmed = value.trim();
+  if (Array.from(trimmed).length > ORG_DISPLAY_NAME_MAX_LENGTH) {
+    return `Display name must be at most ${ORG_DISPLAY_NAME_MAX_LENGTH} characters`;
   }
   return null;
 }

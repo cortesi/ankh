@@ -27,9 +27,11 @@ import {
 import { asMessage } from "./api";
 import { useAnkhApi, useAuth, useCurrentOrg } from "./context";
 import {
+  ORG_DISPLAY_NAME_MAX_LENGTH,
   normalizeName,
   validateEmail,
   validateLoginIdentifier,
+  validateOrgDisplayName,
   validateOrgName,
   validatePassword,
   validateUsername,
@@ -665,15 +667,17 @@ export function NewOrgForm({ className, notify, onCreated, reservedNames = [] }:
             event.preventDefault();
             const normalizedName = normalizeName(name);
             const nameError = validateOrgName(normalizedName, reservedNames);
-            if (nameError) {
-              setError(nameError);
+            const trimmedDisplayName = displayName.trim();
+            const displayNameError = validateOrgDisplayName(trimmedDisplayName);
+            if (nameError || displayNameError) {
+              setError(nameError ?? displayNameError);
               return;
             }
             setError(null);
             try {
               const org = await api.orgs.createOrg({
                 name: normalizedName,
-                display_name: displayName.trim() || null,
+                display_name: trimmedDisplayName || null,
               });
               await reload();
               setCurrentOrgId(org.id);
@@ -696,6 +700,7 @@ export function NewOrgForm({ className, notify, onCreated, reservedNames = [] }:
               <FieldLabel htmlFor="org-display-name">Display name</FieldLabel>
               <Input
                 id="org-display-name"
+                maxLength={ORG_DISPLAY_NAME_MAX_LENGTH}
                 onChange={(event) => setDisplayName(event.target.value)}
                 value={displayName}
               />

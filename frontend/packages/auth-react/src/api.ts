@@ -131,7 +131,7 @@ export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhA
       createOrg: (body) => post<OrgInfo>(request, "/api/v1/orgs", body),
       getOrg: (id) => request<OrgInfo>(`/api/v1/orgs/${encodeURIComponent(id)}`),
       getMyMembership: (id) =>
-        request<MemberInfo>(`/api/v1/orgs/${encodeURIComponent(id)}/membership`),
+        request<OrgMemberInfo>(`/api/v1/orgs/${encodeURIComponent(id)}/membership`),
       leaveOrg: (id) => post<void>(request, `/api/v1/orgs/${encodeURIComponent(id)}/leave`, {}),
       listOrgMembers: (id) =>
         request<MemberInfo[]>(`/api/v1/orgs/${encodeURIComponent(id)}/members`),

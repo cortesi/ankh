@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 
-import { ApiError, createJsonRequest, type AnkhApi } from "./api";
+import { ApiError, createAnkhApi, createJsonRequest, type AnkhApi } from "./api";
 import type { DeviceSessionInfo, InviteInfo, MemberInfo, OrgInfo, UserInfo } from "@ankh/types";
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -29,7 +29,14 @@ import {
   useAuth,
   useCurrentOrg,
 } from "./context";
-import { validateEmail, validateOrgName, validatePassword, validateUsername } from "./validation";
+import {
+  ORG_DISPLAY_NAME_MAX_LENGTH,
+  validateEmail,
+  validateOrgDisplayName,
+  validateOrgName,
+  validatePassword,
+  validateUsername,
+} from "./validation";
 
 const USER: UserInfo = {
   username: "alice",
@@ -186,7 +193,18 @@ describe("@ankh/auth-react", () => {
   });
 
   it("validates shared auth and org inputs", () => {
+    expect(validateEmail("")).toBe("Email is required");
+    expect(validateEmail("   ")).toBe("Email is required");
     expect(validateEmail("bad")).toBe("Invalid email address");
+    expect(validateEmail("a@b")).toBe("Invalid email address");
+    expect(validateEmail("a@.b")).toBe("Invalid email address");
+    expect(validateEmail("a@b.")).toBe("Invalid email address");
+    expect(validateEmail("a@b..c")).toBe("Invalid email address");
+    expect(validateEmail("a@b@c.com")).toBe("Invalid email address");
+    expect(validateEmail("a b@example.com")).toBe("Invalid email address");
+    expect(validateEmail("a@ex ample.com")).toBe("Invalid email address");
+    expect(validateEmail("  Alice+tag@Sub.Example.COM  ")).toBeNull();
+
     expect(validatePassword("short")).toBe("Password too short");
     expect(validateOrgName("api")).toBe("This name is reserved");
     expect(validateOrgName("control")).toBeNull();
@@ -195,6 +213,15 @@ describe("@ankh/auth-react", () => {
     expect(validateUsername("control", ["control"])).toBe("This username is reserved");
     expect(validateUsername("control", [" CONTROL "])).toBe("This username is reserved");
     expect(validateOrgName("valid-org")).toBeNull();
+
+    expect(validateOrgDisplayName("")).toBeNull();
+    expect(validateOrgDisplayName("   ")).toBeNull();
+    expect(validateOrgDisplayName("a".repeat(ORG_DISPLAY_NAME_MAX_LENGTH))).toBeNull();
+    expect(validateOrgDisplayName(`  ${"a".repeat(ORG_DISPLAY_NAME_MAX_LENGTH)}  `)).toBeNull();
+    expect(validateOrgDisplayName("😀".repeat(ORG_DISPLAY_NAME_MAX_LENGTH))).toBeNull();
+    expect(validateOrgDisplayName("a".repeat(ORG_DISPLAY_NAME_MAX_LENGTH + 1))).toBe(
+      `Display name must be at most ${ORG_DISPLAY_NAME_MAX_LENGTH} characters`,
+    );
   });
 
   it("redirects protected routes when signed out", async () => {
@@ -1071,6 +1098,66 @@ describe("@ankh/auth-react", () => {
     );
     expect(screen.queryByText("This name is reserved")).not.toBeInTheDocument();
     expect(notify).toHaveBeenCalledWith("Created Test Org.", "success");
+  });
+
+  it("validates organization display name length in NewOrgForm before submitting", async () => {
+    const createOrg = vi.fn(async () => ORG);
+    const api = createMockApi({
+      auth: {
+        getCurrentUser: vi.fn(async () => ({ user: USER })),
+      },
+      orgs: {
+        createOrg,
+      },
+    });
+
+    renderWithAuth(
+      <CurrentOrgProvider storageKey={null}>
+        <NewOrgForm />
+      </CurrentOrgProvider>,
+      api,
+    );
+
+    const displayNameInput = screen.getByLabelText("Display name");
+    expect(displayNameInput).toHaveAttribute("maxLength", String(ORG_DISPLAY_NAME_MAX_LENGTH));
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "acme" } });
+    fireEvent.change(displayNameInput, {
+      target: { value: "x".repeat(ORG_DISPLAY_NAME_MAX_LENGTH + 1) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
+
+    expect(
+      await screen.findByText(
+        `Display name must be at most ${ORG_DISPLAY_NAME_MAX_LENGTH} characters`,
+      ),
+    ).toBeInTheDocument();
+    expect(createOrg).not.toHaveBeenCalled();
+
+    const validDisplayName = "x".repeat(ORG_DISPLAY_NAME_MAX_LENGTH);
+    fireEvent.change(displayNameInput, { target: { value: `  ${validDisplayName}  ` } });
+    fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
+
+    await waitFor(() =>
+      expect(createOrg).toHaveBeenCalledWith({ name: "acme", display_name: validDisplayName }),
+    );
+  });
+
+  it("fetches OrgMemberInfo from the membership endpoint", async () => {
+    const request = vi.fn(async () => ({
+      user_id: "user-1",
+      username: "alice",
+      role: "owner",
+    }));
+    const api = createAnkhApi(request as never);
+    const membership = await api.orgs.getMyMembership("org/1");
+
+    expect(request).toHaveBeenCalledWith("/api/v1/orgs/org%2F1/membership");
+    expect(membership).toEqual({
+      user_id: "user-1",
+      username: "alice",
+      role: "owner",
+    });
   });
 });
 
