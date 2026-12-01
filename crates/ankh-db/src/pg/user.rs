@@ -5,9 +5,10 @@ use ankh_names::normalize_name;
 use chrono::Utc;
 use tokio_postgres::Row;
 
+use super::{ListQuery, parse_cursor};
 use crate::{
-    AccountError, AccountEvent, AnkhDb, Error, NamespaceId, NamespaceKind, ParsedCursor, Result,
-    UserDetail, UserId, UserSummary, make_cursor,
+    AccountError, AccountEvent, AnkhDb, Error, NamespaceId, NamespaceKind, Result, UserDetail,
+    UserId, UserSummary, make_cursor,
     pg::account::{self, UserRef, account_from_row},
 };
 
@@ -253,73 +254,26 @@ pub async fn list_users(
     email_filter: Option<&str>,
 ) -> Result<(Vec<UserSummary>, Option<String>)> {
     let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
-    let parsed = cursor
-        .map(|c| {
-            ParsedCursor::parse(c).ok_or_else(|| Error::UserMissing(format!("invalid cursor: {c}")))
-        })
-        .transpose()?;
+    let parsed = parse_cursor(cursor)?;
     let filter_pattern = email_filter.map(|f| format!("%{f}%"));
 
     // Fetch one extra row to learn whether a further page exists without
     // emitting a cursor that points at an empty page.
     let fetch_limit = limit + 1;
 
-    let rows = match (&parsed, &filter_pattern) {
-        (Some(c), Some(fp)) => {
-            db.client
-                .query(
-                    format!(
-                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
-             JOIN namespaces n ON n.id = u.namespace_id
-             WHERE (u.created_at, u.id) < ($1, $2) AND u.email ILIKE $3
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $4"
-                    )
-                    .as_str(),
-                    &[&c.time, &c.id, fp, &fetch_limit],
-                )
-                .await?
-        }
-        (Some(c), None) => {
-            db.client
-                .query(
-                    format!(
-                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
-             JOIN namespaces n ON n.id = u.namespace_id
-             WHERE (u.created_at, u.id) < ($1, $2)
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $3"
-                    )
-                    .as_str(),
-                    &[&c.time, &c.id, &fetch_limit],
-                )
-                .await?
-        }
-        (None, Some(fp)) => {
-            db.client
-                .query(
-                    format!(
-                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
-             JOIN namespaces n ON n.id = u.namespace_id
-             WHERE u.email ILIKE $1 ORDER BY u.created_at DESC, u.id DESC LIMIT $2"
-                    )
-                    .as_str(),
-                    &[fp, &fetch_limit],
-                )
-                .await?
-        }
-        (None, None) => {
-            db.client
-                .query(
-                    format!(
-                        "SELECT {USER_SUMMARY_COLUMNS} FROM users u
-             JOIN namespaces n ON n.id = u.namespace_id
-             ORDER BY u.created_at DESC, u.id DESC LIMIT $1"
-                    )
-                    .as_str(),
-                    &[&fetch_limit],
-                )
-                .await?
-        }
-    };
+    let base = format!(
+        "SELECT {USER_SUMMARY_COLUMNS} FROM users u JOIN namespaces n ON n.id = u.namespace_id"
+    );
+    let mut query = ListQuery::new(&base);
+    if let Some(c) = &parsed {
+        query.and_cursor("u.created_at", "u.id", c);
+    }
+    if let Some(fp) = &filter_pattern {
+        query.and_param("u.email ILIKE {}", fp);
+    }
+    let rows = query
+        .query(db, "u.created_at DESC, u.id DESC", &fetch_limit)
+        .await?;
 
     let has_more = rows.len() as i64 > limit;
     let users: Vec<UserSummary> = rows

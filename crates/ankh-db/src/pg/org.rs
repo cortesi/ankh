@@ -8,9 +8,10 @@ use chrono::Utc;
 use tokio_postgres::{Row, error::SqlState};
 use uuid::Uuid;
 
+use super::{ListQuery, parse_cursor};
 use crate::{
     AnkhDb, Error, NamespaceId, NamespaceKind, OrgDetail, OrgId, OrgInvite, OrgInviteId, OrgMember,
-    OrgRole, OrgSummary, Result, UserId, UserOrgSummary, hash_secret,
+    OrgRole, OrgSummary, Result, UserId, UserOrgSummary, hash_secret, make_cursor,
 };
 
 /// Creates a new organization.
@@ -93,41 +94,30 @@ pub async fn list_orgs_for_user(db: &AnkhDb, user_id: UserId) -> Result<Vec<User
     Ok(rows.iter().map(user_org_summary_from_row).collect())
 }
 
-/// Lists all organizations with optional pagination.
+/// Lists all organizations with cursor-based pagination.
 pub async fn list_all_orgs(
     db: &AnkhDb,
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<OrgSummary>, Option<String>)> {
     let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
+    let parsed = parse_cursor(cursor)?;
 
-    let rows = if let Some(cursor) = cursor {
-        let cursor_id: Uuid = cursor
-            .parse()
-            .map_err(|_| Error::OrgMissing("invalid cursor".to_string()))?;
-        db.client
-            .query(
-                "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_at
-             FROM organizations o
-             JOIN namespaces n ON n.id = o.namespace_id
-             WHERE o.id > $1
-             ORDER BY o.id
-             LIMIT $2",
-                &[&cursor_id, &(limit + 1)],
-            )
-            .await?
-    } else {
-        db.client
-            .query(
-                "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_at
-             FROM organizations o
-             JOIN namespaces n ON n.id = o.namespace_id
-             ORDER BY o.id
-             LIMIT $1",
-                &[&(limit + 1)],
-            )
-            .await?
-    };
+    // Fetch one extra row to learn whether a further page exists without
+    // emitting a cursor that points at an empty page.
+    let fetch_limit = limit + 1;
+
+    let mut query = ListQuery::new(
+        "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_at
+         FROM organizations o
+         JOIN namespaces n ON n.id = o.namespace_id",
+    );
+    if let Some(c) = &parsed {
+        query.and_cursor("o.created_at", "o.id", c);
+    }
+    let rows = query
+        .query(db, "o.created_at DESC, o.id DESC", &fetch_limit)
+        .await?;
 
     let has_more = rows.len() as i64 > limit;
     let orgs: Vec<OrgSummary> = rows
@@ -136,11 +126,9 @@ pub async fn list_all_orgs(
         .map(org_summary_from_row)
         .collect();
 
-    let next_cursor = if has_more {
-        orgs.last().map(|o| o.id.to_string())
-    } else {
-        None
-    };
+    let next_cursor = has_more
+        .then(|| orgs.last().map(|o| make_cursor(&o.created_at, &o.id.0)))
+        .flatten();
 
     Ok((orgs, next_cursor))
 }

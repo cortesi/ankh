@@ -75,7 +75,10 @@ pub async fn list_device_sessions(
             status,
         )
         .await
-        .map_err(|error| AdminError::internal(format!("list device sessions error: {error}")))?;
+        .map_err(|error| match error {
+            DbError::InvalidCursor(_) => AdminError::bad_request("invalid cursor"),
+            _ => AdminError::internal(format!("list device sessions error: {error}")),
+        })?;
 
     let now = Utc::now();
     Ok((

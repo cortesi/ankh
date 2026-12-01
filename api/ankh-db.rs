@@ -947,6 +947,9 @@ pub enum Error {
     /// Device session limit reached for user.
     #[error("device session limit reached for user {0}")]
     DeviceSessionLimitReached(String),
+    /// Pagination cursor could not be parsed.
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
     /// Authentication failed due to invalid credentials.
     #[error("invalid credentials")]
     InvalidCredentials,

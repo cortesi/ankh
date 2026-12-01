@@ -801,6 +801,71 @@ mod tests {
     }
 
     #[test]
+    fn list_all_orgs_paginates_with_parsed_cursor_and_rejects_invalid_cursors() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let owner = add_user(&mut db, "org-page-owner", "org-page-owner@example.com").await?;
+            let mut expected = HashSet::new();
+            for n in 0..5 {
+                let name = format!("paged-org-{n}");
+                db.create_org(&name, Some(&format!("Paged Org {n}")), owner)
+                    .await?;
+                let _inserted = expected.insert(name);
+            }
+
+            let mut seen = HashSet::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            loop {
+                let (page, next) = db.list_all_orgs(2, cursor.as_deref()).await?;
+                assert!(page.len() <= 2);
+                for org in page {
+                    assert!(seen.insert(org.name), "pages must not overlap");
+                }
+                pages += 1;
+                match next {
+                    Some(token) => {
+                        assert!(
+                            ankh_db::ParsedCursor::parse(&token).is_some(),
+                            "org cursor must use ParsedCursor format: {token}"
+                        );
+                        cursor = Some(token);
+                    }
+                    None => break,
+                }
+                assert!(pages <= 5, "pagination did not terminate");
+            }
+            assert_eq!(seen, expected);
+
+            // All five admin list queries report Error::InvalidCursor on bad
+            // cursors.
+            let bare_uuid = Uuid::new_v4().to_string();
+            assert!(matches!(
+                db.list_all_orgs(10, Some(&bare_uuid)).await,
+                Err(Error::InvalidCursor(_))
+            ));
+            assert!(matches!(
+                db.list_users(10, Some("bad-cursor"), None).await,
+                Err(Error::InvalidCursor(_))
+            ));
+            assert!(matches!(
+                db.list_sessions(10, Some("bad-cursor"), None, None).await,
+                Err(Error::InvalidCursor(_))
+            ));
+            assert!(matches!(
+                db.list_device_sessions(10, Some("bad-cursor"), None, None)
+                    .await,
+                Err(Error::InvalidCursor(_))
+            ));
+            assert!(matches!(
+                db.list_sysadmins(10, Some("bad-cursor")).await,
+                Err(Error::InvalidCursor(_))
+            ));
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn schema_apply_and_initialize_are_idempotent() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let db = fresh.get().await?;

@@ -6,9 +6,9 @@ use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use super::{ListQuery, parse_cursor};
 use crate::{
-    AnkhDb, Error, ParsedCursor, Result, SysadminId, SysadminInfo, hash_secret, make_cursor,
-    verify_password,
+    AnkhDb, Error, Result, SysadminId, SysadminInfo, hash_secret, make_cursor, verify_password,
 };
 
 /// Creates a new sysadmin account with the given email and password.
@@ -184,35 +184,20 @@ pub async fn list_sysadmins(
     cursor: Option<&str>,
 ) -> Result<(Vec<SysadminInfo>, Option<String>)> {
     let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
-    let parsed = cursor
-        .map(|c| {
-            ParsedCursor::parse(c)
-                .ok_or_else(|| Error::SysadminMissing(format!("invalid cursor: {c}")))
-        })
-        .transpose()?;
+    let parsed = parse_cursor(cursor)?;
 
     // Fetch one extra row to learn whether a further page exists without
     // emitting a cursor that points at an empty page.
     let fetch_limit = limit + 1;
 
-    let rows = if let Some(c) = &parsed {
-        db.client
-            .query(
-                "SELECT id, email, created_at, last_login_at, disabled_at
-             FROM sysadmins WHERE (created_at, id) < ($1, $2)
-             ORDER BY created_at DESC, id DESC LIMIT $3",
-                &[&c.time, &c.id, &fetch_limit],
-            )
-            .await?
-    } else {
-        db.client
-            .query(
-                "SELECT id, email, created_at, last_login_at, disabled_at
-             FROM sysadmins ORDER BY created_at DESC, id DESC LIMIT $1",
-                &[&fetch_limit],
-            )
-            .await?
-    };
+    let mut query =
+        ListQuery::new("SELECT id, email, created_at, last_login_at, disabled_at FROM sysadmins");
+    if let Some(c) = &parsed {
+        query.and_cursor("created_at", "id", c);
+    }
+    let rows = query
+        .query(db, "created_at DESC, id DESC", &fetch_limit)
+        .await?;
 
     let has_more = rows.len() as i64 > limit;
     let sysadmins: Vec<SysadminInfo> = rows

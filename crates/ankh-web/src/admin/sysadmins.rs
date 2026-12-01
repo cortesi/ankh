@@ -1,5 +1,6 @@
 //! Shared sysadmin account handlers.
 
+use ankh_db::Error as DbError;
 use ankh_types::admin::{ListSysadminsResponse, WhoamiResponse};
 use axum::{Extension, Json, extract::Query, http::StatusCode, response::IntoResponse};
 use serde::Deserialize;
@@ -37,7 +38,10 @@ pub async fn list_sysadmins(
     let (sysadmins, next_cursor) = db
         .list_sysadmins(clamp_limit(query.limit), query.cursor.as_deref())
         .await
-        .map_err(|error| AdminError::internal(format!("list sysadmins error: {error}")))?;
+        .map_err(|error| match error {
+            DbError::InvalidCursor(_) => AdminError::bad_request("invalid cursor"),
+            _ => AdminError::internal(format!("list sysadmins error: {error}")),
+        })?;
 
     Ok((
         StatusCode::OK,

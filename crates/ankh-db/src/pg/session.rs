@@ -5,9 +5,10 @@ use std::time::Duration;
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use uuid::Uuid;
 
+use super::{ListQuery, parse_cursor};
 use crate::{
-    AnkhDb, Error, ParsedCursor, Result, Session, SessionId, SessionStatus, SessionSummary,
-    UserDetail, UserId, hash_secret, make_cursor, verify_password,
+    AnkhDb, Error, Result, Session, SessionId, SessionStatus, SessionSummary, UserDetail, UserId,
+    hash_secret, make_cursor, verify_password,
 };
 
 /// Authenticates a user and returns a newly created session identifier.
@@ -244,59 +245,36 @@ pub async fn list_sessions(
     status: Option<SessionStatus>,
 ) -> Result<(Vec<SessionSummary>, Option<String>)> {
     let limit = limit.clamp(1, ADMIN_LIST_MAX_LIMIT);
-    let parsed = cursor
-        .map(|c| {
-            ParsedCursor::parse(c)
-                .ok_or_else(|| Error::SessionMissing(format!("invalid cursor: {c}")))
-        })
-        .transpose()?;
-
-    let base = "SELECT s.id, u.id, u.email, s.created_at, s.touched_at, s.expires_at, s.revoked_at
-                FROM sessions s JOIN users u ON s.email = u.email";
-    let status_cond = match status {
-        Some(SessionStatus::Active) => {
-            " AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP"
-        }
-        Some(SessionStatus::Revoked) => " AND s.revoked_at IS NOT NULL",
-        Some(SessionStatus::Expired) => {
-            " AND s.revoked_at IS NULL AND s.expires_at <= CURRENT_TIMESTAMP"
-        }
-        None => "",
-    };
-    let order = " ORDER BY s.created_at DESC, s.id DESC";
+    let parsed = parse_cursor(cursor)?;
 
     // Fetch one extra row to learn whether a further page exists without
     // emitting a cursor that points at an empty page.
     let fetch_limit = limit + 1;
 
-    let rows = match (&parsed, &user_id) {
-        (Some(c), Some(uid)) => {
-            let q = format!(
-                "{base} WHERE (s.created_at, s.id) < ($1, $2) AND u.id = $3{status_cond}{order} LIMIT $4"
-            );
-            db.client
-                .query(&q, &[&c.time, &c.id, &uid.0, &fetch_limit])
-                .await?
+    let mut query = ListQuery::new(
+        "SELECT s.id, u.id, u.email, s.created_at, s.touched_at, s.expires_at, s.revoked_at
+         FROM sessions s JOIN users u ON s.email = u.email",
+    );
+    if let Some(c) = &parsed {
+        query.and_cursor("s.created_at", "s.id", c);
+    }
+    if let Some(uid) = &user_id {
+        query.and_param("u.id = {}", &uid.0);
+    }
+    match status {
+        Some(SessionStatus::Active) => {
+            query.and_raw("s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP");
         }
-        (Some(c), None) => {
-            let q = format!(
-                "{base} WHERE (s.created_at, s.id) < ($1, $2){status_cond}{order} LIMIT $3"
-            );
-            db.client.query(&q, &[&c.time, &c.id, &fetch_limit]).await?
+        Some(SessionStatus::Revoked) => query.and_raw("s.revoked_at IS NOT NULL"),
+        Some(SessionStatus::Expired) => {
+            query.and_raw("s.revoked_at IS NULL AND s.expires_at <= CURRENT_TIMESTAMP");
         }
-        (None, Some(uid)) => {
-            let q = format!("{base} WHERE u.id = $1{status_cond}{order} LIMIT $2");
-            db.client.query(&q, &[&uid.0, &fetch_limit]).await?
-        }
-        (None, None) if status_cond.is_empty() => {
-            let q = format!("{base}{order} LIMIT $1");
-            db.client.query(&q, &[&fetch_limit]).await?
-        }
-        (None, None) => {
-            let q = format!("{base} WHERE 1=1{status_cond}{order} LIMIT $1");
-            db.client.query(&q, &[&fetch_limit]).await?
-        }
-    };
+        None => {}
+    }
+
+    let rows = query
+        .query(db, "s.created_at DESC, s.id DESC", &fetch_limit)
+        .await?;
 
     let has_more = rows.len() as i64 > limit;
     let sessions: Vec<SessionSummary> = rows

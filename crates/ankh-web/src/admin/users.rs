@@ -88,7 +88,10 @@ pub async fn list_users(
             query.email.as_deref(),
         )
         .await
-        .map_err(|error| AdminError::internal(format!("list users error: {error}")))?;
+        .map_err(|error| match error {
+            DbError::InvalidCursor(_) => AdminError::bad_request("invalid cursor"),
+            _ => AdminError::internal(format!("list users error: {error}")),
+        })?;
 
     Ok((
         StatusCode::OK,

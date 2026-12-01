@@ -1878,7 +1878,8 @@ mod tests {
             let token = admin_token(&harness).await;
             for path in [
                 "/admin/v1/users?cursor=not-a-cursor",
-                "/admin/v1/orgs?cursor=not-a-uuid",
+                "/admin/v1/orgs?cursor=not-a-cursor",
+                "/admin/v1/orgs?cursor=00000000-0000-0000-0000-000000000000",
                 "/admin/v1/sessions?cursor=not-a-cursor",
                 "/admin/v1/device-sessions?cursor=not-a-cursor",
                 "/admin/v1/sysadmins?cursor=not-a-cursor",
