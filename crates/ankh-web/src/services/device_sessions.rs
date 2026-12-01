@@ -403,6 +403,9 @@ fn validate_authorization_request(request: &DeviceAuthorizationRequest) -> ApiRe
     if request.state.trim().is_empty() {
         return Err(ApiError::bad_request("missing state"));
     }
+    if request.redirect_port == 0 {
+        return Err(ApiError::bad_request("invalid redirect_port"));
+    }
     validate_device_name(request.device_name.as_str())?;
     Ok(())
 }

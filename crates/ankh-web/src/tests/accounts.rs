@@ -142,6 +142,32 @@ async fn browser_device_session_returns_bad_request_at_session_limit() -> ankh_d
     .await
 }
 
+/// Proves device authorization rejects `redirect_port=0` with 400 instead of
+/// failing a database check constraint with 500.
+#[tokio::test(flavor = "current_thread")]
+async fn device_authorize_rejects_zero_redirect_port() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, _fresh| async move {
+        let cookie = login_cookie(&harness).await;
+        let uri = format!(
+            "/api/v1/device/authorize?code_challenge={TEST_DEVICE_CHALLENGE}&state=state-123&redirect_port=0&device_name=Desktop&platform=macos"
+        );
+        let response = harness
+            .router()
+            .oneshot(empty_request(Method::GET, &uri, Some(&cookie)))
+            .await
+            .expect("authorize response");
+        let (status, _headers, body) = read_response(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Proves a config without a session limit lets each device sign in past the
 /// default limit, on the password login and on the code exchange.
 #[tokio::test(flavor = "current_thread")]
