@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS namespaces (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (name = lower(name)),
     CHECK (char_length(name) BETWEEN 3 AND 39),
-    CHECK (name ~ '^[a-z0-9][a-z0-9-]*[a-z0-9]$' OR char_length(name) = 3),
+    CHECK (name ~ '^[a-z0-9][a-z0-9-]*[a-z0-9]$'),
     CHECK (position('--' in name) = 0)
 );
 

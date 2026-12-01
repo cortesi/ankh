@@ -695,7 +695,7 @@ impl AnkhDb {
     /// Create a device session, within the default limit of
     /// [`DEVICE_SESSION_LIMIT`] active sessions for each user.
     pub async fn create_device_session(
-        &self,
+        &mut self,
         user_id: UserId,
         device_name: &str,
         platform: &DevicePlatform,
@@ -716,7 +716,7 @@ impl AnkhDb {
     /// `None` applies no limit. A user at the limit gets
     /// [`Error::DeviceSessionLimitReached`].
     pub async fn create_device_session_with_limit(
-        &self,
+        &mut self,
         user_id: UserId,
         device_name: &str,
         platform: &DevicePlatform,

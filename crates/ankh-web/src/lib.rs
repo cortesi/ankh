@@ -617,7 +617,7 @@ mod tests {
         with_recording_admin_harness(|harness, fresh, audit, hooks| async move {
             let token = admin_token(&harness).await;
             let (bob_id, session_id) = {
-                let db = fresh.get().await?;
+                let mut db = fresh.get().await?;
                 let bob = db.get_user_by_email(BOB.email).await?;
                 let created = db
                     .create_device_session(

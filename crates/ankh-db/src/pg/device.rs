@@ -196,27 +196,41 @@ pub async fn consume_device_auth_grant(
 /// With `limit` set, the user must have fewer active device sessions than
 /// `limit`. With `limit` unset, the count is not checked.
 pub async fn create_device_session(
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     user_id: UserId,
     device_name: &str,
     platform: &DevicePlatform,
     ttl: Duration,
     limit: Option<u32>,
 ) -> Result<CreatedDeviceSession> {
-    delete_expired_device_sessions(db).await?;
+    let token = random_base64_url(TOKEN_BYTES)?;
+    let token_hash = hash_secret(token.as_str());
+    let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
 
-    let user_exists = db
-        .client
-        .query_opt("SELECT 1 FROM users WHERE id = $1", &[&user_id.0])
+    let tx = db.client.transaction().await?;
+
+    // Lock the user row to serialize concurrent sign-ins against the session
+    // limit.
+    let user_exists = tx
+        .query_opt(
+            "SELECT 1 FROM users WHERE id = $1 FOR UPDATE",
+            &[&user_id.0],
+        )
         .await?
         .is_some();
     if !user_exists {
         return Err(Error::UserMissing(user_id.to_string()));
     }
 
+    tx.execute(
+        "DELETE FROM device_sessions
+         WHERE user_id = $1 AND expires_at <= CURRENT_TIMESTAMP",
+        &[&user_id.0],
+    )
+    .await?;
+
     if let Some(limit) = limit {
-        let active_count: i64 = db
-            .client
+        let active_count: i64 = tx
             .query_one(
                 "SELECT COUNT(*)
                  FROM device_sessions
@@ -232,12 +246,7 @@ pub async fn create_device_session(
         }
     }
 
-    let token = random_base64_url(TOKEN_BYTES)?;
-    let token_hash = hash_secret(token.as_str());
-    let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
-
-    let row = db
-        .client
+    let row = tx
         .query_one(
             "INSERT INTO device_sessions
                 (user_id, token_hash, device_name, platform, expires_at)
@@ -255,6 +264,7 @@ pub async fn create_device_session(
         .await?;
 
     let session = device_session_from_row(&row);
+    tx.commit().await?;
     Ok(CreatedDeviceSession { session, token })
 }
 
@@ -479,18 +489,6 @@ async fn delete_expired_device_auth_grants(db: &AnkhDb) -> Result<u64> {
         .execute(
             "DELETE FROM device_auth_grants
              WHERE expires_at <= CURRENT_TIMESTAMP OR consumed_at IS NOT NULL",
-            &[],
-        )
-        .await?;
-    Ok(deleted)
-}
-
-/// Remove expired device sessions.
-async fn delete_expired_device_sessions(db: &AnkhDb) -> Result<u64> {
-    let deleted = db
-        .client
-        .execute(
-            "DELETE FROM device_sessions WHERE expires_at <= CURRENT_TIMESTAMP",
             &[],
         )
         .await?;

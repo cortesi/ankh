@@ -765,7 +765,7 @@ mod tests {
 
     /// Seed one device session and return its ID.
     async fn seed_device_session(fresh: &FreshDb) -> ankh_db::Result<String> {
-        let db = fresh.get().await?;
+        let mut db = fresh.get().await?;
         let alice = db.get_user_by_email(ALICE.email).await?;
         let created = db
             .create_device_session(

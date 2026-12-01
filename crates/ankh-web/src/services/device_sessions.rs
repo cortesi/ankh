@@ -202,7 +202,7 @@ pub async fn create_browser_device_session(
 ) -> ApiResult<CreateDeviceSessionResponse> {
     let user = load_user_for_session(state, session).await?;
     let (created, revoked_ids) = {
-        let db = state
+        let mut db = state
             .db_pool()
             .get()
             .await
@@ -229,7 +229,7 @@ pub async fn create_browser_device_session(
 
         let created = create_session_for_device(
             state,
-            &db,
+            &mut db,
             user.id,
             BROWSER_DEVICE_NAME,
             &DevicePlatform::Web,
@@ -333,7 +333,7 @@ pub async fn exchange_device_token(
 
     let created = create_session_for_device(
         state,
-        &db,
+        &mut db,
         grant.user_id,
         grant.device_name.as_str(),
         &grant.platform,
@@ -362,7 +362,7 @@ pub async fn device_login(
     let device_name = validate_device_name(request.device_name.as_str())?;
     enforce_login_rate_limit(email.as_str())?;
 
-    let db = state
+    let mut db = state
         .db_pool()
         .get()
         .await
@@ -379,7 +379,7 @@ pub async fn device_login(
     }
 
     let created =
-        create_session_for_device(state, &db, user.id, device_name, &request.platform).await?;
+        create_session_for_device(state, &mut db, user.id, device_name, &request.platform).await?;
     Ok(DeviceLoginResponse {
         token: created.token,
         session_id: created.session.id.to_string(),
@@ -391,7 +391,7 @@ pub async fn device_login(
 /// configured session limit.
 async fn create_session_for_device(
     state: &AnkhWebState,
-    db: &AnkhDb,
+    db: &mut AnkhDb,
     user_id: UserId,
     device_name: &str,
     platform: &DevicePlatform,

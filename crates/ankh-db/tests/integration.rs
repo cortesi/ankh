@@ -866,6 +866,88 @@ mod tests {
     }
 
     #[test]
+    fn namespaces_check_rejects_malformed_three_char_names() -> DbResult<()> {
+        use tokio_postgres::error::SqlState;
+
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let db = fresh.get().await?;
+            for bad in ["-a-", "a!b", "---", "a b"] {
+                let err = db
+                    .client()
+                    .execute(
+                        "INSERT INTO namespaces (name, kind) VALUES ($1, 'user')",
+                        &[&bad],
+                    )
+                    .await
+                    .expect_err("malformed 3-char name must violate CHECK");
+                assert_eq!(
+                    err.code(),
+                    Some(&SqlState::CHECK_VIOLATION),
+                    "expected CHECK_VIOLATION for {bad:?}, got {err}"
+                );
+            }
+            for good in ["abc", "a-b", "a1b"] {
+                db.client()
+                    .execute(
+                        "INSERT INTO namespaces (name, kind) VALUES ($1, 'user')",
+                        &[&good],
+                    )
+                    .await?;
+            }
+            Ok(())
+        }))
+    }
+
+    #[test]
+    fn concurrent_device_session_creation_enforces_limit_atomically() -> DbResult<()> {
+        use tokio::task::JoinSet;
+
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "race-alice", "race-alice@example.com").await?;
+            drop(db);
+
+            let mut tasks = JoinSet::new();
+            for idx in 0..6 {
+                let pool = fresh.pool().clone();
+                tasks.spawn(async move {
+                    let mut conn = pool.get().await?;
+                    conn.create_device_session_with_limit(
+                        alice,
+                        &format!("Device {idx}"),
+                        &DevicePlatform::Linux,
+                        LONG_TTL,
+                        Some(3),
+                    )
+                    .await
+                });
+            }
+
+            let mut succeeded = 0usize;
+            let mut limit_reached = 0usize;
+            while let Some(joined) = tasks.join_next().await {
+                match joined.expect("task panicked") {
+                    Ok(_) => succeeded += 1,
+                    Err(Error::DeviceSessionLimitReached(_)) => limit_reached += 1,
+                    Err(other) => return Err(other),
+                }
+            }
+            assert_eq!(succeeded, 3, "exact session limit must be enforced");
+            assert_eq!(limit_reached, 3, "excess concurrent sign-ins must fail");
+            assert_eq!(
+                fresh
+                    .get()
+                    .await?
+                    .list_device_sessions_for_user(alice)
+                    .await?
+                    .len(),
+                3
+            );
+            Ok(())
+        }))
+    }
+
+    #[test]
     fn schema_apply_and_initialize_are_idempotent() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let db = fresh.get().await?;

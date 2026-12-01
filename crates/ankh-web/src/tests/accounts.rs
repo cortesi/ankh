@@ -83,7 +83,7 @@ async fn exchange_device_code(harness: &TestAppHarness) -> (StatusCode, Value) {
 
 /// Give Alice `count` active device sessions, without a limit.
 async fn fill_device_sessions(fresh: &FreshDb, count: u32) -> ankh_db::Result<()> {
-    let db = fresh.get().await?;
+    let mut db = fresh.get().await?;
     let alice = db.get_user_by_email(ALICE.email).await?;
     for index in 0..count {
         db.create_device_session_with_limit(
@@ -417,7 +417,7 @@ async fn device_bearer_extends_session_and_refuses_suspended_user() -> ankh_db::
             )
             .layer(axum::Extension(harness.state().clone()));
         let (alice, created) = {
-            let db = fresh.get().await?;
+            let mut db = fresh.get().await?;
             let alice = db.get_user_by_email(ALICE.email).await?;
             let created = db
                 .create_device_session(
@@ -469,7 +469,7 @@ async fn admin_suspend_and_reinstate() -> ankh_db::Result<()> {
         let admin = admin_token(&harness).await;
         let cookie = login_cookie(&harness).await;
         let (alice_id, device_id) = {
-            let db = fresh.get().await?;
+            let mut db = fresh.get().await?;
             let alice = db.get_user_by_email(ALICE.email).await?;
             let created = db
                 .create_device_session(alice.id, "Laptop", &DevicePlatform::Macos, SESSION_TTL)
