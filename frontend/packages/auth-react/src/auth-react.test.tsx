@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 
-import { createJsonRequest, type AnkhApi } from "./api";
+import { ApiError, createJsonRequest, type AnkhApi } from "./api";
 import type { DeviceSessionInfo, InviteInfo, MemberInfo, OrgInfo, UserInfo } from "@ankh/types";
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -657,5 +657,45 @@ describe("createJsonRequest", () => {
     });
     const init = fetchImpl.mock.calls[0]?.[1] as RequestInit;
     expect(init.headers).toEqual({ "Content-Type": "application/json", "X-Trace": "1" });
+  });
+
+  it("throws ApiError on non-JSON error responses", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response("<html><body>502 Bad Gateway</body></html>", {
+          status: 502,
+          headers: { "Content-Type": "text/html" },
+        }),
+    );
+
+    await expect(
+      createJsonRequest(fetchImpl as unknown as typeof fetch)("/x"),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      status: 502,
+      message: "Request failed with 502",
+      code: null,
+    });
+    await expect(
+      createJsonRequest(fetchImpl as unknown as typeof fetch)("/x"),
+    ).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("extracts structured message and code from JSON error responses", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ error: { code: "INVALID_TOKEN", message: "Token expired" } }),
+          { status: 401 },
+        ),
+    );
+
+    await expect(
+      createJsonRequest(fetchImpl as unknown as typeof fetch)("/x"),
+    ).rejects.toMatchObject({
+      status: 401,
+      message: "Token expired",
+      code: "INVALID_TOKEN",
+    });
   });
 });

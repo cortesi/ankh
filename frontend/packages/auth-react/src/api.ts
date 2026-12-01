@@ -85,11 +85,11 @@ export function createJsonRequest(fetchImpl: typeof fetch = fetch): JsonRequest 
     });
 
     if (!response.ok) {
-      const payload = (await safeJson<ErrorPayload>(response)) ?? {};
+      const payload = await parseErrorPayload(response);
       throw new ApiError(
         response.status,
-        payload.error?.message ?? `Request failed with ${response.status}`,
-        payload.error?.code ?? null,
+        payload?.error?.message ?? `Request failed with ${response.status}`,
+        payload?.error?.code ?? null,
       );
     }
 
@@ -178,6 +178,15 @@ function post<T>(request: JsonRequest, path: string, body: unknown) {
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+async function parseErrorPayload(response: Response): Promise<ErrorPayload | null> {
+  try {
+    const parsed = await safeJson<unknown>(response);
+    return parsed && typeof parsed === "object" ? (parsed as ErrorPayload) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function safeJson<T>(response: Response): Promise<T | null> {
