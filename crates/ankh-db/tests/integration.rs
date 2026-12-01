@@ -10,9 +10,10 @@ mod tests {
 
     use ankh_db::{
         ANKH_SCHEMA_VERSION, AnkhDb, AnkhDbPool, DeviceAuthGrantRequest, DevicePlatform, Error,
-        OrgRole, Result as DbResult, TokenKind, UserId, test_support::with_fresh_db,
+        OrgId, OrgRole, Result as DbResult, TokenKind, UserId, test_support::with_fresh_db,
     };
     use tokio::runtime::Builder as TokioRuntimeBuilder;
+    use uuid::Uuid;
 
     /// PKCE verifier and its matching S256 challenge (shared with the web
     /// router tests).
@@ -231,6 +232,64 @@ mod tests {
                 !expired_err.to_string().contains(expired_token),
                 "OrgInviteExpired must not contain raw token: {expired_err}"
             );
+
+            Ok(())
+        }))
+    }
+
+    #[test]
+    fn org_create_and_add_member_map_missing_foreign_keys() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            let missing_user = UserId(Uuid::new_v4());
+            let missing_org = OrgId(Uuid::new_v4());
+
+            // Creating an org with a missing owner returns UserMissing and
+            // rolls back namespace.
+            let create_err = db
+                .create_org("team-missing-owner", None, missing_user)
+                .await
+                .expect_err("missing owner must fail");
+            assert!(matches!(
+                create_err,
+                Error::UserMissing(ref id) if id == &missing_user.to_string()
+            ));
+
+            // The rolled-back namespace name can still be created by a real
+            // user.
+            let org = db.create_org("team-missing-owner", None, alice).await?;
+
+            // Adding a member to a missing org returns OrgMissing.
+            let missing_org_err = db
+                .add_org_member(missing_org, alice, OrgRole::Member, None)
+                .await
+                .expect_err("missing org must fail");
+            assert!(matches!(
+                missing_org_err,
+                Error::OrgMissing(ref id) if id == &missing_org.to_string()
+            ));
+
+            // Adding a missing user to a real org returns UserMissing.
+            let missing_user_err = db
+                .add_org_member(org, missing_user, OrgRole::Member, Some(alice))
+                .await
+                .expect_err("missing user must fail");
+            assert!(matches!(
+                missing_user_err,
+                Error::UserMissing(ref id) if id == &missing_user.to_string()
+            ));
+
+            // Adding a real user with a missing added_by returns UserMissing.
+            let bob = add_user(&mut db, "bob", "bob@example.com").await?;
+            let missing_actor_err = db
+                .add_org_member(org, bob, OrgRole::Member, Some(missing_user))
+                .await
+                .expect_err("missing added_by must fail");
+            assert!(matches!(
+                missing_actor_err,
+                Error::UserMissing(ref id) if id == &missing_user.to_string()
+            ));
 
             Ok(())
         }))

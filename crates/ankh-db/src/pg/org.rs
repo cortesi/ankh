@@ -5,7 +5,7 @@ use std::time::Duration;
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use ankh_names::normalize_name;
 use chrono::Utc;
-use tokio_postgres::Row;
+use tokio_postgres::{Row, error::SqlState};
 use uuid::Uuid;
 
 use crate::{
@@ -277,7 +277,7 @@ pub async fn add_org_member(
     let role_str = role.as_str();
     let added_by_id = added_by.map(|u| u.0);
 
-    let inserted = db
+    let inserted = match db
         .client
         .execute(
             "INSERT INTO org_members (org_id, user_id, role, added_by)
@@ -285,7 +285,40 @@ pub async fn add_org_member(
          ON CONFLICT (org_id, user_id) DO NOTHING",
             &[&org_id.0, &user_id.0, &role_str, &added_by_id],
         )
-        .await?;
+        .await
+    {
+        Ok(inserted) => inserted,
+        Err(err) if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) => {
+            let org_exists = db
+                .client
+                .query_opt("SELECT 1 FROM organizations WHERE id = $1", &[&org_id.0])
+                .await?
+                .is_some();
+            if !org_exists {
+                return Err(Error::OrgMissing(org_id.to_string()));
+            }
+            let user_exists = db
+                .client
+                .query_opt("SELECT 1 FROM users WHERE id = $1", &[&user_id.0])
+                .await?
+                .is_some();
+            if !user_exists {
+                return Err(Error::UserMissing(user_id.to_string()));
+            }
+            if let Some(added_by) = added_by {
+                let added_by_exists = db
+                    .client
+                    .query_opt("SELECT 1 FROM users WHERE id = $1", &[&added_by.0])
+                    .await?
+                    .is_some();
+                if !added_by_exists {
+                    return Err(Error::UserMissing(added_by.to_string()));
+                }
+            }
+            return Err(Error::Postgres(err));
+        }
+        Err(err) => return Err(Error::Postgres(err)),
+    };
 
     if inserted == 0 {
         return Err(Error::AlreadyOrgMember(
@@ -748,7 +781,14 @@ async fn create_org_inner(
              RETURNING id",
             &[&namespace_id, &display_name, &created_by.0],
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+                Error::UserMissing(created_by.to_string())
+            } else {
+                Error::Postgres(err)
+            }
+        })?;
     let org_id = OrgId(org_row.get(0));
 
     let owner_role = OrgRole::Owner.as_str();
@@ -757,7 +797,14 @@ async fn create_org_inner(
          VALUES ($1, $2, $3, $4)",
         &[&org_id.0, &created_by.0, &owner_role, &created_by.0],
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+            Error::UserMissing(created_by.to_string())
+        } else {
+            Error::Postgres(err)
+        }
+    })?;
 
     tx.commit().await?;
     Ok(org_id)
