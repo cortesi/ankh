@@ -271,6 +271,10 @@ impl ApiError {
     #[must_use]
     pub fn not_found(message: impl Into<String>) -> Self;
 
+    /// Create a 503 Service Unavailable error.
+    #[must_use]
+    pub fn service_unavailable(message: impl Into<String>) -> Self;
+
     /// Create a 429 Too Many Requests error.
     #[must_use]
     pub fn too_many_requests(message: impl Into<String>) -> Self;
