@@ -333,7 +333,7 @@ pub async fn device_login(
 ) -> Result<DeviceLoginResponse, DeviceAuthError> {
     let email = normalize_email(request.email.as_str());
     validate_email(email.as_str()).map_err(bad_request)?;
-    let device_name = validate_device_name(request.device_name.as_str())?;
+    let device_name = validate_device_name(request.device_name.as_str()).map_err(bad_request)?;
     state.rate_limiters().check_login(email.as_str())?;
 
     let mut db = state
@@ -387,13 +387,13 @@ async fn create_session_for_device(
 }
 
 /// Validate a device name, and return it without surrounding whitespace.
-fn validate_device_name(device_name: &str) -> ApiResult<&str> {
+pub fn validate_device_name(device_name: &str) -> Result<&str, &'static str> {
     let device_name = device_name.trim();
     if device_name.is_empty() {
-        return Err(ApiError::bad_request("missing device_name"));
+        return Err("missing device_name");
     }
     if device_name.len() > DEVICE_NAME_MAX_LEN {
-        return Err(ApiError::bad_request("device_name too long"));
+        return Err("device_name too long");
     }
     Ok(device_name)
 }
@@ -409,7 +409,7 @@ fn validate_authorization_request(request: &DeviceAuthorizationRequest) -> ApiRe
     if request.redirect_port == 0 {
         return Err(ApiError::bad_request("invalid redirect_port"));
     }
-    validate_device_name(request.device_name.as_str())?;
+    validate_device_name(request.device_name.as_str()).map_err(bad_request)?;
     Ok(())
 }
 

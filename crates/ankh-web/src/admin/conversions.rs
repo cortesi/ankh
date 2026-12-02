@@ -51,6 +51,7 @@ pub fn user_detail(detail: DbUserDetail) -> api::UserDetail {
     api::UserDetail {
         id: detail.id.to_string(),
         username: detail.username,
+        namespace_id: detail.namespace_id.to_string(),
         email: detail.email,
         created_at: detail.created_at,
         verified_at: detail.verified_at,

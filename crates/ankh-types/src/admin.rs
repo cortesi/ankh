@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::AccountStateKind;
+use crate::{AccountStateKind, DevicePlatform};
 
 /// Request body for sysadmin login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -100,6 +100,8 @@ pub struct UserDetail {
     pub id: String,
     /// User's unique username.
     pub username: String,
+    /// ID of the personal namespace of the user, which the username names.
+    pub namespace_id: String,
     /// User email address.
     pub email: String,
     /// When the user was created.
@@ -113,6 +115,22 @@ pub struct UserDetail {
     pub suspended_at: Option<DateTime<Utc>>,
     /// Most recent session activity, if any sessions exist.
     pub last_session_at: Option<DateTime<Utc>>,
+}
+
+/// Request body for creating a user without a password.
+///
+/// The account is active at once and cannot sign in with a password. An
+/// administrator issues its device sessions, so it serves as a test account.
+/// The response is the [`UserDetail`] of the new user.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    /// User email address.
+    pub email: String,
+    /// Username, which also names the personal namespace of the user.
+    pub username: String,
 }
 
 /// Request body for releasing a waitlisted user.
@@ -237,6 +255,35 @@ pub struct DeviceSessionSummary {
     pub expires_at: DateTime<Utc>,
     /// When the session was revoked, if ever.
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// Request body for issuing a device session to a user without a password.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDeviceSessionRequest {
+    /// ID of the user that owns the new session.
+    pub user_id: String,
+    /// Device name for the session.
+    pub device_name: String,
+    /// Platform of the device, as a device sign-in reports it.
+    pub platform: DevicePlatform,
+}
+
+/// Response body for an issued device session.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it. The public `CreateDeviceSessionResponse` owns that declaration
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDeviceSessionResponse {
+    /// Session ID.
+    pub id: String,
+    /// Raw bearer token, returned only on creation.
+    pub token: String,
+    /// When the session expires unless it is used.
+    pub expires_at: DateTime<Utc>,
 }
 
 /// Response body for listing device sessions.

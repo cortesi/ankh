@@ -1,7 +1,10 @@
 //! Shared device session administration handlers.
 
-use ankh_db::{DeviceSessionStatus, Error as DbError, UserId};
-use ankh_types::admin::ListDeviceSessionsResponse;
+use ankh_constants::DEVICE_SESSION_TTL;
+use ankh_db::{DevicePlatform, DeviceSessionStatus, Error as DbError, UserId, UserRef};
+use ankh_types::admin::{
+    CreateDeviceSessionRequest, CreateDeviceSessionResponse, ListDeviceSessionsResponse,
+};
 use axum::{
     Extension, Json,
     extract::{Path, Query},
@@ -19,7 +22,7 @@ use super::{
     middleware::SysadminAuth,
     pagination::{clamp_limit, default_limit, validate_cursor},
 };
-use crate::{AnkhWebState, DeviceSessionsRevoked};
+use crate::{AnkhWebState, DeviceSessionsRevoked, services::device_sessions::validate_device_name};
 
 /// Query parameters for listing device sessions.
 #[derive(Debug, Deserialize)]
@@ -91,6 +94,99 @@ pub async fn list_device_sessions(
             next_cursor,
         }),
     ))
+}
+
+/// Issue a device session to an active user without a password, and return
+/// its bearer token.
+///
+/// A user with a password is refused, so that an administrator cannot act as
+/// a real user. The session has the standard TTL and the configured session
+/// limit, as a device sign-in has.
+pub async fn create_device_session(
+    SysadminAuth(admin): SysadminAuth,
+    ctx: RequestContext,
+    Extension(state): Extension<AnkhWebState>,
+    Json(request): Json<CreateDeviceSessionRequest>,
+) -> AdminResult<impl IntoResponse> {
+    let user_id = parse_user_id(request.user_id.as_str())?;
+    let device_name =
+        validate_device_name(request.device_name.as_str()).map_err(AdminError::bad_request)?;
+    let result = create_device_session_inner(&state, user_id, device_name, &request.platform).await;
+    emit_admin_audit(
+        &state,
+        AdminAuditEvent::new(
+            Some(admin.id),
+            "device_session.create",
+            "user",
+            user_id.to_string(),
+            AdminAuditResult::from(result.is_ok()),
+            &ctx,
+        ),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(result?)))
+}
+
+/// Check that the user has no password and is active, then create its
+/// device session.
+async fn create_device_session_inner(
+    state: &AnkhWebState,
+    user_id: UserId,
+    device_name: &str,
+    platform: &DevicePlatform,
+) -> AdminResult<CreateDeviceSessionResponse> {
+    let mut db = state
+        .db_pool()
+        .get()
+        .await
+        .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
+    let locked = db
+        .password_locked(user_id)
+        .await
+        .map_err(|error| match error {
+            DbError::UserMissing(_) => AdminError::not_found("user not found"),
+            _ => AdminError::internal(format!("get user error: {error}")),
+        })?;
+    if !locked {
+        return Err(AdminError::conflict(
+            "device sessions can be issued only for an account without a password, \
+             made with `users create`",
+        ));
+    }
+    let account = db
+        .account_state(UserRef::Id(user_id))
+        .await
+        .map_err(|error| match error {
+            DbError::UserMissing(_) => AdminError::not_found("user not found"),
+            _ => AdminError::internal(format!("account state error: {error}")),
+        })?;
+    if let Some(inactive) = account.inactive_state() {
+        return Err(AdminError::conflict(format!(
+            "account is {}",
+            inactive.as_str()
+        )));
+    }
+    let created = db
+        .create_device_session_with_limit(
+            user_id,
+            device_name,
+            platform,
+            DEVICE_SESSION_TTL,
+            state.config().device_auth.session_limit,
+        )
+        .await
+        .map_err(|error| match error {
+            DbError::DeviceSessionLimitReached(_) => {
+                AdminError::conflict("device session limit reached")
+            }
+            _ => AdminError::internal(format!("create device session error: {error}")),
+        })?;
+    Ok(CreateDeviceSessionResponse {
+        id: created.session.id.to_string(),
+        token: created.token,
+        expires_at: created.session.expires_at,
+    })
 }
 
 /// Revoke an active device session.

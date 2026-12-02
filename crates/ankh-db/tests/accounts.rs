@@ -9,7 +9,7 @@ mod tests {
     use ankh_constants::DEVICE_SESSION_TTL;
     use ankh_db::{
         AccountError, AccountEvent, AccountState, AccountTransitionError, AnkhDb, AnkhDbPool,
-        DevicePlatform, Error, Result as DbResult, Standing, UserId, UserRef,
+        DevicePlatform, Error, LOCKED_PASSWORD_HASH, Result as DbResult, Standing, UserId, UserRef,
         test_support::with_fresh_db,
     };
     use chrono::{DateTime, TimeZone, Utc};
@@ -350,6 +350,69 @@ mod tests {
                     .is_err(),
                 "the constraint refuses an active state without a verification time"
             );
+            Ok(())
+        }))
+    }
+
+    /// Proves a user without a password stores the locked hash, refuses each
+    /// password sign-in as invalid credentials, and gets a password from a
+    /// reset; creation keeps the checks of `add_user`.
+    #[test]
+    fn user_without_password_is_locked() -> DbResult<()> {
+        block_on(with_fresh_db(no_seed, |fresh| async move {
+            let mut db = fresh.get().await?;
+            let email = "tester@example.com";
+            db.add_user_without_password("tester", email).await?;
+            let tester = db.get_user_by_email(email).await?;
+            assert_eq!(tester.username, "tester");
+            assert_eq!(tester.state, AccountState::Standing(Standing::Unverified));
+            let stored: String = db
+                .client()
+                .query_one(
+                    "SELECT password_hash FROM users WHERE email = $1",
+                    &[&email],
+                )
+                .await?
+                .get(0);
+            assert_eq!(stored, LOCKED_PASSWORD_HASH);
+            assert!(db.password_locked(tester.id).await?);
+
+            for password in ["", LOCKED_PASSWORD_HASH, PASSWORD] {
+                assert!(matches!(
+                    db.signin(email, password, LONG_TTL).await,
+                    Err(Error::InvalidCredentials)
+                ));
+                assert!(matches!(
+                    db.verify_credentials("tester", password).await,
+                    Err(Error::InvalidCredentials)
+                ));
+            }
+
+            let alice = add_user(&mut db, "alice", "alice@example.com").await?;
+            assert!(!db.password_locked(alice).await?);
+            assert!(matches!(
+                db.password_locked(UserId(uuid::Uuid::nil())).await,
+                Err(Error::UserMissing(_))
+            ));
+
+            assert!(matches!(
+                db.add_user_without_password("other", email).await,
+                Err(Error::UserExists(_))
+            ));
+            assert!(matches!(
+                db.add_user_without_password("tester", "other@example.com")
+                    .await,
+                Err(Error::NamespaceExists(_))
+            ));
+            assert!(matches!(
+                db.add_user_without_password("-bad name-", "bad@example.com")
+                    .await,
+                Err(Error::InvalidNamespaceName(_))
+            ));
+
+            db.set_password(email, PASSWORD).await?;
+            assert!(!db.password_locked(tester.id).await?);
+            db.signin(email, PASSWORD, LONG_TTL).await?;
             Ok(())
         }))
     }

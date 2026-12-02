@@ -6,8 +6,8 @@ use ankh_constants::USER_INVITE_TTL;
 use ankh_db::{AccountError, AccountEvent, Error as DbError, TokenKind, UserId, UserRef};
 use ankh_mail::template;
 use ankh_types::admin::{
-    AccountStateResponse, InviteAction, InviteUserRequest, InviteUserResponse, ListUsersResponse,
-    ReleaseUserRequest, ReleaseUserResponse, UserTargetRequest,
+    AccountStateResponse, CreateUserRequest, InviteAction, InviteUserRequest, InviteUserResponse,
+    ListUsersResponse, ReleaseUserRequest, ReleaseUserResponse, UserTargetRequest,
 };
 use axum::{
     Extension, Json,
@@ -123,6 +123,71 @@ pub async fn get_user(
         })?;
 
     Ok((StatusCode::OK, Json(user_detail(user))))
+}
+
+/// Create an active user without a password, and send no mail.
+///
+/// The user cannot sign in with a password. An administrator issues its
+/// device sessions with `POST /admin/v1/device-sessions`, so the account
+/// serves as a test account.
+pub async fn create_user(
+    SysadminAuth(admin): SysadminAuth,
+    ctx: RequestContext,
+    Extension(state): Extension<AnkhWebState>,
+    Json(request): Json<CreateUserRequest>,
+) -> AdminResult<impl IntoResponse> {
+    let email = normalize_email(request.email.as_str());
+    validate_email(email.as_str()).map_err(AdminError::bad_request)?;
+
+    let result = create_user_inner(&state, email.as_str(), request.username.as_str()).await;
+    emit_admin_audit(
+        &state,
+        AdminAuditEvent::new(
+            Some(admin.id),
+            "user.create",
+            "user",
+            email.as_str(),
+            AdminAuditResult::from(result.is_ok()),
+            &ctx,
+        ),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(user_detail(result?))))
+}
+
+/// Add a user without a password, and bring the account to `active`.
+async fn create_user_inner(
+    state: &AnkhWebState,
+    email: &str,
+    username: &str,
+) -> AdminResult<ankh_db::UserDetail> {
+    let mut db = state
+        .db_pool()
+        .get()
+        .await
+        .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
+    db.add_user_without_password(username, email)
+        .await
+        .map_err(|error| match error {
+            DbError::UserExists(_) => AdminError::conflict("user already exists"),
+            DbError::NamespaceExists(_) => AdminError::conflict("username already taken"),
+            DbError::InvalidNamespaceName(message) => AdminError::bad_request(message),
+            _ => AdminError::internal(format!("create user error: {error}")),
+        })?;
+    let user = UserRef::Email(email);
+    let change = db
+        .apply_account_event(user, AccountEvent::Verify { at: Utc::now() })
+        .await
+        .map_err(account_error)?;
+    if change.after.is_waitlisted() {
+        db.apply_account_event(user, AccountEvent::Release)
+            .await
+            .map_err(account_error)?;
+    }
+    db.get_user_by_email(email)
+        .await
+        .map_err(|error| AdminError::internal(format!("get user error: {error}")))
 }
 
 /// Hard delete a user and revoke their identity sessions.

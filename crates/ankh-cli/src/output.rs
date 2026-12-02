@@ -5,11 +5,12 @@
 use std::slice::from_ref;
 
 use ankh_types::admin::{
-    AccountStateResponse, CreateOrgInviteResponse, DeviceSessionSummary, InviteAction,
-    InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
-    ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse, OrgDetail,
-    OrgInvite, OrgMember, OrgSummary, ReleaseUserResponse, SessionSummary, SettingsResponse,
-    SysadminSummary, UserDetail, UserSummary,
+    AccountStateResponse, CreateDeviceSessionResponse, CreateOrgInviteResponse,
+    DeviceSessionSummary, InviteAction, InviteUserResponse, ListDeviceSessionsResponse,
+    ListMembersResponse, ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse,
+    ListSysadminsResponse, ListUsersResponse, OrgDetail, OrgInvite, OrgMember, OrgSummary,
+    ReleaseUserResponse, SessionSummary, SettingsResponse, SysadminSummary, UserDetail,
+    UserSummary,
 };
 use chrono::{DateTime, Utc};
 use comfy_table::{Cell, Table};
@@ -142,6 +143,7 @@ impl RenderTable for UserDetail {
         KvTable::new()
             .row("ID", &self.id)
             .row("Username", &self.username)
+            .row("Namespace ID", &self.namespace_id)
             .row("Email", &self.email)
             .row("Created", fmt_ts_long(self.created_at))
             .row("Verified", fmt_ts_opt_long(self.verified_at))
@@ -215,6 +217,16 @@ impl RenderTable for Vec<DeviceSessionSummary> {
 impl RenderTable for ListDeviceSessionsResponse {
     fn table(&self) -> Table {
         self.sessions.table()
+    }
+}
+
+impl RenderTable for CreateDeviceSessionResponse {
+    fn table(&self) -> Table {
+        KvTable::new()
+            .row("ID", &self.id)
+            .row("Token", &self.token)
+            .row("Expires", fmt_ts_long(self.expires_at))
+            .into_table()
     }
 }
 
@@ -448,7 +460,10 @@ mod tests {
 
     use ankh_types::{
         AccountStateKind,
-        admin::{ListOrgInvitesResponse, ListUsersResponse, OrgInvite, UserDetail, UserSummary},
+        admin::{
+            CreateDeviceSessionResponse, ListOrgInvitesResponse, ListUsersResponse, OrgInvite,
+            UserDetail, UserSummary,
+        },
     };
     use chrono::{DateTime, TimeZone, Utc};
 
@@ -505,6 +520,7 @@ mod tests {
         let detail = UserDetail {
             id: "user-id".to_owned(),
             username: "bob".to_owned(),
+            namespace_id: "namespace-id".to_owned(),
             email: "bob@example.com".to_owned(),
             created_at: at(0),
             verified_at: Some(at(1)),
@@ -516,11 +532,32 @@ mod tests {
         let table = detail.render_to_string(Format::Table);
         assert!(table.contains("State"));
         assert!(table.contains("suspended"));
+        assert!(table.contains("Namespace ID"));
+        assert!(table.contains("namespace-id"));
         assert!(table.contains("2026-01-02 03:02:00"));
 
         let json = detail.render_to_string(Format::Json);
         assert!(json.contains(r#""state": "suspended""#));
         assert!(json.contains(r#""suspended_at": "2026-01-02T03:02:00Z""#));
+    }
+
+    /// Proves an issued device session shows its token in both formats.
+    #[test]
+    fn issued_device_session_shows_token() {
+        let response = CreateDeviceSessionResponse {
+            id: "session-id".to_owned(),
+            token: "secret-token".to_owned(),
+            expires_at: at(3),
+        };
+
+        let table = response.render_to_string(Format::Table);
+        assert!(table.contains("session-id"));
+        assert!(table.contains("secret-token"));
+
+        let json = response.render_to_string(Format::Json);
+        let parsed: CreateDeviceSessionResponse =
+            serde_json::from_str(&json).expect("issued session JSON parses");
+        assert_eq!(parsed, response);
     }
 
     /// Proves paginated list responses render tables of items in table mode and

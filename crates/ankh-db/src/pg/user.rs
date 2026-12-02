@@ -7,8 +7,8 @@ use tokio_postgres::Row;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
-    AccountError, AccountEvent, AnkhDb, Error, NamespaceId, NamespaceKind, Result, UserDetail,
-    UserId, UserSummary, make_cursor,
+    AccountError, AccountEvent, AnkhDb, Error, LOCKED_PASSWORD_HASH, NamespaceId, NamespaceKind,
+    Result, UserDetail, UserId, UserSummary, make_cursor,
     pg::account::{self, UserRef, account_from_row},
 };
 
@@ -55,14 +55,30 @@ fn user_summary_from_row(row: &Row) -> Result<UserSummary> {
 /// Creates a namespace for the user atomically. The username must be valid
 /// according to namespace naming rules.
 pub async fn add_user(db: &mut AnkhDb, username: &str, email: &str, password: &str) -> Result<()> {
-    // Validate namespace name
+    let password_hash = db.hash_password(password)?;
+    insert_user(db, username, email, password_hash.as_str()).await
+}
+
+/// Adds a new user without a password, with [`LOCKED_PASSWORD_HASH`].
+///
+/// Creates a namespace for the user atomically, as [`add_user`] does.
+pub async fn add_user_without_password(db: &mut AnkhDb, username: &str, email: &str) -> Result<()> {
+    insert_user(db, username, email, LOCKED_PASSWORD_HASH).await
+}
+
+/// Inserts a user with a stored password hash, and its namespace, in one
+/// transaction.
+async fn insert_user(
+    db: &mut AnkhDb,
+    username: &str,
+    email: &str,
+    password_hash: &str,
+) -> Result<()> {
     if let Err(msg) = db.validate_namespace_name(username) {
         return Err(Error::InvalidNamespaceName(msg));
     }
 
     let normalized = normalize_name(username);
-
-    let password_hash = db.hash_password(password)?;
     let kind = NamespaceKind::User.as_str();
 
     let tx = db.client.transaction().await?;
@@ -98,6 +114,20 @@ pub async fn add_user(db: &mut AnkhDb, username: &str, email: &str, password: &s
     tx.commit().await?;
 
     Ok(())
+}
+
+/// Return whether a user has no password: its stored hash is
+/// [`LOCKED_PASSWORD_HASH`].
+pub async fn password_locked(db: &AnkhDb, id: UserId) -> Result<bool> {
+    let row = db
+        .client
+        .query_opt(
+            "SELECT password_hash = $2 FROM users WHERE id = $1",
+            &[&id.0, &LOCKED_PASSWORD_HASH],
+        )
+        .await?;
+    let row = row.ok_or_else(|| Error::UserMissing(id.to_string()))?;
+    Ok(row.get(0))
 }
 
 /// Gets a user by their username (namespace name).
@@ -166,6 +196,8 @@ pub async fn delete_user(db: &mut AnkhDb, email: &str) -> Result<()> {
 }
 
 /// Updates the stored password hash for an existing user.
+///
+/// A user without a password gets one, and then signs in with it.
 pub async fn set_password(db: &AnkhDb, email: &str, password: &str) -> Result<()> {
     let password_hash = db.hash_password(password)?;
     let updated = db

@@ -1,13 +1,18 @@
 //! Shared CLI command definitions and execution helpers for Ankh admin APIs.
 
 use std::{
+    env::consts::OS,
     ops::Deref,
     path::{Path, PathBuf},
 };
 
-use ankh_types::admin::{
-    AddMemberRequest, CreateOrgInviteRequest, CreateOrgRequest, ReleaseUserRequest, SetRoleRequest,
-    TransferOwnershipRequest, UpdateOrgRequest, UserTargetRequest,
+use ankh_types::{
+    DevicePlatform,
+    admin::{
+        AddMemberRequest, CreateDeviceSessionRequest, CreateOrgInviteRequest, CreateOrgRequest,
+        CreateUserRequest, ReleaseUserRequest, SetRoleRequest, TransferOwnershipRequest,
+        UpdateOrgRequest, UserTargetRequest,
+    },
 };
 use clap::{Args, Subcommand};
 
@@ -257,6 +262,18 @@ pub enum UsersCommand {
         /// User ID.
         id: String,
     },
+    /// Create an active test user without a password, and send no mail.
+    ///
+    /// The user cannot sign in with a password. Issue its device sessions
+    /// with `device-sessions create`.
+    Create {
+        /// User email.
+        #[arg(long)]
+        email: String,
+        /// Username, which also names the personal namespace.
+        #[arg(long)]
+        username: String,
+    },
     /// Delete a user.
     Remove {
         /// User ID.
@@ -328,6 +345,21 @@ pub enum DeviceSessionsCommand {
     Revoke {
         /// Device session ID.
         id: String,
+    },
+    /// Issue a device session to a test user, and print its bearer token.
+    ///
+    /// Only a user made with `users create`, which has no password, can get
+    /// one.
+    Create {
+        /// User ID.
+        user_id: String,
+        /// Device name.
+        #[arg(long)]
+        name: String,
+        /// Device platform (macos, windows, linux, web, or another name).
+        /// Defaults to the platform of this host.
+        #[arg(long)]
+        platform: Option<String>,
     },
 }
 
@@ -531,6 +563,14 @@ async fn run_users(runtime: &CommonRuntime, command: UsersCommand) -> Result<()>
             cmd_users_list(runtime, list.limit, list.cursor, email).await
         }
         UsersCommand::Get { id } => cmd_users_get(runtime, &id).await,
+        UsersCommand::Create { email, username } => {
+            let client = get_client(runtime)?;
+            let response = client
+                .create_user(&CreateUserRequest { email, username })
+                .await?;
+            response.render(runtime.format);
+            Ok(())
+        }
         UsersCommand::Remove { id, yes } => cmd_users_remove(runtime, &id, yes).await,
         UsersCommand::Release { target } => cmd_users_release(runtime, &target).await,
         UsersCommand::Invite { email } => cmd_users_invite(runtime, &email).await,
@@ -573,6 +613,23 @@ async fn run_device_sessions(
             status,
         } => cmd_device_sessions_list(runtime, list.limit, list.cursor, user_id, status).await,
         DeviceSessionsCommand::Revoke { id } => cmd_device_sessions_revoke(runtime, &id).await,
+        DeviceSessionsCommand::Create {
+            user_id,
+            name,
+            platform,
+        } => {
+            let client = get_client(runtime)?;
+            let platform = DevicePlatform::parse_db(platform.as_deref().unwrap_or(OS));
+            let response = client
+                .create_device_session(&CreateDeviceSessionRequest {
+                    user_id,
+                    device_name: name,
+                    platform,
+                })
+                .await?;
+            response.render(runtime.format);
+            Ok(())
+        }
     }
 }
 

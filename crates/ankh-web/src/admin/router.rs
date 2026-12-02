@@ -13,7 +13,10 @@ pub fn admin_router() -> Router {
         .route("/admin/v1/auth/login", post(auth::login))
         .route("/admin/v1/sysadmins", get(sysadmins::list_sysadmins))
         .route("/admin/v1/sysadmins/me", get(sysadmins::whoami))
-        .route("/admin/v1/users", get(users::list_users))
+        .route(
+            "/admin/v1/users",
+            get(users::list_users).post(users::create_user),
+        )
         .route("/admin/v1/users/release", post(users::release_user))
         .route("/admin/v1/users/invite", post(users::invite_user))
         .route("/admin/v1/users/suspend", post(users::suspend_user))
@@ -29,7 +32,7 @@ pub fn admin_router() -> Router {
         )
         .route(
             "/admin/v1/device-sessions",
-            get(device_sessions::list_device_sessions),
+            get(device_sessions::list_device_sessions).post(device_sessions::create_device_session),
         )
         .route(
             "/admin/v1/device-sessions/{id}/revoke",

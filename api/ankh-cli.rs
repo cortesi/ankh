@@ -16,8 +16,9 @@ use std::{
 };
 
 use ankh_types::admin::{
-    AccountStateResponse, AddMemberRequest, CreateOrgInviteRequest, CreateOrgInviteResponse,
-    CreateOrgRequest, InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse,
+    AccountStateResponse, AddMemberRequest, CreateDeviceSessionRequest,
+    CreateDeviceSessionResponse, CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest,
+    CreateUserRequest, InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse,
     ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse,
     ListUsersResponse, LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse,
     SetRoleRequest, SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail,
@@ -55,6 +56,12 @@ impl AdminClient {
     /// DELETE /admin/v1/orgs/:org_id/invites/:invite_id
     pub async fn cancel_org_invite(&self, org_id: &str, invite_id: &str) -> crate::Result<()>;
 
+    /// POST /admin/v1/device-sessions
+    pub async fn create_device_session(
+        &self,
+        request: &CreateDeviceSessionRequest,
+    ) -> crate::Result<CreateDeviceSessionResponse>;
+
     /// POST /admin/v1/orgs
     pub async fn create_org(&self, request: &CreateOrgRequest) -> crate::Result<OrgDetail>;
 
@@ -64,6 +71,9 @@ impl AdminClient {
         id: &str,
         request: &CreateOrgInviteRequest,
     ) -> crate::Result<CreateOrgInviteResponse>;
+
+    /// POST /admin/v1/users
+    pub async fn create_user(&self, request: &CreateUserRequest) -> crate::Result<UserDetail>;
 
     /// DELETE /admin/v1/orgs/:id
     pub async fn delete_org(&self, id: &str) -> crate::Result<()>;
@@ -338,6 +348,21 @@ pub enum DeviceSessionsCommand {
     Revoke {
         /// Device session ID.
         id: String,
+    },
+    /// Issue a device session to a test user, and print its bearer token.
+    ///
+    /// Only a user made with `users create`, which has no password, can get
+    /// one.
+    Create {
+        /// User ID.
+        user_id: String,
+        /// Device name.
+        #[arg(long)]
+        name: String,
+        /// Device platform (macos, windows, linux, web, or another name).
+        /// Defaults to the platform of this host.
+        #[arg(long)]
+        platform: Option<String>,
     },
 }
 
@@ -816,6 +841,18 @@ pub enum UsersCommand {
     Get {
         /// User ID.
         id: String,
+    },
+    /// Create an active test user without a password, and send no mail.
+    ///
+    /// The user cannot sign in with a password. Issue its device sessions
+    /// with `device-sessions create`.
+    Create {
+        /// User email.
+        #[arg(long)]
+        email: String,
+        /// Username, which also names the personal namespace.
+        #[arg(long)]
+        username: String,
     },
     /// Delete a user.
     Remove {

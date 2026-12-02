@@ -187,6 +187,32 @@ Account rules of the sign-in paths:
   suspension comes first, then the waitlist, then verification.
 - `DeviceBearerSession` refuses a session of a suspended user with 401.
 
+## Test Accounts
+
+An operator makes a test account and its device sessions through the admin
+API, and never sets or types a password:
+
+- `POST /admin/v1/users` (`users create --email EMAIL --username NAME`)
+  calls `AnkhDb::add_user_without_password`, applies `Verify`, and applies
+  `Release` when the account is waitlisted, so the account is `active` with
+  the waitlist on or off. It sends no mail, answers 201 with the admin
+  `UserDetail`, and audits `user.create`. A taken email or username is 409.
+- The account stores `ankh_db::LOCKED_PASSWORD_HASH` (`"!"`). No password
+  verifies against it, so each password sign-in is 401.
+  `AnkhDb::password_locked` reports it. A password reset gives the account a
+  password, and it then stops being a test account.
+- `POST /admin/v1/device-sessions`
+  (`device-sessions create USER_ID --name DEVICE_NAME [--platform PLATFORM]`)
+  issues a device session with `DEVICE_SESSION_TTL` and the configured
+  session limit, and answers 201 with its ID, token, and expiry. It refuses
+  with 409 an account that has a password, so an administrator cannot act as
+  a real user, and an account that is not active. It audits
+  `device_session.create`. The command line defaults the platform to that of
+  its host.
+
+The admin `UserDetail` reports `namespace_id`, the personal namespace of the
+user, and `users get` shows it.
+
 ## Device Password Login
 
 `POST /api/v1/device/login` takes
@@ -283,6 +309,7 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `GET /admin/v1/sysadmins`
 - `GET /admin/v1/sysadmins/me`
 - `GET /admin/v1/users`
+- `POST /admin/v1/users`
 - `GET /admin/v1/users/{id}`
 - `DELETE /admin/v1/users/{id}`
 - `POST /admin/v1/users/release`
@@ -292,6 +319,7 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `GET /admin/v1/sessions`
 - `POST /admin/v1/sessions/{id}/revoke`
 - `GET /admin/v1/device-sessions`
+- `POST /admin/v1/device-sessions`
 - `POST /admin/v1/device-sessions/{id}/revoke`
 - `GET /admin/v1/settings`
 - `POST /admin/v1/settings/waitlist`
@@ -317,9 +345,9 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 top-level variants beside product command groups:
 
 - auth
-- users, with `suspend` and `reinstate`
+- users, with `create`, `suspend`, and `reinstate`
 - web sessions
-- device sessions
+- device sessions, with `create`
 - sysadmins
 - settings
 - orgs

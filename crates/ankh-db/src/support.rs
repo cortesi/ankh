@@ -11,6 +11,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
 
+/// Stored password hash of an account without a password.
+///
+/// An administrator creates such an account. It cannot sign in with a
+/// password, because no password verifies against this value, and an
+/// administrator issues its device sessions. Like a locked account in
+/// `/etc/shadow`, the value is not a PHC string.
+pub const LOCKED_PASSWORD_HASH: &str = "!";
+
 /// Parsed pagination cursor for list queries.
 pub struct ParsedCursor {
     /// Timestamp component of the cursor.
@@ -80,8 +88,12 @@ impl PasswordHashing {
 /// Verify a password against a stored PHC hash string.
 ///
 /// The cost parameters come from the stored hash, so credentials hashed with
-/// older parameters keep verifying.
+/// older parameters keep verifying. No password verifies against
+/// [`LOCKED_PASSWORD_HASH`].
 pub fn verify_password(password: &str, stored_hash: &str) -> Result<()> {
+    if stored_hash == LOCKED_PASSWORD_HASH {
+        return Err(Error::InvalidCredentials);
+    }
     match Argon2::default().verify_password(password.as_bytes(), stored_hash) {
         Ok(()) => Ok(()),
         Err(password_hash::Error::PasswordInvalid) => Err(Error::InvalidCredentials),
@@ -121,7 +133,10 @@ pub fn hash_secret(secret: &str) -> String {
 mod tests {
     //! Tests for shared database support helpers.
 
-    use super::{ParsedCursor, PasswordHashing, hash_secret, make_cursor, verify_password};
+    use super::{
+        LOCKED_PASSWORD_HASH, ParsedCursor, PasswordHashing, hash_secret, make_cursor,
+        verify_password,
+    };
     use crate::Error;
 
     /// A production-parameter hash written by argon2 0.5, as stored before the
@@ -161,6 +176,18 @@ mod tests {
             verify_password("any", "not-a-phc-string"),
             Err(Error::PasswordHash(_))
         ));
+    }
+
+    /// Proves no password verifies against the locked hash, and the refusal
+    /// is a credential error, not a hashing error.
+    #[test]
+    fn locked_hash_refuses_every_password() {
+        for password in ["", "!", "any"] {
+            assert!(matches!(
+                verify_password(password, LOCKED_PASSWORD_HASH),
+                Err(Error::InvalidCredentials)
+            ));
+        }
     }
 
     /// Proves secret hashing is deterministic and hex encoded.

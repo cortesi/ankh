@@ -38,7 +38,7 @@ pub use pool::{
     create_pg_pool_with_max_size_and_config,
 };
 pub use schema::{ANKH_SCHEMA_VERSION, schema_sql};
-pub use support::{ParsedCursor, PasswordHashing, hash_secret, make_cursor};
+pub use support::{LOCKED_PASSWORD_HASH, ParsedCursor, PasswordHashing, hash_secret, make_cursor};
 pub(crate) use support::{fill_random, verify_password};
 use tokio_postgres::{Client, Row};
 
@@ -242,6 +242,22 @@ impl AnkhDb {
         pg::user::add_user(self, username, email, password).await
     }
 
+    /// Add a user without a password, with [`LOCKED_PASSWORD_HASH`].
+    ///
+    /// The user cannot sign in with a password. An administrator creates the
+    /// account and issues its device sessions.
+    pub async fn add_user_without_password(&mut self, username: &str, email: &str) -> Result<()> {
+        pg::user::add_user_without_password(self, username, email).await
+    }
+
+    /// Return whether a user has no password, as an account made with
+    /// [`Self::add_user_without_password`] has.
+    ///
+    /// An unknown user is [`Error::UserMissing`].
+    pub async fn password_locked(&self, user_id: UserId) -> Result<bool> {
+        pg::user::password_locked(self, user_id).await
+    }
+
     /// Get a user by username.
     pub async fn get_user_by_name(&self, username: &str) -> Result<UserDetail> {
         pg::user::get_user_by_name(self, username).await
@@ -257,7 +273,7 @@ impl AnkhDb {
         pg::user::delete_user(self, email).await
     }
 
-    /// Set a user's password.
+    /// Set a user's password. A user without a password gets one.
     pub async fn set_password(&self, email: &str, password: &str) -> Result<()> {
         pg::user::set_password(self, email, password).await
     }

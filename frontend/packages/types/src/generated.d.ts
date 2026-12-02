@@ -484,6 +484,10 @@ export type UserDetail = {
    */
   username: string;
   /**
+   * ID of the personal namespace of the user, which the username names.
+   */
+  namespace_id: string;
+  /**
    * User email address.
    */
   email: string;

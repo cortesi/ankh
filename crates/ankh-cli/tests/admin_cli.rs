@@ -5,6 +5,7 @@ mod tests {
     //! DB-backed CLI tests using the in-process Ankh admin router.
 
     use std::{
+        env::consts::OS,
         fs,
         path::{Path, PathBuf},
         process,
@@ -27,7 +28,7 @@ mod tests {
     use ankh_testdata::{ADMIN, ALICE, BOB, seed_identities};
     use ankh_types::{
         AccountStateKind, DevicePlatform,
-        admin::{ListUsersResponse, WhoamiResponse},
+        admin::{CreateDeviceSessionRequest, ListUsersResponse, WhoamiResponse},
     };
     use ankh_web::{
         AnkhWebConfig, AnkhWebState, CookieConfig, MailState, test_support::TestAppHarness,
@@ -762,6 +763,103 @@ mod tests {
             }
             other => panic!("expected invalid response, got {other:?}"),
         }
+    }
+
+    /// Proves `users create` makes an account without a password, and
+    /// `device-sessions create` issues it a valid token, but refuses a
+    /// password account.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cli_creates_a_test_account_and_its_device_session() -> ankh_db::Result<()> {
+        with_fresh_db(seed_identities, |fresh| async move {
+            let server = TestServer::spawn(fresh.pool().clone()).await;
+            let temp = TestTempDir::new("test-account");
+            let config_path = temp.path().join("config.toml");
+            login(&config_path, server.base_url()).await;
+
+            let parsed = HarnessCli::try_parse_from([
+                "harness",
+                "users",
+                "create",
+                "--email",
+                "tester@example.com",
+                "--username",
+                "tester",
+            ])
+            .expect("parse users create");
+            run_saved(&config_path, parsed.command).await;
+            let tester = fresh
+                .get()
+                .await?
+                .get_user_by_email("tester@example.com")
+                .await?;
+            assert!(tester.state.inactive_state().is_none());
+            assert!(fresh.get().await?.password_locked(tester.id).await?);
+
+            let tester_id = tester.id.to_string();
+            let parsed = HarnessCli::try_parse_from([
+                "harness",
+                "device-sessions",
+                "create",
+                tester_id.as_str(),
+                "--name",
+                "Test Rig",
+            ])
+            .expect("parse device-sessions create");
+            run_saved(&config_path, parsed.command).await;
+            let sessions = fresh
+                .get()
+                .await?
+                .list_device_sessions_for_user(tester.id)
+                .await?;
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].device_name, "Test Rig");
+            assert_eq!(sessions[0].platform, DevicePlatform::parse_db(OS));
+
+            let client = saved_client(&config_path, server.base_url());
+            let issued = client
+                .create_device_session(&CreateDeviceSessionRequest {
+                    user_id: tester_id.clone(),
+                    device_name: "Second Rig".to_owned(),
+                    platform: DevicePlatform::Linux,
+                })
+                .await
+                .expect("issue device session");
+            let json = issued.render_to_string(Format::Json);
+            assert!(json.contains(issued.token.as_str()));
+            let session = fresh
+                .get()
+                .await?
+                .validate_device_session(issued.token.as_str())
+                .await?;
+            assert_eq!(session.id.to_string(), issued.id);
+            let detail = client.get_user(&tester_id).await.expect("get tester");
+            assert_eq!(detail.namespace_id, tester.namespace_id.to_string());
+
+            let alice_id = fresh
+                .get()
+                .await?
+                .get_user_by_email(ALICE.email)
+                .await?
+                .id
+                .to_string();
+            let refused = run_common(
+                common_runtime(&config_path, None, Format::Json),
+                CommonCommand::DeviceSessions {
+                    command: DeviceSessionsCommand::Create {
+                        user_id: alice_id,
+                        name: "Rig".to_owned(),
+                        platform: None,
+                    },
+                },
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(Error::Api { status: 409, .. })),
+                "{refused:?}"
+            );
+            Ok(())
+        })
+        .await
     }
 
     /// Seed one device session and return its ID.

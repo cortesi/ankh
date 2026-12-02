@@ -2744,4 +2744,5 @@ mod tests {
     }
 
     mod accounts;
+    mod passwordless;
 }

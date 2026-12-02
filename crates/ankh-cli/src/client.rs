@@ -2,7 +2,8 @@
 
 use ankh_types::admin::{
     AccountStateResponse, AddMemberRequest, AdminLoginRequest as LoginRequest,
-    CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest, InviteUserRequest,
+    CreateDeviceSessionRequest, CreateDeviceSessionResponse, CreateOrgInviteRequest,
+    CreateOrgInviteResponse, CreateOrgRequest, CreateUserRequest, InviteUserRequest,
     InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
     ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse,
     LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse, SetRoleRequest,
@@ -236,6 +237,23 @@ impl AdminClient {
         let req = self
             .request(Method::POST, "/admin/v1/settings/waitlist")
             .json(&WaitlistSettingsRequest { enabled });
+        self.execute(req).await
+    }
+
+    /// POST /admin/v1/users
+    pub async fn create_user(&self, request: &CreateUserRequest) -> Result<UserDetail> {
+        let req = self.request(Method::POST, "/admin/v1/users").json(request);
+        self.execute(req).await
+    }
+
+    /// POST /admin/v1/device-sessions
+    pub async fn create_device_session(
+        &self,
+        request: &CreateDeviceSessionRequest,
+    ) -> Result<CreateDeviceSessionResponse> {
+        let req = self
+            .request(Method::POST, "/admin/v1/device-sessions")
+            .json(request);
         self.execute(req).await
     }
 

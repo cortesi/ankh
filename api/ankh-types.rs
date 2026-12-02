@@ -91,9 +91,9 @@ pub struct CreateDeviceSessionResponse {
     pub expires_at: String,
 }
 
-impl TS for CreateDeviceSessionResponse {
-    type OptionInnerType = CreateDeviceSessionResponse;
-    type WithoutGenerics = CreateDeviceSessionResponse;
+impl TS for crate::CreateDeviceSessionResponse {
+    type OptionInnerType = crate::CreateDeviceSessionResponse;
+    type WithoutGenerics = crate::CreateDeviceSessionResponse;
     const IS_ENUM: bool = false;
 }
 
@@ -752,6 +752,35 @@ pub mod admin {
         const IS_ENUM: bool = false;
     }
 
+    /// Request body for issuing a device session to a user without a password.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct CreateDeviceSessionRequest {
+        /// ID of the user that owns the new session.
+        pub user_id: String,
+        /// Device name for the session.
+        pub device_name: String,
+        /// Platform of the device, as a device sign-in reports it.
+        pub platform: DevicePlatform,
+    }
+
+    /// Response body for an issued device session.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it. The public `CreateDeviceSessionResponse` owns that declaration
+/// name.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct CreateDeviceSessionResponse {
+        /// Session ID.
+        pub id: String,
+        /// Raw bearer token, returned only on creation.
+        pub token: String,
+        /// When the session expires unless it is used.
+        pub expires_at: DateTime<Utc>,
+    }
+
     /// Request body for creating an org invite.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct CreateOrgInviteRequest {
@@ -797,6 +826,22 @@ pub mod admin {
         type OptionInnerType = CreateOrgRequest;
         type WithoutGenerics = CreateOrgRequest;
         const IS_ENUM: bool = false;
+    }
+
+    /// Request body for creating a user without a password.
+///
+/// The account is active at once and cannot sign in with a password. An
+/// administrator issues its device sessions, so it serves as a test account.
+/// The response is the [`UserDetail`] of the new user.
+///
+/// The admin command line uses it, so the TypeScript declaration set does not
+/// include it.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct CreateUserRequest {
+        /// User email address.
+        pub email: String,
+        /// Username, which also names the personal namespace of the user.
+        pub username: String,
     }
 
     /// Device session summary in admin list responses.
@@ -1253,6 +1298,8 @@ pub mod admin {
         pub id: String,
         /// User's unique username.
         pub username: String,
+        /// ID of the personal namespace of the user, which the username names.
+        pub namespace_id: String,
         /// User email address.
         pub email: String,
         /// When the user was created.

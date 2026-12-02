@@ -26,6 +26,14 @@ use uuid::Uuid;
 /// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
 pub const ANKH_SCHEMA_VERSION: i32 = 2;
 
+/// Stored password hash of an account without a password.
+///
+/// An administrator creates such an account. It cannot sign in with a
+/// password, because no password verifies against this value, and an
+/// administrator issues its device sessions. Like a locked account in
+/// `/etc/shadow`, the value is not a PHC string.
+pub const LOCKED_PASSWORD_HASH: &str = "!";
+
 /// Result of one applied account event.
 #[derive(
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
@@ -298,6 +306,16 @@ impl AnkhDb {
         username: &str,
         email: &str,
         password: &str,
+    ) -> crate::Result<()>;
+
+    /// Add a user without a password, with [`LOCKED_PASSWORD_HASH`].
+    ///
+    /// The user cannot sign in with a password. An administrator creates the
+    /// account and issues its device sessions.
+    pub async fn add_user_without_password(
+        &mut self,
+        username: &str,
+        email: &str,
     ) -> crate::Result<()>;
 
     /// Apply one event of the account state machine to a user.
@@ -592,6 +610,12 @@ impl AnkhDb {
     #[must_use]
     pub fn new(client: Object) -> Self;
 
+    /// Return whether a user has no password, as an account made with
+    /// [`Self::add_user_without_password`] has.
+    ///
+    /// An unknown user is [`Error::UserMissing`].
+    pub async fn password_locked(&self, user_id: UserId) -> crate::Result<bool>;
+
     /// Peek an account invite.
     pub async fn peek_invite(&self, token: &str) -> crate::Result<String>;
 
@@ -635,7 +659,7 @@ impl AnkhDb {
         role: OrgRole,
     ) -> crate::Result<()>;
 
-    /// Set a user's password.
+    /// Set a user's password. A user without a password gets one.
     pub async fn set_password(&self, email: &str, password: &str) -> crate::Result<()>;
 
     /// Set the password of a sysadmin by email, and revoke each of its tokens.
