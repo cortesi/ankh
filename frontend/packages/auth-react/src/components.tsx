@@ -134,7 +134,11 @@ export function LoginPage({
   );
 
   if (user) {
-    return <Navigate replace to={destination} />;
+    return isServerPath(destination) ? (
+      <ServerRedirect to={destination} />
+    ) : (
+      <Navigate replace to={destination} />
+    );
   }
 
   return frame({
@@ -160,7 +164,11 @@ export function LoginPage({
             setError(null);
             try {
               await login(email, password);
-              navigate(destination);
+              if (isServerPath(destination)) {
+                window.location.assign(destination);
+              } else {
+                navigate(destination);
+              }
             } catch (caught) {
               setError(asMessage(caught));
             }
@@ -1139,6 +1147,24 @@ function isSafeRelativeRedirect(candidate: string, loginPath: string) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether the server, not the single-page app, answers `path`. A redirect to
+ * such a path, such as the device authorization of a desktop sign-in
+ * (`/api/v1/device/authorize`), needs a full page load: a client route would
+ * show the app's own page instead.
+ */
+function isServerPath(path: string) {
+  return path.startsWith("/api/");
+}
+
+/** Load a server path in place of the current page. */
+function ServerRedirect({ to }: { to: string }) {
+  useEffect(() => {
+    window.location.assign(to);
+  }, [to]);
+  return null;
 }
 
 function resolveSafeRedirect(candidate: unknown, fallback: string, loginPath: string) {

@@ -459,6 +459,58 @@ describe("@ankh/auth-react", () => {
     ).toBe("/app");
   });
 
+  it("loads a server redirect as a full page, after a login and when already signed in", async () => {
+    const assign = vi.fn();
+    const original = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...original, assign },
+    });
+    try {
+      const target = "/api/v1/device/authorize?code_challenge=abc&state=s&redirect_port=4000";
+      const entry = `/login?redirect=${encodeURIComponent(target)}`;
+
+      cleanup();
+      render(
+        <MemoryRouter initialEntries={[entry]}>
+          <AuthProvider api={createMockApi()}>
+            <Routes>
+              <Route element={<LoginPage dashboardPath="/app" />} path="/login" />
+            </Routes>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+      await screen.findByRole("heading", { name: "Sign in" });
+      fireEvent.change(screen.getByLabelText("Email or Username"), {
+        target: { value: "alice@example.com" },
+      });
+      fireEvent.change(screen.getByLabelText("Password"), {
+        target: { value: "password123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(target));
+
+      assign.mockClear();
+      cleanup();
+      render(
+        <MemoryRouter initialEntries={[entry]}>
+          <AuthProvider
+            api={createMockApi({
+              auth: { getCurrentUser: vi.fn(async () => ({ user: USER })) },
+            })}
+          >
+            <Routes>
+              <Route element={<LoginPage dashboardPath="/app" />} path="/login" />
+            </Routes>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(target));
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: original });
+    }
+  });
+
   it("clears cached auth state after resetting a password", async () => {
     const resetPassword = vi.fn(async () => undefined);
     const api = createMockApi({
