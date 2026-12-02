@@ -1,12 +1,21 @@
 //! Postgres connection pooling helpers for Ankh identity data.
 
-use std::str::FromStr;
+use std::{str::FromStr, time::Duration};
 
 use ankh_names::NamePolicy;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::{Config, NoTls};
 
 use crate::{AnkhDb, AnkhDbConfig, Error, Result};
+
+/// How long a caller waits for a free connection before the pool reports an
+/// error. Without it, a caller that holds every connection and asks for one
+/// more waits forever: a request hangs instead of failing.
+const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the pool waits for a new connection to the server, such as one to
+/// an unreachable host, before it reports an error.
+const POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default maximum size for Ankh Postgres pools.
 pub const DEFAULT_PG_POOL_MAX_SIZE: u32 = 16;
@@ -83,6 +92,8 @@ pub fn create_raw_pg_pool_from_config_with_max_size(config: Config, max_size: u3
     let pool = Pool::builder(manager)
         .max_size(max_size as usize)
         .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(POOL_WAIT_TIMEOUT))
+        .create_timeout(Some(POOL_CREATE_TIMEOUT))
         .build()?;
     Ok(pool)
 }
