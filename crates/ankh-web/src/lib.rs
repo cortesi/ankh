@@ -2747,4 +2747,5 @@ mod tests {
 
     mod accounts;
     mod passwordless;
+    mod topics;
 }
