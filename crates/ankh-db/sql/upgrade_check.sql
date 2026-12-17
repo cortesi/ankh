@@ -10,6 +10,22 @@ SELECT pg_temp.expect_rows('invites','SELECT o.*,i.id FROM old_invites o LEFT JO
 DO $$
 BEGIN
     IF to_regclass('namespace_policy') IS NOT NULL THEN
+        IF EXISTS (SELECT FROM schema_migrations WHERE component='restless' AND version=28) THEN
+            PERFORM pg_temp.expect_rows('ingress_revisions','TABLE bumped_revisions');
+            PERFORM pg_temp.expect_rows('ingress_grants', $q$
+                SELECT g.*,1 AS terms_revision,
+                    CASE g.tier WHEN 'pro' THEN 4950000 WHEN 'trial' THEN 100000 END AS units,
+                    CASE g.tier WHEN 'pro' THEN 5 WHEN 'trial' THEN 1 END AS slots,
+                    CASE g.tier WHEN 'pro' THEN 9000 WHEN 'trial' THEN 10000 END AS share_bps,
+                    CASE g.tier WHEN 'pro' THEN 31 WHEN 'trial' THEN 14 END AS max_days,
+                    CASE g.tier WHEN 'pro' THEN 540000 WHEN 'trial' THEN 0 END AS pixel_units,
+                    p.id AS predecessor_id
+                FROM old_ingress_grants g LEFT JOIN old_ingress_grants p
+                    ON g.tier='pro' AND p.tier='trial' AND p.namespace_id=g.namespace_id
+                    AND p.ends_at=g.starts_at
+            $q$);
+        END IF;
+        DROP TABLE old_ingress_grants,bumped_revisions;
         -- The only user with personal devices owns one organization. Both
         -- destinations must receive the same complete set, once each.
         IF (SELECT count(*) FROM edge_outbox) <> 2 OR (SELECT count(*) FROM worker_jobs) <> 2

@@ -50,6 +50,10 @@ CREATE TEMP TABLE reset_grants AS
 DO $$
 BEGIN
     IF to_regclass('signup_notes') IS NOT NULL THEN
+        CREATE TEMP TABLE old_ingress_grants AS TABLE ingress_grants;
+        CREATE TEMP TABLE bumped_revisions AS
+            SELECT n.id AS namespace_id,coalesce(r.revision,0)+1 AS revision
+            FROM namespaces n LEFT JOIN ingress_revisions r ON r.namespace_id=n.id;
         PERFORM pg_temp.expect_rows('namespace_policy',
             'SELECT id AS namespace_id,tier,limits_override,gen FROM namespaces');
         PERFORM pg_temp.expect_rows('signup_answers',
