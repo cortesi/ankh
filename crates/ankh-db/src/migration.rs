@@ -306,10 +306,84 @@ pub async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> Result
          GRANT UPDATE (total) ON email_deleted_counts TO {app};"
     ))
     .await?;
+    let restricted: bool = tx
+        .query_one(include_str!("../sql/verify_email_privileges.sql"), &[&role])
+        .await?
+        .get(0);
+    if !restricted {
+        return Err(Error::Migration(
+            "unexpected runtime email privileges".into(),
+        ));
+    }
     Ok(())
 }
 
 /// Quote one PostgreSQL identifier.
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Standalone installations share the conversion with both products.
+
+    use tokio::runtime::Builder;
+
+    use super::{TopicSeed, finish_identity, migrate_standalone};
+    use crate::{Result, schema_sql, test_support::with_fresh_db};
+
+    /// A product without any optional topics must not acquire one on retry.
+    #[test]
+    fn standalone_topics_are_seeded_only_at_installation() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().expect("runtime").block_on(
+            with_fresh_db(|_| async { Ok(()) }, |fresh| async move {
+                let mut db = fresh.get().await?;
+                let client = db.client_mut();
+                client.batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public").await?;
+                let topics = [TopicSeed {
+                    key: "demo-news",
+                    label: "Demo news",
+                    retired: false,
+                    default: false,
+                }];
+                for seed in [&topics[..0], &topics[..]] {
+                    let tx = client.transaction().await?;
+                    migrate_standalone(&tx, seed).await?;
+                    finish_identity(&tx).await?;
+                    tx.commit().await?;
+                }
+                assert_eq!(client.query_one("SELECT key FROM email_topics", &[]).await?.get::<_,String>(0), "users");
+                let (identity, _) = schema_sql().split_once("-- Catalog installation.").expect("identity DDL");
+                client.batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public").await?;
+                client.batch_execute(identity).await?;
+                client.batch_execute(include_str!("../sql/email_v3.sql")).await?;
+                client.batch_execute(
+                    "INSERT INTO ankh_schema_version VALUES(3);
+                     INSERT INTO ankh_settings(id) VALUES(1);
+                     INSERT INTO email_dispatch_control(mode,revision,actor_id) VALUES('test',1,gen_random_uuid())"
+                ).await?;
+                let tx = client.transaction().await?;
+                assert!(migrate_standalone(&tx, &topics).await.is_err());
+                tx.rollback().await?;
+                client.batch_execute("UPDATE email_dispatch_control SET mode='off'").await?;
+                let tx = client.transaction().await?;
+                migrate_standalone(&tx, &topics).await?;
+                finish_identity(&tx).await?;
+                tx.commit().await?;
+                client.batch_execute(
+                    "UPDATE email_topics SET label='Custom', retired_at=now() WHERE key='demo-news'"
+                ).await?;
+                let tx = client.transaction().await?;
+                migrate_standalone(&tx, &topics).await?;
+                finish_identity(&tx).await?;
+                tx.commit().await?;
+                let row = client.query_one(
+                    "SELECT label,retired_at IS NOT NULL FROM email_topics WHERE key='demo-news'", &[]
+                ).await?;
+                assert_eq!(row.get::<_,String>(0), "Custom");
+                assert!(row.get::<_,bool>(1));
+                Ok(())
+            })
+        )
+    }
 }
