@@ -7,7 +7,7 @@ use ankh_db::{
 use ankh_types::{EmailTopicPreference, EmailTopicsResponse, UpdateEmailTopicRequest};
 use axum::{
     Extension, Form, Json, Router,
-    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, RawQuery, Request},
     http::{
         StatusCode,
         header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY},
@@ -21,21 +21,44 @@ use crate::{AnkhWebState, ApiError, ApiResult, RequireSession};
 
 /// The unsubscribe endpoints never resolve the browser session.
 pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new().route(
+        "/api/v1/email/unsubscribe/{token}",
+        routing::get(form)
+            .post(unsubscribe)
+            .layer(DefaultBodyLimit::max(8192)),
+    )
+}
+
+/// Mount settings for the single optional key chosen by the product.
+pub fn email_settings_router<S: Clone + Send + Sync + 'static>(key: &str) -> Router<S> {
+    email_settings_router_for_topics(&[key])
+}
+
+/// Keys the product offers through this router, independent of the admin
+/// catalog.
+#[derive(Clone)]
+struct Offered(Vec<String>);
+
+/// Mount settings for explicit product keys. The demo offers two.
+pub fn email_settings_router_for_topics<S: Clone + Send + Sync + 'static>(
+    keys: &[&str],
+) -> Router<S> {
+    let offered = Offered(
+        keys.iter()
+            .filter(|key| **key != "users")
+            .map(|key| (*key).to_owned())
+            .collect(),
+    );
     Router::new()
         .route("/api/v1/me/email-topics", routing::get(list))
         .route("/api/v1/me/email-topics/{key}", routing::put(save))
-        .route(
-            "/api/v1/email/unsubscribe/{token}",
-            routing::get(form)
-                .post(unsubscribe)
-                .layer(DefaultBodyLimit::max(8192)),
-        )
+        .layer(Extension(offered))
 }
 
 /// Map storage errors to non-identifying messages.
 fn refusal(e: &TopicError) -> ApiError {
     match e {
-        TopicError::Missing => ApiError::not_found("Account no longer exists"),
+        TopicError::Missing => ApiError::not_found("Account or topic not found"),
         TopicError::Conflict => ApiError::conflict("Reload email settings and choose again"),
         TopicError::Unverified => ApiError::forbidden("Verify your email to subscribe"),
         TopicError::Database(_) => ApiError::internal("Could not access email settings"),
@@ -51,18 +74,23 @@ async fn connect(state: &AnkhWebState) -> ApiResult<AnkhDb> {
         .map_err(|_| ApiError::service_unavailable("Email settings unavailable"))
 }
 
-/// Return only topics in the current product catalog.
+/// Read the keys configured by the product. Clients cannot change the
+/// selection.
 async fn list(
     Extension(state): Extension<AnkhWebState>,
     RequireSession(session): RequireSession,
+    Extension(offered): Extension<Offered>,
+    RawQuery(query): RawQuery,
 ) -> ApiResult<impl IntoResponse> {
-    let settings: EmailTopicsResponse = topics::preferences(
-        &mut connect(&state).await?,
-        &session.email,
-        &state.config().updates.topics,
-    )
-    .await
-    .map_err(|e| refusal(&e))?;
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Err(ApiError::bad_request(
+            "This form accepts no query parameters",
+        ));
+    }
+    let settings: EmailTopicsResponse =
+        topics::preferences(&connect(&state).await?, &session.email, &offered.0)
+            .await
+            .map_err(|e| refusal(&e))?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(settings)))
 }
 
@@ -70,17 +98,14 @@ async fn list(
 async fn save(
     Extension(state): Extension<AnkhWebState>,
     RequireSession(session): RequireSession,
+    Extension(offered): Extension<Offered>,
     Path(key): Path<String>,
     Json(input): Json<UpdateEmailTopicRequest>,
 ) -> ApiResult<Json<EmailTopicPreference>> {
-    let topic = state
-        .config()
-        .updates
-        .topics
-        .iter()
-        .find(|t| t.key == key)
-        .ok_or_else(|| ApiError::not_found("Unknown email topic"))?;
-    topics::save(&mut connect(&state).await?, &session.email, topic, &input)
+    if !offered.0.contains(&key) {
+        return Err(ApiError::not_found("Unknown email topic"));
+    }
+    topics::save(&mut connect(&state).await?, &session.email, &key, &input)
         .await
         .map(Json)
         .map_err(|e| refusal(&e))

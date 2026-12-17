@@ -1,34 +1,39 @@
-//! Email topics and account preferences.
+//! Product-selected email preferences.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use uuid::Uuid;
 
 use crate::UserId;
 
-/// A purpose for which the application can send optional email.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
-pub struct EmailTopic {
-    /// Stable key within the application.
-    pub key: String,
-    /// Short name of the topic.
-    pub label: String,
-    /// Consent text beside the checkbox.
-    pub description: String,
-    /// Identifies the displayed consent text.
-    pub consent_version: String,
+/// Latest period, including the identity of a closed subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+pub enum EmailMembership {
+    /// This account has never joined the topic.
+    Never,
+    /// The subscription is open.
+    Active {
+        /// Subscription UUID.
+        #[ts(type = "string")]
+        id: Uuid,
+    },
+    /// The last subscription ended.
+    Ended {
+        /// Subscription UUID.
+        #[ts(type = "string")]
+        id: Uuid,
+    },
 }
 
-/// Current choice for one topic.
+/// Current choice for a topic offered by the product.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct EmailTopicPreference {
-    /// The current catalog entry.
-    pub topic: EmailTopic,
-    /// Whether the account subscribes at its current address.
-    pub subscribed: bool,
-    /// Revision of the latest choice, or zero before the first choice.
-    #[ts(type = "number")]
-    pub revision: i64,
-    /// An active subscription still refers to an earlier address.
+    /// Permanent topic key.
+    pub key: String,
+    /// State to return with the next edit.
+    pub membership: EmailMembership,
+    /// An open subscription still refers to an earlier address.
     pub address_mismatch: bool,
 }
 
@@ -41,12 +46,13 @@ pub struct EmailTopicsResponse {
     pub email: String,
     /// Whether the user verified this address.
     pub verified: bool,
-    /// Preferences in catalog order.
+    /// Preferences in key order.
     pub topics: Vec<EmailTopicPreference>,
 }
 
 /// Choice and preconditions from the displayed form.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateEmailTopicRequest {
     /// Account shown when the user made this choice.
     pub user_id: UserId,
@@ -54,9 +60,6 @@ pub struct UpdateEmailTopicRequest {
     pub email: String,
     /// Whether to subscribe.
     pub subscribed: bool,
-    /// Revision shown on the form.
-    #[ts(type = "number")]
-    pub expected_revision: i64,
-    /// Version of the displayed consent text.
-    pub consent_version: String,
+    /// Latest period when the product displayed this choice.
+    pub observed: EmailMembership,
 }

@@ -14,7 +14,9 @@ pub use account::{
     AccountRefusal, AccountStateKind, DeviceLoginAccount, DeviceLoginRequest, DeviceLoginResponse,
     InactiveState,
 };
-pub use email::{EmailTopic, EmailTopicPreference, EmailTopicsResponse, UpdateEmailTopicRequest};
+pub use email::{
+    EmailMembership, EmailTopicPreference, EmailTopicsResponse, UpdateEmailTopicRequest,
+};
 pub use ids::{
     DeviceAuthGrantId, DeviceSessionId, InviteId, NamespaceId, NamespaceKind, OrgId, OrgInviteId,
     OrgRole, SessionId, SysadminId, SysadminTokenId, TokenId, UserId,

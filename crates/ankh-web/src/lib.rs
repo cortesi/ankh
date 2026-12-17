@@ -11,7 +11,7 @@ mod mail;
 mod services;
 mod state;
 mod updates;
-pub use updates::{UpdatesConfig, UpdatesConfigError, trace_request};
+pub use updates::{UpdatesConfig, trace_request};
 /// In-process router and application harness used by tests and the demo server.
 pub mod test_support;
 
@@ -19,7 +19,9 @@ pub use admin::{
     AdminAudit, AdminAuditEvent, AdminAuditResult, AdminError, AdminResult, RequestContext,
     SysadminAuth, admin_router, emit_admin_audit,
 };
-pub use api::{ApiError, ApiResult, router};
+pub use api::{
+    ApiError, ApiResult, email_settings_router, email_settings_router_for_topics, router,
+};
 pub use auth::{AuthSession, DeviceBearerSession, RequireActiveUser, RequireSession, bearer_token};
 pub use hooks::{
     DeviceSessionsRevoked, FakeAuditSink, FakeHookRecorder, NamespaceDeleted,

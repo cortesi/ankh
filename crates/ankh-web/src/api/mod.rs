@@ -4,7 +4,6 @@ mod auth_routes;
 mod device_routes;
 mod org_routes;
 mod topics;
-
 use std::{error::Error, fmt};
 
 use ankh_types::{AccountRefusal, InactiveState};
@@ -15,6 +14,7 @@ use axum::{
     routing,
 };
 use serde::Serialize;
+pub use topics::{email_settings_router, email_settings_router_for_topics};
 
 use crate::errors;
 

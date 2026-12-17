@@ -4,6 +4,7 @@ use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use ankh_names::normalize_name;
 use chrono::Utc;
 use tokio_postgres::Row;
+use uuid::Uuid;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
@@ -82,6 +83,18 @@ async fn insert_user(
     let kind = NamespaceKind::User.as_str();
 
     let tx = db.client.transaction().await?;
+    // Serialize default enrollment with retirement and audience checks.
+    let initial = match db.config.initial_topic.as_deref() {
+        Some(key) => {
+            tx.query_opt(
+                "SELECT key FROM email_topics
+             WHERE key=$1 AND key <> 'users' AND retired_at IS NULL FOR SHARE",
+                &[&key],
+            )
+            .await?
+        }
+        None => None,
+    };
 
     // Create namespace first.
     let namespace_row = tx
@@ -100,15 +113,23 @@ async fn insert_user(
 
     // Create user referencing the namespace.
     let inserted = tx
-        .execute(
+        .query_opt(
             "INSERT INTO users (email, namespace_id, password_hash) VALUES ($1, $2, $3)
-         ON CONFLICT (email) DO NOTHING",
+         ON CONFLICT (email) DO NOTHING RETURNING id",
             &[&email, &namespace_id, &password_hash],
         )
         .await?;
 
-    if inserted == 0 {
-        return Err(Error::UserExists(email.to_owned()));
+    let row = inserted.ok_or_else(|| Error::UserExists(email.to_owned()))?;
+    if let Some(topic) = initial {
+        let user: Uuid = row.get(0);
+        let key: &str = topic.get(0);
+        tx.execute(
+            "INSERT INTO email_subscriptions(user_id,topic,address,started_via)
+             VALUES ($1,$2,$3,'default')",
+            &[&user, &key, &email],
+        )
+        .await?;
     }
 
     tx.commit().await?;

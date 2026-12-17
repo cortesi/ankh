@@ -125,7 +125,7 @@ impl Default for RateLimitConfig {
 /// Shared Ankh web configuration.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnkhWebConfig {
-    /// Optional email topics and dispatch settings.
+    /// Email dispatch settings.
     pub updates: UpdatesConfig,
     /// Cookie behavior.
     pub cookie: CookieConfig,
@@ -173,10 +173,6 @@ impl AnkhWebState {
     /// Build shared web state with explicit config and no-op hooks.
     #[must_use]
     pub fn with_config(db_pool: AnkhDbPool, mail: MailState, config: AnkhWebConfig) -> Self {
-        config
-            .updates
-            .validate()
-            .expect("invalid email topic catalog");
         let rate_limiters = Arc::new(RateLimiters::new(&config.rate_limits));
         Self {
             submissions: Arc::new(Mutex::new(TaskTracker::new())),

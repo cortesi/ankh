@@ -52,6 +52,8 @@ use tokio_postgres::{Client, Row};
 /// Configuration attached to an Ankh database handle.
 #[derive(Clone)]
 pub struct AnkhDbConfig {
+    /// Optional membership to open only when a new account is inserted.
+    pub initial_topic: Option<String>,
     /// Password hashing configuration for newly created credentials.
     pub password_hashing: PasswordHashing,
     /// Namespace validation policy for user and organization names.
@@ -61,6 +63,7 @@ pub struct AnkhDbConfig {
 impl Default for AnkhDbConfig {
     fn default() -> Self {
         Self {
+            initial_topic: None,
             password_hashing: PasswordHashing::production(),
             name_policy: NamePolicy::shared(),
         }
