@@ -3,7 +3,7 @@
 use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
 
-use super::{Error, Settings, check_draft, control, enabled, release};
+use super::{Error, Review, Settings, active_release, check_draft, control, enabled, review};
 
 /// One operator request or one step of an authorized send loop.
 #[derive(Clone, Copy)]
@@ -60,67 +60,27 @@ pub enum Claim {
     },
 }
 
-/// Lock the user before rechecking the exact subscription. A test uses the
-/// operator's current active subscription. Never transfer an old claim.
-pub(super) async fn eligible(
-    tx: &Transaction<'_>,
-    topic: &str,
-    subscription: Option<Uuid>,
-    test_user: Uuid,
-) -> Result<Option<(Uuid, String)>, Error> {
-    let user = tx
-        .query_opt(
-            "SELECT id, email, account_state FROM users WHERE id=CASE WHEN $1::uuid IS
-             NULL THEN $2::uuid
-             ELSE (SELECT user_id FROM email_subscriptions WHERE id=$1) END FOR NO KEY
-             UPDATE",
-            &[&subscription, &test_user],
-        )
-        .await?;
-    let Some(user) = user else { return Ok(None) };
-    let id: Uuid = user.get(0);
-    if user.get::<_, &str>(2) != "active" || (id == test_user) != subscription.is_none() {
-        return Ok(None);
-    }
-    let Some(row) = tx
-        .query_opt(
-            "SELECT id, address FROM email_subscriptions WHERE user_id=$1 AND topic=$2
-             AND ended_at IS NULL
-             AND ($3::uuid IS NULL OR id=$3) FOR NO KEY UPDATE",
-            &[&id, &topic, &subscription],
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let email: String = user.get(1);
-    if email.trim().to_lowercase() != row.get::<_, &str>(1).trim().to_lowercase() {
-        return Ok(None);
-    }
-    Ok(Some((row.get(0), email)))
-}
-
 /// Test replays report the original submission even after the draft closes.
 async fn replay(
     tx: &Transaction<'_>,
     id: Uuid,
     test: Uuid,
-    operator: Uuid,
+    operator: Option<Uuid>,
 ) -> Result<Option<Claim>, Error> {
     let Some(row) = tx
         .query_opt(
-            "SELECT r.release_id, s.user_id, r.id, a.id,
+            "SELECT r.release_id, r.account_id, r.id, a.id,
              CASE WHEN a.outcome='in-flight' AND a.deadline<=clock_timestamp() THEN
              'unknown' ELSE a.outcome END
              FROM email_recipients r JOIN email_attempts a ON a.recipient_id=r.id
-             JOIN email_subscriptions s ON s.id=r.subscription_id WHERE r.test_id=$1",
+             WHERE r.test_id=$1",
             &[&test],
         )
         .await?
     else {
         return Ok(None);
     };
-    if row.get::<_, Uuid>(0) != id || row.get::<_, Uuid>(1) != operator {
+    if row.get::<_, Uuid>(0) != id || Some(row.get::<_, Uuid>(1)) != operator {
         return Err(Error::Conflict);
     }
     Ok(Some(Claim::Replay {
@@ -137,7 +97,8 @@ pub async fn claim(
     id: Uuid,
     request: Request<'_>,
     settings: &Settings,
-    digest: &[u8],
+    digest: Option<&[u8]>,
+    review: Review<'_>,
 ) -> Result<Claim, Error> {
     let tx = db.transaction().await?;
     let (test, key, revision) = match request {
@@ -150,10 +111,15 @@ pub async fn claim(
     {
         return Ok(prior);
     }
-    mode?;
-    let row = release(&tx, id, key).await?;
+    let current_revision = mode?;
+    let row = active_release(&tx, id, key, test.is_none() && review.only_user.is_some()).await?;
     enabled(&row, settings)?;
     let topic: &str = row.get("topic");
+    if (test.is_none() && topic != "users") != digest.is_some()
+        || digest.is_some_and(|d| d.len() != 32)
+    {
+        return Err(Error::Invalid);
+    }
     let ready: bool = tx
         .query_one(
             "SELECT next_claim_at<=clock_timestamp() FROM email_dispatch_control",
@@ -166,15 +132,15 @@ pub async fn claim(
         if !ready {
             return Ok(Claim::Wait);
         }
-        let (subscription, address) = eligible(&tx, topic, None, settings.test_user)
-            .await?
-            .ok_or(Error::Disabled)?;
+        let target =
+            review::test_target(&tx, &row, actor, test, settings.test_user, review).await?;
+        let address = target.address;
         let recipient = tx
             .query_one(
-                "INSERT INTO email_recipients(release_id, topic,
-                 subscription_id, test_id, state)
-                 VALUES($1, $2, $3, $4,'in-flight') RETURNING id",
-                &[&id, &topic, &subscription, &test],
+                "INSERT INTO email_recipients(
+                release_id,topic,account_id,account_address,test_id,state)
+             VALUES($1,$2,$3,$4,$5,'in-flight') RETURNING id",
+                &[&id, &topic, &target.user, &address, &test],
             )
             .await?
             .get(0);
@@ -185,7 +151,7 @@ pub async fn claim(
         }
         let Some(next) = tx
             .query_opt(
-                "SELECT id, subscription_id FROM email_recipients
+                "SELECT id, reason FROM email_recipients
                  WHERE release_id=$1 AND test_id IS NULL AND state='pending'
                  ORDER BY id LIMIT 1",
                 &[&id],
@@ -198,8 +164,12 @@ pub async fn claim(
             return Ok(Claim::Wait);
         }
         let recipient: Uuid = next.get(0);
-        let current = eligible(&tx, topic, Some(next.get(1)), settings.test_user).await?;
-        let Some((_, address)) = current else {
+        let marker = review::marker(actor, current_revision, review);
+        if next.get::<_, Option<&str>>(1) != Some(marker.as_str()) {
+            return Err(Error::Conflict);
+        }
+        let current = review::eligible(&tx, &row, recipient, review.only_user).await?;
+        let Some(address) = current else {
             tx.execute(
                 "UPDATE email_recipients SET state='skipped', reason='ineligible'
                  WHERE id=$1 AND state='pending'",
@@ -253,7 +223,7 @@ async fn reserve(
     actor: Uuid,
     recipient: Uuid,
     number: i32,
-    digest: &[u8],
+    digest: Option<&[u8]>,
     settings: &Settings,
 ) -> Result<Uuid, Error> {
     tx.execute(

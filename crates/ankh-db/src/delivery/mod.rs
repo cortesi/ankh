@@ -2,9 +2,9 @@
 //!
 //! Control serializes rate reservations and mode changes. Release locks
 //! serialize transitions from draft to confirmed or discarded and from
-//! confirmed to cancelled. Acquire these locks before user, subscription,
-//! recipient and attempt locks. Keep release keys stable so deletion can
-//! record anonymous counts under a key-share lock.
+//! confirmed to cancelled. Acquire these locks after topic locks and before
+//! user, subscription, recipient and attempt locks. Keep release keys stable so
+//! deletion can record anonymous counts under a key-share lock.
 //!
 //! A committed claim is the only authorization to submit. The caller owns
 //! submission and completion through shutdown. A lost result leaves the
@@ -12,6 +12,8 @@
 
 mod claims;
 mod results;
+mod review;
+pub use review::{Review, Selection, confirm, dry_run};
 #[cfg(test)]
 mod tests;
 
@@ -52,10 +54,8 @@ pub enum Error {
 /// Application configuration for each new submission.
 #[derive(Clone)]
 pub struct Settings {
-    /// Current catalog keys.
-    pub topics: Vec<String>,
-    /// Operator account excluded from subscriber sends.
-    pub test_user: Uuid,
+    /// Destination for direct tests only.
+    pub test_user: Option<Uuid>,
     /// Configured sender.
     pub sender: String,
     /// Shared rate limit.
@@ -82,8 +82,10 @@ pub struct Draft<'a> {
     pub html_template: &'a str,
     /// Sender at preview.
     pub sender: &'a str,
-    /// Exclude this operator.
-    pub test_user: Option<Uuid>,
+    /// Current label used to render the templates.
+    pub label: &'a str,
+    /// Freeze no live recipients for a marked account notice check.
+    pub test_only: bool,
     /// Only replace this exact draft.
     pub replace: Option<Uuid>,
 }
@@ -167,11 +169,7 @@ async fn release(tx: &Transaction<'_>, id: Uuid, key: Option<&str>) -> Result<Ro
 
 /// Verify that the current service can submit this frozen message.
 fn enabled(row: &Row, settings: &Settings) -> Result<(), Error> {
-    if !settings
-        .topics
-        .iter()
-        .any(|t| t == row.get::<_, &str>("topic"))
-        || settings.sender != row.get::<_, &str>("sender")
+    if settings.sender != row.get::<_, &str>("sender")
         || settings.min_interval_ms <= 0
         || settings.max_attempts <= 0
         || settings.deadline_secs <= 0
@@ -201,14 +199,52 @@ async fn check_draft(tx: &Transaction<'_>, row: &Row, discard: bool) -> Result<(
     Ok(())
 }
 
-/// Classify the exact subscription. The operator receives only marked tests.
-const REASON: &str = "CASE WHEN s.ended_at IS NOT NULL THEN 'ended'
-    WHEN u.id=$2 THEN 'operator' WHEN u.account_state<>'active' THEN u.account_state
-    WHEN lower(btrim(u.email))<>lower(btrim(s.address)) THEN 'address-mismatch' END";
+/// Share the catalog lock with enrollment unless checking sole membership.
+async fn topic_lock(tx: &Transaction<'_>, topic: &str, sole: bool) -> Result<Row, Error> {
+    let sql = if sole {
+        "SELECT label, retired_at IS NULL AS active FROM email_topics WHERE key=$1 FOR NO KEY UPDATE"
+    } else {
+        "SELECT label, retired_at IS NULL AS active FROM email_topics WHERE key=$1 FOR SHARE"
+    };
+    tx.query_opt(sql, &[&topic]).await?.ok_or(Error::Missing)
+}
+
+/// Lock the topic before the release. The key itself cannot change.
+async fn active_release(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    key: Option<&str>,
+    sole: bool,
+) -> Result<Row, Error> {
+    let topic: String = tx
+        .query_opt("SELECT topic FROM email_releases WHERE id=$1", &[&id])
+        .await?
+        .ok_or(Error::Missing)?
+        .get(0);
+    let catalog = topic_lock(tx, &topic, sole).await?;
+    if !catalog.get::<_, bool>("active") {
+        return Err(Error::Disabled);
+    }
+    let row = release(tx, id, key).await?;
+    if row.get::<_, &str>("topic") != topic {
+        return Err(Error::Conflict);
+    }
+    Ok(row)
+}
 
 /// Freeze a single statement snapshot, including exclusion counts.
 pub async fn preview(db: &mut Client, actor: Uuid, draft: Draft<'_>) -> Result<Uuid, Error> {
     let tx = db.transaction().await?;
+    if draft.test_only && draft.topic != "users" {
+        return Err(Error::Invalid);
+    }
+    let catalog = topic_lock(&tx, draft.topic, false).await?;
+    if !catalog.get::<_, bool>("active") {
+        return Err(Error::Disabled);
+    }
+    if catalog.get::<_, &str>("label") != draft.label {
+        return Err(Error::Conflict);
+    }
     if let Some(id) = draft.replace {
         let row = release(&tx, id, Some(draft.key)).await?;
         if row.get::<_, &str>("topic") != draft.topic {
@@ -217,12 +253,21 @@ pub async fn preview(db: &mut Client, actor: Uuid, draft: Draft<'_>) -> Result<U
         check_draft(&tx, &row, false).await?;
         drop_draft(&tx, id, actor).await?;
     }
+    let audience = if draft.topic == "users" {
+        "SELECT NULL::uuid AS subscription_id, u.id AS account_id, u.email AS account_address,
+                CASE WHEN u.verified_at IS NULL THEN 'unverified' END AS reason
+         FROM users u WHERE NOT $2::boolean ORDER BY u.id FOR KEY SHARE OF u"
+    } else {
+        "SELECT s.id AS subscription_id, NULL::uuid AS account_id, NULL::text AS account_address,
+                CASE WHEN u.account_state<>'active' THEN u.account_state
+                     WHEN lower(btrim(u.email))<>lower(btrim(s.address)) THEN 'address-mismatch' END AS reason
+         FROM email_subscriptions s JOIN users u ON u.id=s.user_id
+         WHERE s.topic=$1 AND s.ended_at IS NULL AND NOT $2::boolean
+         ORDER BY s.id FOR KEY SHARE OF s"
+    };
     let sql = format!(
         "WITH audience AS MATERIALIZED (
-            SELECT s.id, {REASON} AS reason
-            FROM email_subscriptions s JOIN users u ON u.id=s.user_id
-            WHERE s.topic=$1 AND s.ended_at IS NULL
-            ORDER BY s.id FOR KEY SHARE OF s
+            {audience}
          ), counts AS (
             SELECT reason, count(*) AS total FROM audience
             WHERE reason IS NOT NULL GROUP BY reason
@@ -235,8 +280,8 @@ pub async fn preview(db: &mut Client, actor: Uuid, draft: Draft<'_>) -> Result<U
             FROM audience WHERE reason IS NULL
             ON CONFLICT DO NOTHING RETURNING id, topic
          ), members AS (
-            INSERT INTO email_recipients(release_id, topic, subscription_id, state)
-            SELECT draft.id, draft.topic, audience.id, 'frozen'
+            INSERT INTO email_recipients(release_id, topic, subscription_id, account_id, account_address, state)
+            SELECT draft.id, draft.topic, subscription_id, account_id, account_address, 'frozen'
             FROM draft CROSS JOIN audience WHERE reason IS NULL
          ) SELECT id FROM draft"
     );
@@ -245,7 +290,7 @@ pub async fn preview(db: &mut Client, actor: Uuid, draft: Draft<'_>) -> Result<U
             &sql,
             &[
                 &draft.topic,
-                &draft.test_user,
+                &draft.test_only,
                 &draft.key,
                 &draft.subject,
                 &draft.markdown,
@@ -288,63 +333,6 @@ pub async fn discard(db: &mut Client, actor: Uuid, id: Uuid, key: &str) -> Resul
     check_draft(&tx, &row, true).await?;
     drop_draft(&tx, id, actor).await?;
     Ok(tx.commit().await?)
-}
-
-/// Confirm the frozen audience once or continue the same release.
-pub async fn confirm(
-    db: &mut Client,
-    actor: Uuid,
-    id: Uuid,
-    key: &str,
-    settings: &Settings,
-) -> Result<Confirmation, Error> {
-    let tx = db.transaction().await?;
-    let revision = control(&tx, false, None).await?;
-    let row = release(&tx, id, Some(key)).await?;
-    enabled(&row, settings)?;
-    if row.get::<_, &str>("state") == "confirmed" {
-        tx.commit().await?;
-        return Ok(Confirmation {
-            revision,
-            skipped: 0,
-            empty: false,
-        });
-    }
-    check_draft(&tx, &row, false).await?;
-    let sql = format!(
-        "WITH audience AS MATERIALIZED (
-            SELECT r.id, {REASON} AS reason FROM email_recipients r
-            JOIN email_subscriptions s ON s.id=r.subscription_id
-            JOIN users u ON u.id=s.user_id
-            WHERE r.release_id=$1 AND r.test_id IS NULL AND r.state='frozen'
-            ORDER BY r.id FOR NO KEY UPDATE OF r
-         ), changed AS (
-            UPDATE email_recipients r
-            SET state=CASE WHEN a.reason IS NULL THEN 'pending' ELSE 'skipped' END,
-                reason=a.reason
-            FROM audience a WHERE a.id=r.id RETURNING r.state
-         ) SELECT count(*) FROM changed WHERE state='pending'"
-    );
-    let pending: i64 = tx
-        .query_one(&sql, &[&id, &settings.test_user])
-        .await?
-        .get(0);
-    if pending == 0 {
-        drop_draft(&tx, id, actor).await?;
-    } else {
-        tx.execute(
-            "UPDATE email_releases SET state='confirmed',
-             confirmed_at=clock_timestamp(), confirmed_by=$2 WHERE id=$1",
-            &[&id, &actor],
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(Confirmation {
-        revision,
-        skipped: row.get::<_, i64>("audience_size") - pending,
-        empty: pending == 0,
-    })
 }
 
 /// Permanently close a confirmed release. Leave open attempts intact.

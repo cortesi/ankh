@@ -2,7 +2,7 @@
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
 
-use super::{Error, Settings, claims::eligible, enabled, release};
+use super::{Error, Settings, enabled, release, review::eligible, topic_lock};
 
 /// Known provider response. Leave uncertain attempts open.
 #[derive(Clone, Copy)]
@@ -170,14 +170,9 @@ async fn retry_allowed(
     if row.get::<_, i32>("attempt_no") >= settings.max_attempts {
         return Err(Error::Exhausted);
     }
-    eligible(
-        tx,
-        release.get("topic"),
-        Some(row.get("subscription_id")),
-        settings.test_user,
-    )
-    .await?
-    .ok_or(Error::Conflict)?;
+    eligible(tx, release, row.get("recipient_id"), None)
+        .await?
+        .ok_or(Error::Conflict)?;
     Ok(())
 }
 
@@ -191,6 +186,20 @@ pub async fn resolve(
     settings: Option<&Settings>,
 ) -> Result<(), Error> {
     let tx = db.transaction().await?;
+    let active = if decision.retry {
+        let topic: String = tx
+            .query_opt(
+                "SELECT r.topic FROM email_recipients r
+            JOIN email_attempts a ON a.recipient_id=r.id WHERE a.id=$1",
+                &[&attempt],
+            )
+            .await?
+            .ok_or(Error::Missing)?
+            .get(0);
+        topic_lock(&tx, &topic, false).await?.get("active")
+    } else {
+        true
+    };
     let (release, recipient) = locate(&tx, attempt, key).await?;
     let row = tx
         .query_opt(
@@ -209,6 +218,9 @@ pub async fn resolve(
     }
     validate(decision, key)?;
     if decision.retry {
+        if !active {
+            return Err(Error::Disabled);
+        }
         retry_allowed(&tx, &release, &row, settings).await?
     }
     let current = lock(&tx, recipient, attempt).await?;
