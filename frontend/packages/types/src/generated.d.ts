@@ -28,6 +28,86 @@ export type UserId = string;
 
 export type DevicePlatform = string;
 
+export type EmailTopic = {
+  /**
+   * Stable key within the application.
+   */
+  key: string;
+  /**
+   * Short name of the topic.
+   */
+  label: string;
+  /**
+   * Consent text beside the checkbox.
+   */
+  description: string;
+  /**
+   * Identifies the displayed consent text.
+   */
+  consent_version: string;
+};
+
+export type EmailTopicPreference = {
+  /**
+   * The current catalog entry.
+   */
+  topic: EmailTopic;
+  /**
+   * Whether the account subscribes at its current address.
+   */
+  subscribed: boolean;
+  /**
+   * Revision of the latest choice, or zero before the first choice.
+   */
+  revision: number;
+  /**
+   * An active subscription still refers to an earlier address.
+   */
+  address_mismatch: boolean;
+};
+
+export type EmailTopicsResponse = {
+  /**
+   * Account that owns the choices.
+   */
+  user_id: UserId;
+  /**
+   * Destination for new subscriptions.
+   */
+  email: string;
+  /**
+   * Whether the user verified this address.
+   */
+  verified: boolean;
+  /**
+   * Preferences in catalog order.
+   */
+  topics: Array<EmailTopicPreference>;
+};
+
+export type UpdateEmailTopicRequest = {
+  /**
+   * Account shown when the user made this choice.
+   */
+  user_id: UserId;
+  /**
+   * Address shown on the form.
+   */
+  email: string;
+  /**
+   * Whether to subscribe.
+   */
+  subscribed: boolean;
+  /**
+   * Revision shown on the form.
+   */
+  expected_revision: number;
+  /**
+   * Version of the displayed consent text.
+   */
+  consent_version: string;
+};
+
 export type UserInfo = {
   /**
    * User's unique username.

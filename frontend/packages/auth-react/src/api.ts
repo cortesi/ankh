@@ -2,6 +2,9 @@ import type {
   AuthMeResponse,
   CreateOrgInput,
   DeviceSessionInfo,
+  EmailTopicPreference,
+  EmailTopicsResponse,
+  UpdateEmailTopicRequest,
   InviteInfo,
   LoginRequest,
   MemberInfo,
@@ -70,6 +73,10 @@ export interface AnkhDeviceSessionApi {
 
 export interface AnkhApi {
   auth: AnkhAuthApi;
+  emailTopics: {
+    list(): Promise<EmailTopicsResponse>;
+    update(key: string, request: UpdateEmailTopicRequest): Promise<EmailTopicPreference>;
+  };
   orgs: AnkhOrgApi;
   deviceSessions: AnkhDeviceSessionApi;
 }
@@ -125,6 +132,14 @@ export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhA
         post<void>(request, "/api/v1/auth/reset-password", {
           token,
           new_password: newPassword,
+        }),
+    },
+    emailTopics: {
+      list: () => request<EmailTopicsResponse>("/api/v1/me/email-topics"),
+      update: (key, body) =>
+        request<EmailTopicPreference>(`/api/v1/me/email-topics/${encodeURIComponent(key)}`, {
+          method: "PUT",
+          body: JSON.stringify(body),
         }),
     },
     orgs: {

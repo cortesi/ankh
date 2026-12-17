@@ -4,6 +4,7 @@
 
 mod account;
 pub mod admin;
+mod email;
 mod ids;
 mod public;
 pub mod ts;
@@ -12,6 +13,7 @@ pub use account::{
     AccountRefusal, AccountStateKind, DeviceLoginAccount, DeviceLoginRequest, DeviceLoginResponse,
     InactiveState,
 };
+pub use email::{EmailTopic, EmailTopicPreference, EmailTopicsResponse, UpdateEmailTopicRequest};
 pub use ids::{
     DeviceAuthGrantId, DeviceSessionId, InviteId, NamespaceId, NamespaceKind, OrgId, OrgInviteId,
     OrgRole, SessionId, SysadminId, SysadminTokenId, TokenId, UserId,

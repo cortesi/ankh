@@ -69,6 +69,7 @@ interface ApiOverrides {
 
 function createMockApi(overrides: ApiOverrides = {}): AnkhApi {
   const api: AnkhApi = {
+    emailTopics: { list: vi.fn(), update: vi.fn() },
     auth: {
       signup: vi.fn(async () => USER),
       login: vi.fn(async () => USER),
@@ -115,6 +116,7 @@ function createMockApi(overrides: ApiOverrides = {}): AnkhApi {
   };
 
   return {
+    emailTopics: api.emailTopics,
     auth: { ...api.auth, ...overrides.auth },
     orgs: { ...api.orgs, ...overrides.orgs },
     deviceSessions: { ...api.deviceSessions, ...overrides.deviceSessions },

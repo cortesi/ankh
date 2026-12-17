@@ -8,8 +8,9 @@ use dprint_plugin_typescript::{
 use ts_rs::{Config, TS};
 
 use crate::{
-    AccountStateKind, DeviceAuthGrantId, DeviceSessionId, InviteId, NamespaceId, NamespaceKind,
-    OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, SysadminTokenId, TokenId, UserId,
+    AccountStateKind, DeviceAuthGrantId, DeviceSessionId, EmailTopic, EmailTopicPreference,
+    EmailTopicsResponse, InviteId, NamespaceId, NamespaceKind, OrgId, OrgInviteId, OrgRole,
+    SessionId, SysadminId, SysadminTokenId, TokenId, UpdateEmailTopicRequest, UserId,
     admin::{
         AddMemberRequest, AdminLoginRequest, CreateOrgInviteRequest, CreateOrgInviteResponse,
         CreateOrgRequest, DeviceSessionSummary, InviteAction, InviteUserRequest,
@@ -67,6 +68,10 @@ pub fn typescript_declaration_body() -> String {
     push::<UserId>(&mut output, &cfg);
     push::<DevicePlatform>(&mut output, &cfg);
 
+    push::<EmailTopic>(&mut output, &cfg);
+    push::<EmailTopicPreference>(&mut output, &cfg);
+    push::<EmailTopicsResponse>(&mut output, &cfg);
+    push::<UpdateEmailTopicRequest>(&mut output, &cfg);
     push::<UserInfo>(&mut output, &cfg);
 
     push::<AuthMeResponse>(&mut output, &cfg);

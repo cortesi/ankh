@@ -1,6 +1,7 @@
 import {
   canManageOrg,
   DeviceSessionsPanel,
+  EmailSettings,
   NewOrgForm,
   OrgMembersPanel,
   useAuth,
@@ -37,6 +38,8 @@ export function Dashboard() {
           </dl>
         </CardContent>
       </Card>
+
+      <EmailSettings />
 
       <Card>
         <CardHeader>
