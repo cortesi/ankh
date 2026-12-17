@@ -2,7 +2,7 @@
 //! Transactional mail rendering, delivery, and test capture.
 
 mod error;
-
+mod topic;
 use std::{
     collections::HashMap,
     fs,
@@ -14,6 +14,7 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat, Utc};
 pub use error::Error;
+pub use topic::{TopicEmail, TopicOutcome, TopicTemplate, render_topic};
 use uuid::Uuid;
 
 /// Shorthand for mail operation results.
@@ -56,7 +57,17 @@ pub struct Email {
 
 /// Mail delivery backend.
 pub trait Mailer: Send + Sync {
-    /// Send an email message.
+    /// Identify a backend that can accept topic messages.
+    fn topic_transport(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Submit one topic message. Require explicit support from the backend.
+    fn send_topic(&self, _message: &TopicEmail) -> impl Future<Output = TopicOutcome> + Send {
+        async { TopicOutcome::Permanent("UnsupportedTransport".into()) }
+    }
+
+    /// Send an account email message.
     fn send(&self, email: &Email) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -426,10 +437,9 @@ impl DevMailer {
     pub fn read_all(&self) -> Result<Vec<Email>> {
         read_all_dev_mail(&self.config.out_dir)
     }
-}
 
-impl Mailer for DevMailer {
-    async fn send(&self, email: &Email) -> Result<()> {
+    /// Use the artifact name as a local delivery receipt.
+    fn capture(&self, email: &Email, headers: &str) -> Result<String> {
         fs::create_dir_all(&self.config.out_dir)?;
 
         let now = (self.config.clock)();
@@ -440,23 +450,45 @@ impl Mailer for DevMailer {
         );
         let date = now.to_rfc3339_opts(SecondsFormat::Secs, true);
         let text = format!(
-            "To: {}\nFrom: {}\nSubject: {}\nDate: {}\n\n{}",
+            "To: {}\nFrom: {}\nSubject: {}\nDate: {}\n{headers}\n{}",
             email.to, email.from, email.subject, date, email.text_body
         );
         fs::write(self.config.out_dir.join(format!("{base}.txt")), text)?;
         if let Some(html_body) = email.html_body.as_ref() {
             fs::write(self.config.out_dir.join(format!("{base}.html")), html_body)?;
         }
-        Ok(())
+        Ok(base)
     }
 }
 
-/// Mailer that silently drops every message.
+impl Mailer for DevMailer {
+    async fn send(&self, email: &Email) -> Result<()> {
+        self.capture(email, "").map(drop)
+    }
+
+    fn topic_transport(&self) -> Option<&'static str> {
+        Some("dev")
+    }
+
+    async fn send_topic(&self, message: &TopicEmail) -> TopicOutcome {
+        let headers: String = message
+            .headers()
+            .into_iter()
+            .map(|(name, value)| format!("{name}: {value}\n"))
+            .collect();
+        match self.capture(message.email(), &headers) {
+            Ok(id) => TopicOutcome::Accepted(id),
+            Err(_) => TopicOutcome::Uncertain,
+        }
+    }
+}
+
+/// Mailer that silently drops account messages and refuses topic messages.
 ///
 /// Used in production deployments that intentionally send no mail (e.g. a
 /// waitlist launch where signups are collected but no outbound email is sent).
-/// Sending always succeeds, so callers that treat a send failure as fatal keep
-/// working without a real provider configured.
+/// Account mail always succeeds, so callers that treat a send failure as fatal
+/// keep working without a real provider configured.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopMailer;
 
@@ -594,6 +626,15 @@ impl RecordingMailer {
 }
 
 impl Mailer for RecordingMailer {
+    fn topic_transport(&self) -> Option<&'static str> {
+        Some("recording")
+    }
+
+    async fn send_topic(&self, message: &TopicEmail) -> TopicOutcome {
+        self.record(message.email().clone());
+        TopicOutcome::Accepted(Uuid::new_v4().to_string())
+    }
+
     async fn send(&self, email: &Email) -> Result<()> {
         self.record(email.clone());
         Ok(())
@@ -923,5 +964,125 @@ mod tests {
         let emails = mailer.read_all().expect("read all");
         assert_eq!(emails, vec![email.clone()]);
         assert_eq!(mailer.read_latest().expect("read latest"), Some(email));
+    }
+
+    /// Render a template for an application with an HTML shell.
+    fn topic_template(brand: &MailBranding) -> super::TopicTemplate {
+        super::render_topic(
+            brand,
+            "App updates",
+            "/app/settings",
+            "New version",
+            "**Change** [details](https://example.test/news) <script>alert(1)</script>",
+        )
+        .expect("render")
+    }
+
+    #[test]
+    fn topic_artifacts_bind_both_bodies_and_headers_to_one_attempt() {
+        let mut brand = branding().with_html_shell("<main>{app_name} {html_body}</main>");
+        brand.public_base_url = PublicBaseUrl::new("https://example.test").expect("base");
+        let preview = topic_template(&brand);
+        assert!(preview.html_body.contains("<strong>Change</strong>"));
+        assert!(preview.html_body.contains("&lt;script&gt;"));
+        assert!(!preview.html_body.contains("<script>"));
+        assert!(preview.html_body.starts_with("<main>Example App "));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mailer = DevMailer::new(dir.path());
+        let url = "https://example.test/api/v1/email/unsubscribe/SECRET";
+        let test = preview
+            .message(&brand, "a@example.test", url, true)
+            .expect("test");
+        assert_eq!(test.email().subject, "[TEST] New version");
+        assert!(!preview.text_body.contains("SECRET"));
+        let super::TopicOutcome::Accepted(id) = block_ready(mailer.send_topic(&test)) else {
+            panic!("missing receipt")
+        };
+        let raw = fs::read_to_string(dir.path().join(format!("{id}.txt"))).expect("text");
+        let (headers, _) = raw.split_once("\n\n").expect("headers");
+        assert!(headers.contains(&format!("List-Unsubscribe: <{url}>")));
+        assert!(headers.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"));
+        let captured = mailer.read_latest().expect("read").expect("captured");
+        assert_eq!(&captured, test.email());
+        for part in [
+            &captured.text_body,
+            captured.html_body.as_ref().expect("HTML"),
+        ] {
+            for value in [
+                "Example App",
+                "no-reply@example.test",
+                "support@example.test",
+                "you subscribed to App updates",
+                "https://example.test/app/settings",
+                "Unsubscribe from App updates",
+                url,
+            ] {
+                assert!(part.contains(value), "{value}");
+            }
+        }
+        let release = preview
+            .message(
+                &brand,
+                "b@example.test",
+                &url.replace("SECRET", "OTHER"),
+                false,
+            )
+            .expect("release");
+        assert_eq!(release.email().subject, preview.subject);
+        assert!(!release.email().text_body.contains("SECRET"));
+        assert_eq!(super::NoopMailer.topic_transport(), None);
+        assert!(matches!(
+            block_ready(super::NoopMailer.send_topic(&release)),
+            super::TopicOutcome::Permanent(_)
+        ));
+    }
+
+    #[test]
+    fn reject_unsafe_previews_and_misbound_links() {
+        let mut brand = branding();
+        assert!(super::render_topic(&brand, "News", "/settings", "News", "Hello").is_err());
+        brand.public_base_url = PublicBaseUrl::new("http://localhost:8080").expect("local");
+        for subject in ["", "Hi\rBcc: x", "Hi\nBcc: x", "Hi\u{2028}Bcc: x"] {
+            assert!(super::render_topic(&brand, "News", "/settings", subject, "Hello").is_err());
+        }
+        for body in [
+            "",
+            "[bad](javascript:alert)",
+            "[bad](javascript&#58;alert)",
+            "[bad](//evil)",
+            "[bad](http://evil)",
+            "[bad](https://user@evil)",
+            "![bad](https://example.test)",
+            "ANKH_UNSUBSCRIBE_TOKEN",
+        ] {
+            assert!(
+                super::render_topic(&brand, "News", "/settings", "News", body).is_err(),
+                "{body}"
+            );
+        }
+        let preview = topic_template(&brand);
+        for url in [
+            "",
+            "http://other/api/v1/email/unsubscribe/token",
+            "http://localhost:8080/api/v1/email/unsubscribe/",
+            "http://localhost:8080/api/v1/email/unsubscribe/abc\r\nBcc: x",
+        ] {
+            assert!(
+                preview
+                    .message(&brand, "a@example.test", url, false)
+                    .is_err()
+            );
+        }
+        let url = "http://localhost:8080/api/v1/email/unsubscribe/fresh";
+        assert!(
+            preview
+                .message(&brand, "a@example.test,b@example.test", url, false)
+                .is_err()
+        );
+        assert!(
+            preview
+                .message(&brand, "a@example.test", url, false)
+                .is_ok()
+        );
     }
 }
