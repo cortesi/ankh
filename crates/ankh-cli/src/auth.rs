@@ -78,7 +78,7 @@ pub async fn run(runtime: &CommonRuntime, command: AuthCommand) -> Result<()> {
     }
 }
 
-/// Confirm the selected destination before requesting the operator's password.
+/// Show the selected destination before requesting the operator's password.
 pub async fn login(
     runtime: &CommonRuntime,
     email: Option<String>,

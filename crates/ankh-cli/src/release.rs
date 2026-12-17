@@ -70,6 +70,13 @@ impl ReleaseArgs {
                 }
             }
             client.confirm(runtime, &format!("{effect} for {id}"))?;
+            if runtime.expect_host.is_none()
+                && !inquire::Confirm::new("Release this account?")
+                    .with_default(false)
+                    .prompt()?
+            {
+                return Err(inquire::InquireError::OperationCanceled.into());
+            }
         }
         Ok(account)
     }

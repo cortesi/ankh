@@ -112,24 +112,28 @@ impl AdminClient {
         let url = Url::parse(&self.base_url).expect("validated destination");
         if expected != url.authority() {
             return Err(Error::InvalidInput(
-                "host confirmation does not match the destination",
+                "--expect-host does not match the destination. Include only a non-default port",
             ));
         }
         Ok(())
     }
 
-    /// Show the operation and destination even in quiet mode. A generic yes
-    /// cannot authorize a different host.
+    /// Show the operation and destination even in quiet mode. For unattended
+    /// commands, require an explicit destination check.
     pub fn confirm(&self, runtime: &CommonRuntime, effect: &str) -> Result<()> {
         eprintln!("{} — {}", self.base_url, effect.escape_debug());
-        let expected = match &runtime.expect_host {
-            Some(value) => value.clone(),
-            None if io::stdin().is_terminal() => {
-                inquire::Text::new("Confirm host and port:").prompt()?
-            }
-            None => return Err(Error::InvalidInput("supply --expect-host HOST[:PORT]")),
-        };
-        self.check_host(&expected)
+        self.check_operation_host(runtime.expect_host.as_deref(), io::stdin().is_terminal())
+    }
+
+    /// An explicit host must match even when the operator uses a terminal.
+    fn check_operation_host(&self, expected: Option<&str>, interactive: bool) -> Result<()> {
+        match expected {
+            Some(host) => self.check_host(host),
+            None if interactive => Ok(()),
+            None => Err(Error::InvalidInput(
+                "supply --expect-host HOST[:PORT] for unattended commands",
+            )),
+        }
     }
 
     /// Set the bearer token for authentication.
@@ -593,6 +597,32 @@ mod tests {
     use reqwest::Method;
 
     use super::AdminClient;
+
+    #[test]
+    fn only_unattended_operations_require_an_explicit_host() {
+        let client = AdminClient::new("https://example.test:443/product").unwrap();
+        client.check_operation_host(None, true).unwrap();
+        assert!(client.check_operation_host(None, false).is_err());
+        let local = AdminClient::new("http://localhost:8081").unwrap();
+        for interactive in [true, false] {
+            client
+                .check_operation_host(Some("example.test"), interactive)
+                .unwrap();
+            assert!(
+                client
+                    .check_operation_host(Some("other.test"), interactive)
+                    .is_err()
+            );
+            local
+                .check_operation_host(Some("localhost:8081"), interactive)
+                .unwrap();
+            assert!(
+                local
+                    .check_operation_host(Some("localhost"), interactive)
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn rejects_insecure_and_ambiguous_destinations() {

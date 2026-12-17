@@ -72,8 +72,8 @@ impl AdminClient {
     /// Query capabilities for the authenticated operator.
     pub async fn capabilities(&self) -> crate::Result<AdminCapabilities>;
 
-    /// Show the operation and destination even in quiet mode. A generic yes
-    /// cannot authorize a different host.
+    /// Show the operation and destination even in quiet mode. For unattended
+    /// commands, require an explicit destination check.
     pub fn confirm(&self, runtime: &CommonRuntime, effect: &str) -> crate::Result<()>;
 
     /// POST /admin/v1/device-sessions
@@ -1315,7 +1315,7 @@ pub fn get_client(runtime: &CommonRuntime) -> crate::Result<AdminClient>;
 /// Print a message if not in quiet mode.
 pub fn info(quiet: bool, msg: &str);
 
-/// Confirm the selected destination before requesting the operator's password.
+/// Show the selected destination before requesting the operator's password.
 pub async fn login(
     runtime: &CommonRuntime,
     email: Option<String>,

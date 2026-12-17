@@ -10,13 +10,16 @@ vadmin --profile local auth login --base-url http://127.0.0.1:8081
 vadmin --profile local auth whoami
 ```
 
-Confirm the displayed destination before entering the password. Use HTTPS
-outside loopback development. The profile binds the token to the product,
-origin and base path. A new destination or an older unbound profile requires
-a new login. Keep the configuration private.
+Check the displayed destination and enter your credentials. Interactive login
+requires no host confirmation. Use HTTPS outside loopback development.
+The profile binds the token to the product, origin and base path. A new
+destination or an older unbound profile requires a new login. Keep the
+configuration private.
 
-For automation, supply the host with its nonstandard port, if any. Send one
-password line on a protected stream. Keep passwords out of arguments and logs.
+For unattended login and privileged commands, supply `--expect-host`.
+Include the port only when it differs from the default for the URL scheme.
+The CLI checks this option even in an interactive terminal. Send one password
+line on a protected stream. Keep passwords out of arguments and logs.
 
 ```sh
 vadmin --profile local auth login --email admin@example.com --password-stdin \
@@ -46,8 +49,9 @@ Use `--email` for substring search. Inspection accepts an exact email address
 or UUID. Check the account, holds and effect before release. Keep signup answers
 and account details private.
 
-Run `users release UUID` to confirm one admission. For unattended commands
-supply `--expect-host HOST`. For an email target also supply `--expect-id UUID`.
+Run `users release UUID` and approve the displayed account to admit one user.
+For unattended commands, supply `--expect-host HOST`. For an email target
+also supply `--expect-id UUID`.
 If the account or state changes, inspect it again before acting.
 
 Verber grants Privacy only when the account leaves the waitlist. Use
