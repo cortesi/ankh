@@ -5,7 +5,7 @@
 use std::{error::Error, io, process};
 
 use ankh_db::{AnkhDbPool, create_pg_pool_with_max_size, test_support::DEFAULT_POSTGRES_PORT};
-use ankh_demo::{DEMO_DATABASE, MAIL_OUT_DIR, build_app, report_seeded};
+use ankh_demo::{DEMO_DATABASE, MAIL_OUT_DIR, build_app, demo_updates, report_seeded};
 use ankh_testdata::seed_identity_rows;
 use clap::Parser;
 use tokio::{net::TcpListener, signal::ctrl_c};
@@ -60,13 +60,20 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     let listener = bind_with_discovery(args.port).await?;
     let addr = listener.local_addr()?;
-    let app = build_app(pool, &format!("http://{addr}"), MAIL_OUT_DIR)?;
+    let (app, state) = build_app(
+        pool,
+        &format!("http://{addr}"),
+        MAIL_OUT_DIR,
+        demo_updates()?,
+    )?;
 
     println!("Ankh demo listening on http://{addr} (UI + API; mail artifacts in {MAIL_OUT_DIR}/)");
     println!("Press Ctrl-C to stop.");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    state.drain_updates().await;
+    result?;
     Ok(())
 }
 

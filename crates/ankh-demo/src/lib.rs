@@ -14,7 +14,10 @@ use std::{error::Error, path::PathBuf};
 use ankh_db::AnkhDbPool;
 use ankh_mail::{DevMailer, MailBranding, MailCatalog, PublicBaseUrl};
 use ankh_testdata::{ADMIN, ALICE, BOB, DEFAULT_ORG, MAIL, SeededIdentityIds};
-use ankh_web::{AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, admin_router, router};
+use ankh_web::{
+    AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, UpdatesConfigError,
+    admin_router, router,
+};
 use axum::{Extension, Router};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -24,8 +27,20 @@ pub const DEMO_DATABASE: &str = "ankh-test";
 /// working directory.
 pub const MAIL_OUT_DIR: &str = "tmp/mail";
 
+/// Load the demo catalog and deployment settings.
+pub fn demo_updates() -> Result<UpdatesConfig, UpdatesConfigError> {
+    let mut updates = UpdatesConfig::app_updates("Send me Ankh demo updates.", "/")?;
+    let mut second = updates.topics[0].clone();
+    second.key = "demo-news".into();
+    second.label = "Demo news".into();
+    second.description = "Send me news about the demo.".into();
+    updates.topics.push(second);
+    Ok(updates)
+}
+
 /// Build the merged public + admin router wired to demo-friendly state, with
 /// the built `@ankh/demo-web` single-page app served as the fallback.
+/// Call `drain_updates` on the returned state when the server stops.
 ///
 /// `base_url` should match the address the server will actually be reached at
 /// so links in captured mail are clickable; `mail_dir` receives [`DevMailer`]
@@ -36,13 +51,15 @@ pub fn build_app(
     pool: AnkhDbPool,
     base_url: &str,
     mail_dir: impl Into<PathBuf>,
-) -> Result<Router, Box<dyn Error>> {
-    let state = build_state(pool, base_url, mail_dir)?;
-    Ok(Router::new()
+    updates: UpdatesConfig,
+) -> Result<(Router, AnkhWebState), Box<dyn Error>> {
+    let state = build_state(pool, base_url, mail_dir, updates)?;
+    let app = Router::new()
         .merge(router())
         .merge(admin_router())
         .fallback_service(spa_service())
-        .layer(Extension(state)))
+        .layer(Extension(state.clone()));
+    Ok((app, state))
 }
 
 /// Directory the built `@ankh/demo-web` bundle is emitted to (see its
@@ -69,17 +86,12 @@ fn build_state(
     pool: AnkhDbPool,
     base_url: &str,
     mail_dir: impl Into<PathBuf>,
+    updates: UpdatesConfig,
 ) -> Result<AnkhWebState, Box<dyn Error>> {
     let public_base_url = PublicBaseUrl::new(base_url)?;
     let branding = MailBranding::new("Ankh Demo", public_base_url, MAIL.sender, MAIL.support);
     let mail = MailState::new(DevMailer::new(mail_dir), MailCatalog::shared(), branding);
 
-    let mut updates = UpdatesConfig::app_updates("Send me Ankh demo updates.", "/")?;
-    let mut second=updates.topics[0].clone();
-    second.key="demo-news".into();
-    second.label="Demo news".into();
-    second.description="Send me news about the demo.".into();
-    updates.topics.push(second);
     let config = AnkhWebConfig {
         updates,
         cookie: CookieConfig {
