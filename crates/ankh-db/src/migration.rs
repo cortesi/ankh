@@ -373,6 +373,9 @@ mod tests {
                 client.batch_execute(
                     "UPDATE email_topics SET label='Custom', retired_at=now() WHERE key='demo-news'"
                 ).await?;
+                assert!(client.batch_execute(
+                    "UPDATE email_topics SET retired_at=NULL WHERE key='demo-news'"
+                ).await.is_err());
                 let tx = client.transaction().await?;
                 migrate_standalone(&tx, &topics).await?;
                 finish_identity(&tx).await?;

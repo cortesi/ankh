@@ -256,6 +256,17 @@ BEGIN
     END IF;
 END $$;
 
+CREATE OR REPLACE FUNCTION email_keep_retired_topic() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'a retired email topic cannot change';
+END $$;
+
+CREATE OR REPLACE TRIGGER email_topic_retired
+    BEFORE UPDATE ON email_topics FOR EACH ROW
+    WHEN (OLD.retired_at IS NOT NULL)
+    EXECUTE FUNCTION email_keep_retired_topic();
+
 CREATE TABLE IF NOT EXISTS email_subscriptions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

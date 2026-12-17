@@ -425,11 +425,11 @@ async fn reject_invalid_history<E>(
     migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
 ) -> Result<()> {
     client
-        .batch_execute("UPDATE email_decisions SET revision=3 WHERE revision=2")
+        .batch_execute("UPDATE email_decisions SET revision=6 WHERE revision=2")
         .await?;
     require(migrate(client, role).await.is_err(), "accepted history gap")?;
     client
-        .batch_execute("UPDATE email_decisions SET revision=2 WHERE revision=3")
+        .batch_execute("UPDATE email_decisions SET revision=2 WHERE revision=6")
         .await?;
     for key in ["users", "unknown-history"] {
         client
@@ -473,10 +473,18 @@ async fn check_catalog(client: &Client, topics: &[TopicSeed], history: bool) -> 
                 SELECT FROM users u LEFT JOIN email_subscriptions s ON s.user_id=u.id AND s.topic=$1
                 WHERE (CASE WHEN $2 AND u.email='active@example.test' AND $1='app-updates'
                           THEN s.started_via='user' AND s.ended_at IS NOT NULL AND s.ended_via='user'
+                          WHEN $2 AND u.email='released@example.test' AND $1='app-updates'
+                          THEN s.started_via='admin' AND s.started_by IS NOT NULL
                           WHEN $3 THEN s.started_via='default' AND s.address=u.email AND s.ended_at IS NULL
                           ELSE s.id IS NULL END) IS NOT TRUE
             )", &[&seed.key,&history,&seed.default]).await?.get(0);
         require(valid, "unexpected default membership")?;
+    }
+    if history {
+        require(client.query_one(
+            "SELECT array_agg(coalesce(ended_via,'open') ORDER BY started_at)=ARRAY['admin','link','open']
+             FROM email_subscriptions WHERE address='released@example.test' AND topic='app-updates'",
+            &[]).await?.get(0), "incorrect rejoin history")?;
     }
     require(client.query_one(
         "SELECT count(*)=CASE WHEN $1 THEN 2 ELSE 0 END AND count(unsubscribe_digest)=count(*)
