@@ -33,7 +33,7 @@ pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
 }
 
 /// Map storage errors to non-identifying messages.
-fn refusal(e: TopicError) -> ApiError {
+fn refusal(e: &TopicError) -> ApiError {
     match e {
         TopicError::Missing => ApiError::not_found("Account no longer exists"),
         TopicError::Conflict => ApiError::conflict("Reload email settings and choose again"),
@@ -62,7 +62,7 @@ async fn list(
         &state.config().updates.topics,
     )
     .await
-    .map_err(refusal)?;
+    .map_err(|e| refusal(&e))?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(settings)))
 }
 
@@ -83,7 +83,7 @@ async fn save(
     topics::save(&mut connect(&state).await?, &session.email, topic, &input)
         .await
         .map(Json)
-        .map_err(refusal)
+        .map_err(|e| refusal(&e))
 }
 
 /// Never embed the token, a destination or a remote resource.

@@ -283,6 +283,8 @@ mod tests {
             drop(db);
             let mut updates = demo_updates().unwrap();
             updates.test_user_id = Some(alice);
+            updates.max_attempts = 3;
+            updates.min_interval_ms = 1;
             let (app, state) =
                 build_app(fresh.pool().clone(), ORIGIN, mail.clone(), updates).unwrap();
             for user_id in [alice, bob] {

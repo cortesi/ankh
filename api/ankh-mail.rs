@@ -19,8 +19,14 @@ use chrono::{DateTime, Utc};
 /// Mail delivery backend.
 // Not dyn-compatible.
 pub trait Mailer: Send + Sync {
-    /// Send an email message.
+    /// Send an account email message.
     fn send(&self, email: &Email) -> impl Future<Output = crate::Result<()>> + Send;
+
+    /// Submit one topic message. Require explicit support from the backend.
+    fn send_topic(&self, _message: &TopicEmail) -> impl Future<Output = TopicOutcome> + Send {}
+
+    /// Identify a backend that can accept topic messages.
+    fn topic_transport(&self) -> Option<&'static str> {}
 }
 
 /// Function used by [`DevMailer`] to get the current timestamp.
@@ -178,12 +184,12 @@ impl MailTemplate {
     pub fn new(text: impl Into<String>, html: Option<impl Into<String>>) -> Self;
 }
 
-/// Mailer that silently drops every message.
+/// Mailer that silently drops account messages and refuses topic messages.
 ///
 /// Used in production deployments that intentionally send no mail (e.g. a
 /// waitlist launch where signups are collected but no outbound email is sent).
-/// Sending always succeeds, so callers that treat a send failure as fatal keep
-/// working without a real provider configured.
+/// Account mail always succeeds, so callers that treat a send failure as fatal
+/// keep working without a real provider configured.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopMailer;
 
@@ -232,6 +238,56 @@ impl Mailer for RecordingMailer {}
 /// Shorthand for mail operation results.
 pub type Result<T> = Result<T, Error>;
 
+/// One addressed message. The body and headers share the same secret URL.
+/// Do not expose message contents in diagnostics.
+pub struct TopicEmail {/* private fields */}
+
+impl TopicEmail {
+    /// Addressed message with the final bodies.
+    pub fn email(&self) -> &Email;
+
+    /// Destination for bounce and complaint reports.
+    pub fn feedback_address(&self) -> &str;
+
+    /// Both RFC 8058 headers.
+    pub fn headers(&self) -> [(&'static str, String); 2];
+}
+
+/// The outcome of one submission. Only a temporary rejection permits a retry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TopicOutcome {
+    /// Provider message ID.
+    Accepted(String),
+    /// Provider code that proves temporary rejection.
+    Temporary(String),
+    /// Permanent rejection code.
+    Permanent(String),
+    /// The provider may have accepted the message.
+    Uncertain,
+}
+
+/// Stored preview, before substitution of the per-attempt unsubscribe link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopicTemplate {
+    /// Reviewed subject.
+    pub subject: String,
+    /// Plain text with the placeholder URL.
+    pub text_body: String,
+    /// HTML with the placeholder URL.
+    pub html_body: String,
+}
+
+impl TopicTemplate {
+    /// Use only stored preview bodies. An operator test marks the subject.
+    pub fn message(
+        &self,
+        branding: &MailBranding,
+        to: &str,
+        unsubscribe_url: &str,
+        test: bool,
+    ) -> crate::Result<TopicEmail>;
+}
+
 /// Read all development emails from `out_dir`, sorted by filename.
 ///
 /// Standalone reader for callers that do not hold a [`DevMailer`]; mirrors
@@ -244,6 +300,15 @@ pub fn read_all_dev_mail(out_dir: &Path) -> crate::Result<Vec<Email>>;
 /// inspecting artifacts written by another process); mirrors
 /// [`DevMailer::read_latest`].
 pub fn read_latest_dev_mail(out_dir: &Path) -> crate::Result<Option<Email>>;
+
+/// Freeze a topic preview. The plain text retains the author's Markdown.
+pub fn render_topic(
+    branding: &MailBranding,
+    label: &str,
+    settings_path: &str,
+    subject: &str,
+    markdown: &str,
+) -> crate::Result<TopicTemplate>;
 
 pub mod template {
     //! Shared template names.

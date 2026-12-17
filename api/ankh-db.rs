@@ -10,21 +10,24 @@
 use std::{
     fmt::{Debug, Display},
     hash::Hash,
+    ops::AsyncFn,
     time::Duration,
 };
 
 use ankh_names::NamePolicy;
-use ankh_types::InactiveState;
 pub use ankh_types::{
     AccountStateKind, DeviceAuthGrantId, DevicePlatform, DeviceSessionId, NamespaceId,
     NamespaceKind, OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
 };
-use chrono::{DateTime, Utc};
+use ankh_types::{
+    EmailTopic, EmailTopicPreference, EmailTopicsResponse, InactiveState, UpdateEmailTopicRequest,
+};
+use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::Object;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
 /// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 2;
+pub const ANKH_SCHEMA_VERSION: i32 = 3;
 
 /// Stored password hash of an account without a password.
 ///
@@ -88,12 +91,12 @@ pub enum AccountError {
     Refused(AccountTransitionError),
     /// The database operation failed.
     #[error(transparent)]
-    Db(Error),
+    Db(crate::Error),
 }
 
 impl From<AccountTransitionError> for AccountError {}
 
-impl From<Error> for AccountError {}
+impl From<crate::Error> for AccountError {}
 
 /// Event that changes an account state.
 #[derive(
@@ -945,6 +948,9 @@ pub enum Error {
     /// produces them.
     #[error("invalid account state: {0}")]
     InvalidWaitlistStatus(String),
+    /// The installed versions or settings do not permit an upgrade.
+    #[error("cannot migrate database: {0}")]
+    Migration(String),
     /// No schema version has been recorded yet.
     #[error("schema version not set")]
     SchemaVersionMissing,
@@ -1078,13 +1084,13 @@ pub enum Error {
     Postgres(tokio_postgres::Error),
 }
 
-impl From<deadpool::managed::builder::BuildError> for Error {}
+impl From<deadpool::managed::builder::BuildError> for crate::Error {}
 
-impl From<deadpool::managed::errors::PoolError<tokio_postgres::Error>> for Error {}
+impl From<deadpool::managed::errors::PoolError<tokio_postgres::Error>> for crate::Error {}
 
-impl From<password_hash::error::Error> for Error {}
+impl From<password_hash::error::Error> for crate::Error {}
 
-impl From<tokio_postgres::Error> for Error {}
+impl From<tokio_postgres::Error> for crate::Error {}
 
 /// Namespace status change returned after updating edge-visible namespace
 /// state.
@@ -1221,7 +1227,7 @@ impl PasswordHashing {
 }
 
 /// Result type for Ankh database operations.
-pub type Result<T> = Result<T, Error>;
+pub type Result<T> = Result<T, crate::Error>;
 
 /// Session metadata stored in the database.
 #[derive(
@@ -1468,6 +1474,10 @@ pub fn create_pg_pool_with_max_size_and_config(
     config: AnkhDbConfig,
 ) -> crate::Result<AnkhDbPool>;
 
+/// Grant runtime access to the current and future tables of a product.
+/// Apply the shared restrictions before the caller adds product restrictions.
+pub async fn grant_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Result<()>;
+
 /// Hash a raw secret for database storage.
 ///
 /// Secrets are stored as lowercase hex-encoded SHA-256 digests to avoid leaking
@@ -1478,6 +1488,18 @@ pub fn hash_secret(secret: &str) -> String;
 /// Generate a cursor string from timestamp and ID.
 #[must_use]
 pub fn make_cursor(time: &DateTime<Utc>, id: &Uuid) -> String;
+
+/// Check all three versions before writing. Return true if the caller must
+/// install Pinpoint and the product schema in this transaction.
+pub async fn migrate_identity(
+    tx: &Transaction<'_>,
+    pinpoint: i32,
+    product: i32,
+) -> crate::Result<bool>;
+
+/// Protect versions, subscription history and frozen messages. Account
+/// deletion removes dependent records through foreign keys.
+pub async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Result<()>;
 
 /// Canonical Ankh identity schema SQL.
 ///
@@ -1496,6 +1518,256 @@ pub fn transition(
     state: AccountState,
     event: AccountEvent,
 ) -> Result<AccountState, AccountTransitionError>;
+
+pub mod delivery {
+    //! Transactional dispatch of frozen releases.
+    //!
+    //! Control serializes rate reservations and mode changes. Release locks
+    //! serialize transitions from draft to confirmed or discarded and from
+    //! confirmed to cancelled. Acquire these locks before user, subscription,
+    //! recipient and attempt locks. Keep release keys stable so deletion can
+    //! record anonymous counts under a key-share lock.
+    //!
+    //! A committed claim is the only authorization to submit. The caller owns
+    //! submission and completion through shutdown. A lost result leaves the
+    //! attempt open for late evidence, never for automatic resubmission.
+
+    /// Only Send permits a provider call.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum Claim {
+        /// Submit once.
+        Send(Mail),
+        /// Rate limit applies.
+        Wait,
+        /// No pending recipient.
+        Done,
+        /// Recipient lost eligibility.
+        Skipped(Uuid),
+        /// Return an earlier test result.
+        Replay {
+            /// Test recipient.
+            recipient: Uuid,
+            /// Original attempt.
+            attempt: Uuid,
+            /// Effective attempt outcome.
+            outcome: String,
+        },
+    }
+
+    /// Authorization for subsequent single-recipient steps.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Confirmation {
+        /// Control revision required on each step.
+        pub revision: i64,
+        /// Recipients lost at confirmation, including deletions.
+        pub skipped: i64,
+        /// Confirmation discarded an empty draft.
+        pub empty: bool,
+    }
+
+    /// Explicit evidence, or a retry based on a recorded rejection.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Decision<'a> {
+        /// Verified outcome. Omit only for a recorded temporary rejection.
+        pub outcome: Option<&'a str>,
+        /// Required for acceptance.
+        pub provider_id: Option<&'a str>,
+        /// Opaque external evidence reference.
+        pub evidence: Option<&'a str>,
+        /// Request another subscriber attempt.
+        pub retry: bool,
+    }
+
+    /// Approved content and audience filter.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Draft<'a> {
+        /// Catalog key.
+        pub topic: &'a str,
+        /// Product release key.
+        pub key: &'a str,
+        /// Validated subject.
+        pub subject: &'a str,
+        /// Original source.
+        pub markdown: &'a str,
+        /// Rendered plain text with placeholders.
+        pub text_template: &'a str,
+        /// Rendered HTML with placeholders.
+        pub html_template: &'a str,
+        /// Sender at preview.
+        pub sender: &'a str,
+        /// Exclude this operator.
+        pub test_user: Option<Uuid>,
+        /// Only replace this exact draft.
+        pub replace: Option<Uuid>,
+    }
+
+    /// Dispatch refusal or storage failure.
+    #[derive(
+        Debug,
+        Display,
+        std::error::Error,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum Error {
+        /// Database operation failed.
+        #[error("database operation failed")]
+        Database(tokio_postgres::Error),
+        /// Invalid operation parameters.
+        #[error("invalid input")]
+        Invalid,
+        /// No surviving record.
+        #[error("missing record")]
+        Missing,
+        /// State or evidence does not permit this transition.
+        #[error("conflicting operation")]
+        Conflict,
+        /// Catalog, transport settings or mode block sending.
+        #[error("sending disabled")]
+        Disabled,
+        /// Control revision changed.
+        #[error("stale control revision")]
+        Revision,
+        /// No further attempt is allowed.
+        #[error("attempt limit reached")]
+        Exhausted,
+        /// A release already reserves this key.
+        #[error("existing release {0}")]
+        Existing(Uuid),
+    }
+
+    impl From<tokio_postgres::Error> for crate::delivery::Error {}
+
+    /// Frozen data for one submission. Keep the personal address out of logs.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Mail {
+        /// Recipient ID.
+        pub recipient: Uuid,
+        /// Provider call ID.
+        pub attempt: Uuid,
+        /// Verified address.
+        pub address: String,
+        /// Catalog key.
+        pub topic: String,
+        /// Frozen subject.
+        pub subject: String,
+        /// Plain text with placeholders.
+        pub text_template: String,
+        /// HTML with placeholders.
+        pub html_template: String,
+        /// Frozen sender.
+        pub sender: String,
+    }
+
+    /// Known provider response. Leave uncertain attempts open.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum Outcome<'a> {
+        /// Provider receipt.
+        Accepted(&'a str),
+        /// Sanitized temporary error code.
+        Temporary(&'a str),
+        /// Sanitized permanent error code.
+        Permanent(&'a str),
+    }
+
+    /// One operator request or one step of an authorized send loop.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum Request<'a> {
+        /// Unique test request ID.
+        Test(Uuid),
+        /// One confirmed subscriber.
+        Subscriber {
+            /// Confirmed key.
+            key: &'a str,
+            /// Control revision returned at confirmation.
+            revision: i64,
+        },
+    }
+
+    /// Application configuration for each new submission.
+    #[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Settings {
+        /// Current catalog keys.
+        pub topics: Vec<String>,
+        /// Operator account excluded from subscriber sends.
+        pub test_user: Uuid,
+        /// Configured sender.
+        pub sender: String,
+        /// Shared rate limit.
+        pub min_interval_ms: i64,
+        /// Includes the first submission.
+        pub max_attempts: i32,
+        /// Time until an open attempt appears as unknown.
+        pub deadline_secs: i32,
+    }
+
+    /// Permanently close a confirmed release. Leave open attempts intact.
+    pub async fn cancel(
+        db: &mut Client,
+        actor: Uuid,
+        id: Uuid,
+        key: &str,
+    ) -> Result<(), crate::delivery::Error>;
+
+    /// Claim one recipient. The caller retains the fresh token for submission.
+    pub async fn claim(
+        db: &mut Client,
+        actor: Uuid,
+        id: Uuid,
+        request: Request<'_>,
+        settings: &Settings,
+        digest: &[u8],
+    ) -> Result<Claim, crate::delivery::Error>;
+
+    /// Confirm the frozen audience once or continue the same release.
+    pub async fn confirm(
+        db: &mut Client,
+        actor: Uuid,
+        id: Uuid,
+        key: &str,
+        settings: &Settings,
+    ) -> Result<Confirmation, crate::delivery::Error>;
+
+    /// Free the exact draft key, even if a test has expired.
+    pub async fn discard(
+        db: &mut Client,
+        actor: Uuid,
+        id: Uuid,
+        key: &str,
+    ) -> Result<(), crate::delivery::Error>;
+
+    /// Match provider results by attempt, including after expiry and cancellation.
+    pub async fn finish(
+        db: &mut Client,
+        attempt: Uuid,
+        outcome: Outcome<'_>,
+    ) -> Result<(), crate::delivery::Error>;
+
+    /// Freeze a single statement snapshot, including exclusion counts.
+    pub async fn preview(
+        db: &mut Client,
+        actor: Uuid,
+        draft: Draft<'_>,
+    ) -> Result<Uuid, crate::delivery::Error>;
+
+    /// Record one operator decision. Replays cannot add another retry.
+    pub async fn resolve(
+        db: &mut Client,
+        actor: Uuid,
+        attempt: Uuid,
+        key: Option<&str>,
+        decision: Decision<'_>,
+        settings: Option<&Settings>,
+    ) -> Result<(), crate::delivery::Error>;
+
+    /// Change mode only at the supplied revision. Preserve the rate clock.
+    pub async fn set_mode(
+        db: &mut Client,
+        actor: Uuid,
+        mode: &str,
+        revision: i64,
+    ) -> Result<i64, crate::delivery::Error>;
+}
 
 pub mod test_support {
     //! Test database helpers for Ankh integration tests.
@@ -1555,6 +1827,16 @@ pub mod test_support {
     #[must_use]
     pub fn default_postgres_port() -> u16;
 
+    /// Run the production migrator on a new database and on a populated Ankh 2
+    /// installation with each waitlist setting. Use the product test server.
+    pub async fn rehearse_upgrade<E: Display>(
+        port: u16,
+        pinpoint_schema: &str,
+        product_schema: &str,
+        seed: &str,
+        migrate: impl AsyncFn(&mut Client, &str) -> Result<(), E>,
+    ) -> crate::Result<()>;
+
     /// Create a unique fresh database, seed it, run the callback, and drop it.
     pub async fn with_fresh_db<T, Seed, SeedFuture, Run, RunFuture>(
         seed: Seed,
@@ -1577,4 +1859,76 @@ pub mod test_support {
         RunFuture: Future<Output = crate::Result<T>>,
         Seed: FnOnce(AnkhDbPool) -> SeedFuture,
         SeedFuture: Future<Output = crate::Result<()>>;
+}
+
+pub mod topics {
+    //! Serialize consent changes on the account, then the subscription, then
+    //! pending mail. A new opt-in gets a fresh subscription ID. No old link can
+    //! affect it.
+
+    /// A refused change leaves the consent history untouched.
+    #[derive(
+        Debug,
+        Display,
+        std::error::Error,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum TopicError {
+        /// The account no longer exists.
+        #[error("account not found")]
+        Missing,
+        /// The displayed state has changed or an opt-out precludes direct
+        /// enrollment.
+        #[error("reload the account and verify the latest choice")]
+        Conflict,
+        /// Only a verified address can subscribe.
+        #[error("verify the account before subscribing")]
+        Unverified,
+        /// Storage failure.
+        #[error("email preference storage failure")]
+        Database(tokio_postgres::Error),
+    }
+
+    impl From<tokio_postgres::Error> for TopicError {}
+
+    /// Derive account identity from a session email. Never accept a user ID for
+    /// this read.
+    pub async fn preferences(
+        db: &mut AnkhDb,
+        email: &str,
+        topics: &[EmailTopic],
+    ) -> Result<EmailTopicsResponse, TopicError>;
+
+    /// Save only a choice made for this session's address, account, text and
+    /// revision.
+    pub async fn save(
+        db: &mut AnkhDb,
+        email: &str,
+        topic: &EmailTopic,
+        input: &UpdateEmailTopicRequest,
+    ) -> Result<EmailTopicPreference, TopicError>;
+
+    /// Record a verified user's direct request without overriding any later
+    /// opt-out.
+    pub async fn subscribe(
+        db: &mut AnkhDb,
+        user_id: Uuid,
+        topic: &str,
+        actor: Uuid,
+        requested_on: Option<NaiveDate>,
+    ) -> Result<Uuid, TopicError>;
+
+    /// End only the named subscription on the specified user and topic.
+    pub async fn unsubscribe(
+        db: &mut AnkhDb,
+        user_id: Uuid,
+        topic: &str,
+        subscription_id: Uuid,
+        actor: Uuid,
+    ) -> Result<bool, TopicError>;
+
+    /// End the subscription that authorized this submission, even if its topic
+    /// retired.
+    pub async fn unsubscribe_link(db: &mut AnkhDb, digest: &[u8]) -> Result<(), TopicError>;
 }

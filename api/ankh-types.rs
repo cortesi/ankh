@@ -294,6 +294,64 @@ impl TS for DeviceTokenResponse {
     const IS_ENUM: bool = false;
 }
 
+/// A purpose for which the application can send optional email.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct EmailTopic {
+    /// Stable key within the application.
+    pub key: String,
+    /// Short name of the topic.
+    pub label: String,
+    /// Consent text beside the checkbox.
+    pub description: String,
+    /// Identifies the displayed consent text.
+    pub consent_version: String,
+}
+
+impl TS for EmailTopic {
+    type OptionInnerType = EmailTopic;
+    type WithoutGenerics = EmailTopic;
+    const IS_ENUM: bool = false;
+}
+
+/// Current choice for one topic.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct EmailTopicPreference {
+    /// The current catalog entry.
+    pub topic: EmailTopic,
+    /// Whether the account subscribes at its current address.
+    pub subscribed: bool,
+    /// Revision of the latest choice, or zero before the first choice.
+    #[ts(type = "number")]
+    pub revision: i64,
+    /// An active subscription still refers to an earlier address.
+    pub address_mismatch: bool,
+}
+
+impl TS for EmailTopicPreference {
+    type OptionInnerType = EmailTopicPreference;
+    type WithoutGenerics = EmailTopicPreference;
+    const IS_ENUM: bool = false;
+}
+
+/// Email settings for the current session.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct EmailTopicsResponse {
+    /// Account that owns the choices.
+    pub user_id: UserId,
+    /// Destination for new subscriptions.
+    pub email: String,
+    /// Whether the user verified this address.
+    pub verified: bool,
+    /// Preferences in catalog order.
+    pub topics: Vec<EmailTopicPreference>,
+}
+
+impl TS for EmailTopicsResponse {
+    type OptionInnerType = EmailTopicsResponse;
+    type WithoutGenerics = EmailTopicsResponse;
+    const IS_ENUM: bool = false;
+}
+
 /// Request body for password reset email creation.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct ForgotPasswordRequest {
@@ -620,6 +678,28 @@ pub struct TokenId(pub Uuid);
 impl TS for TokenId {
     type OptionInnerType = TokenId;
     type WithoutGenerics = TokenId;
+    const IS_ENUM: bool = false;
+}
+
+/// Choice and preconditions from the displayed form.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct UpdateEmailTopicRequest {
+    /// Account shown when the user made this choice.
+    pub user_id: UserId,
+    /// Address shown on the form.
+    pub email: String,
+    /// Whether to subscribe.
+    pub subscribed: bool,
+    /// Revision shown on the form.
+    #[ts(type = "number")]
+    pub expected_revision: i64,
+    /// Version of the displayed consent text.
+    pub consent_version: String,
+}
+
+impl TS for UpdateEmailTopicRequest {
+    type OptionInnerType = UpdateEmailTopicRequest;
+    type WithoutGenerics = UpdateEmailTopicRequest;
     const IS_ENUM: bool = false;
 }
 
@@ -1413,4 +1493,152 @@ pub mod ts {
 
     /// Write the complete TypeScript declaration file to a path.
     pub fn write_typescript_declarations(path: impl AsRef<Path>) -> std::io::Result<()>;
+}
+
+pub mod update_admin {
+    //! Sysadmin API for email topics and releases.
+
+    /// Confirm, discard or cancel a release.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ConfirmRequest {
+        /// Expected release key.
+        pub confirm: String,
+    }
+
+    /// Result of a send confirmation.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ConfirmResponse {
+        /// Control revision for all subsequent steps.
+        pub revision: i64,
+        /// Recipients that no longer qualify.
+        pub skipped: i64,
+        /// No audience to send to.
+        pub empty: bool,
+    }
+
+    /// Filters for update lists. Personal identifiers go in the request body.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ListQuery {
+        /// Maximum number of records.
+        pub limit: Option<i64>,
+        /// Opaque continuation for the same filters.
+        pub cursor: Option<String>,
+        /// Topic key.
+        pub topic: Option<String>,
+        /// Subscription, recipient, or release state.
+        pub state: Option<String>,
+        /// Current eligibility.
+        pub eligible: Option<bool>,
+        /// Release key.
+        pub key: Option<String>,
+        /// Select test recipients only.
+        pub tests: Option<bool>,
+        /// Include account decisions.
+        pub history: Option<bool>,
+    }
+
+    /// Change the mode for the current product.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ModeRequest {
+        /// Requested mode.
+        pub mode: String,
+        /// Current control revision.
+        pub revision: i64,
+        /// Expected host.
+        pub confirm: String,
+    }
+
+    /// Freeze content and audience.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct PreviewRequest {
+        /// Topic key.
+        pub topic: String,
+        /// Release key.
+        pub key: String,
+        /// Subject line.
+        pub subject: String,
+        /// Markdown source.
+        pub body: String,
+        /// Existing draft to replace.
+        pub replace: Option<Uuid>,
+    }
+
+    /// Filter a release by account.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct RecipientsRequest {
+        /// Account ID or email.
+        pub user: Option<UserTargetRequest>,
+    }
+
+    /// Record evidence for an attempt or request a retry.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ResolveRequest {
+        /// Provider outcome.
+        pub outcome: Option<String>,
+        /// Provider message identifier for acceptance.
+        pub message_id: Option<String>,
+        /// Evidence reference for a new decision.
+        pub evidence: Option<String>,
+        /// Request a retry for a temporary rejection.
+        pub retry: bool,
+        /// Expected release key for a retry.
+        pub confirm: Option<String>,
+    }
+
+    /// Process at most one subscriber.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct StepRequest {
+        /// Expected release key.
+        pub confirm: String,
+        /// Control revision at confirmation.
+        pub revision: i64,
+    }
+
+    /// Result of one delivery step.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct StepResponse {
+        /// Processed recipient, if any.
+        pub recipient_id: Option<Uuid>,
+        /// Disposition of that recipient.
+        pub outcome: Option<String>,
+        /// Whether the step made a provider submission.
+        pub submitted: bool,
+        /// Whether pending subscribers remain.
+        pub pending: bool,
+        /// Earliest next claim timestamp.
+        pub next_claim_at: Option<String>,
+        /// Delay until that time on the server clock.
+        pub wait_ms: u64,
+    }
+
+    /// Record a direct request from a verified account.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct SubscribeRequest {
+        /// Verified account identifier.
+        pub user_id: Uuid,
+        /// Topic key.
+        pub topic: String,
+        /// Date of the request in YYYY-MM-DD form.
+        pub requested_on: Option<String>,
+    }
+
+    /// Send one test copy.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct TestRequest {
+        /// Idempotency key.
+        pub request: Uuid,
+    }
+
+    /// End a specific subscription.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct UnsubscribeRequest {
+        /// Current account.
+        pub user: UserTargetRequest,
+        /// Topic key.
+        pub topic: String,
+        /// Active subscription ID.
+        pub subscription: Uuid,
+        /// Expected topic key.
+        pub confirm: String,
+    }
 }

@@ -184,7 +184,7 @@ pub(super) async fn lookup(
  coalesce(d.revision,0) AS revision,d.source,{ELIGIBILITY} AS eligibility
  FROM catalog c LEFT JOIN email_subscriptions s ON s.topic=c.topic AND s.user_id=u.id AND s.ended_at IS NULL
  LEFT JOIN LATERAL (SELECT revision,source FROM email_decisions WHERE user_id=u.id AND topic=c.topic ORDER BY revision DESC LIMIT 1) d ON true
- WHERE $4::text IS NULL OR c.topic=$4) choice),'[]')
+ WHERE $4::text IS NULL OR c.topic=$4) choice),'[]'),u.verified_at IS NOT NULL
  FROM users u WHERE u.id=$3");
     let row = db
         .client()
@@ -211,6 +211,7 @@ pub(super) async fn lookup(
     result["user_id"] = json!(id);
     result["email"] = json!(row.try_get::<_, String>(0)?);
     result["account_state"] = json!(row.try_get::<_, String>(1)?);
+    result["verified"] = json!(row.try_get::<_, bool>(3)?);
     result["choices"] = row.try_get::<_, Value>(2)?;
     Ok(created(id, result))
 }

@@ -87,6 +87,17 @@ pub(super) async fn doctor(Extension(state): Extension<AnkhWebState>) -> Reply {
     let branding = mail.branding();
     let mut result = json!({"host":host(&state).unwrap_or_default(),"origin":mail.link_url(""),"public_link_origin":mail.link_url(""),"product":branding.app_name,
  "schema_version":version,"transport":mail.topic_transport(),"sender":branding.sender,"test_user_id":cfg.test_user_id,"min_interval_ms":cfg.min_interval_ms,"max_attempts":cfg.max_attempts,"missing":blockers(&state),"mode":"off","revision":0});
+    if let Some(id) = cfg.test_user_id {
+        result["test_user_active"] = json!(
+            db.client()
+                .query_opt(
+                    "SELECT FROM users WHERE id=$1 AND account_state='active'",
+                    &[&id]
+                )
+                .await?
+                .is_some()
+        );
+    }
     if version >= Some(3)
         && let Some(row) = db
             .client()

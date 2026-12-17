@@ -3,6 +3,7 @@
 
 use ankh_db::{
     AnkhDb,
+    test_support::default_postgres_port,
     topics::{self, TopicError},
 };
 use ankh_testdata::{ALICE_SESSION_TOKEN, BOB_SESSION_TOKEN};
@@ -38,7 +39,7 @@ fn catalog(fresh: &FreshDb) -> TestAppHarness {
     let pool = ankh_db::create_pg_pool_with_max_size(
         format!(
             "host=localhost port={} dbname={}",
-            ankh_db::test_support::default_postgres_port(),
+            default_postgres_port(),
             fresh.database_name()
         ),
         2,

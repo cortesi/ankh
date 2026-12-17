@@ -1,6 +1,6 @@
 //! Product configuration for optional mail. The database controls the sending
 //! mode.
-use std::{collections::HashSet, env, time::Instant};
+use std::{collections::HashSet, env, str::FromStr, time::Instant};
 
 use ankh_types::EmailTopic;
 use axum::{
@@ -44,14 +44,11 @@ impl UpdatesConfig {
                 consent_version: "1".into(),
             }],
             settings_path: settings_path.into(),
-            test_user_id: setting("UPDATES_TEST_USER_ID")?,
-            min_interval_ms: setting("UPDATES_MIN_INTERVAL_MS")?.unwrap_or(1000),
-            max_attempts: setting("UPDATES_MAX_ATTEMPTS")?.unwrap_or(3),
+            test_user_id: setting("UPDATES_TEST_USER_ID"),
+            min_interval_ms: setting("UPDATES_MIN_INTERVAL_MS").unwrap_or_default(),
+            max_attempts: setting("UPDATES_MAX_ATTEMPTS").unwrap_or_default(),
         };
         config.validate()?;
-        if config.min_interval_ms <= 0 || config.max_attempts <= 0 {
-            return Err(UpdatesConfigError("send limits must be positive"));
-        }
         Ok(config)
     }
 
@@ -76,13 +73,10 @@ impl UpdatesConfig {
     }
 }
 
-/// Missing settings use defaults. Malformed settings stop startup.
-fn setting<T: std::str::FromStr>(key: &'static str) -> Result<Option<T>, UpdatesConfigError> {
-    match env::var(key) {
-        Ok(v) => v.parse().map(Some).map_err(|_| UpdatesConfigError(key)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(UpdatesConfigError(key)),
-    }
+/// Missing or malformed settings block optional mail only. Doctor lists each
+/// blocker.
+fn setting<T: FromStr>(key: &str) -> Option<T> {
+    env::var(key).ok()?.parse().ok()
 }
 
 /// Log route patterns only. A fallback request may contain a bearer token.

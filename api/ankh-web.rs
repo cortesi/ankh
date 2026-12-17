@@ -9,7 +9,6 @@
 
 use std::{
     collections::HashMap,
-    error::Error,
     fmt::{Debug, Display},
     net::IpAddr,
     num::NonZeroU32,
@@ -17,12 +16,13 @@ use std::{
     sync::Arc,
 };
 
-use ankh_db::{AnkhDbPool, DeviceSession, Session, SysadminInfo};
-use ankh_mail::{Email, MailBranding, MailCatalog, Mailer};
-use ankh_types::{DeviceSessionId, NamespaceId, SysadminId, UserId};
-use axum::{HeaderMap, Router};
+use ankh_db::{AnkhDbPool, DeviceSession, Session, SysadminInfo, topics::TopicError};
+use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
+use ankh_types::{DeviceSessionId, EmailTopic, NamespaceId, SysadminId, UserId};
+use axum::{HeaderMap, Next, Request, Response, Router};
 use axum_core::{extract::FromRequestParts, response::into_response::IntoResponse};
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 /// Sink for admin audit events.
 #[async_trait]
@@ -36,6 +36,12 @@ pub trait AdminAudit: Send + Sync {
 pub trait MailTransport: Send + Sync {
     /// Send an email message.
     async fn send(&self, email: &Email) -> ankh_mail::Result<()>;
+
+    /// Submit a single topic message.
+    async fn send_topic(&self, _email: &TopicEmail) -> TopicOutcome {}
+
+    /// Return the transport name if the backend supports topic mail.
+    fn topic_transport(&self) -> Option<&'static str> {}
 }
 
 impl<T> MailTransport for T where T: Mailer + Send + Sync {}
@@ -162,6 +168,12 @@ impl AdminError {
     pub fn with_request_id(self, request_id: impl Into<String>) -> Self;
 }
 
+impl From<TopicError> for AdminError {}
+
+impl From<ankh_db::delivery::Error> for AdminError {}
+
+impl From<tokio_postgres::Error> for AdminError {}
+
 impl IntoResponse for AdminError {}
 
 /// Result type for admin API handlers.
@@ -178,6 +190,8 @@ pub type AdminResult<T> = Result<T, AdminError>;
     swc_common::sync::single::Sync,
 )]
 pub struct AnkhWebConfig {
+    /// Optional email topics and dispatch settings.
+    pub updates: UpdatesConfig,
     /// Cookie behavior.
     pub cookie: CookieConfig,
     /// Device authorization behavior.
@@ -206,6 +220,10 @@ impl AnkhWebState {
     /// Return the Ankh identity database pool.
     #[must_use]
     pub fn db_pool(&self) -> &AnkhDbPool;
+
+    /// Stop accepting submissions and let committed attempts finish before
+    /// shutdown.
+    pub async fn drain_updates(&self);
 
     /// Return the installed product hooks.
     #[must_use]
@@ -247,7 +265,13 @@ impl AnkhWebState {
 }
 
 /// Public API error type that can be converted into an HTTP response.
-#[derive(Debug, Display, Error, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[derive(
+    Debug,
+    Display,
+    std::error::Error,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
 pub struct ApiError {/* private fields */}
 
 impl ApiError {
@@ -416,6 +440,10 @@ impl MailState {
     #[must_use]
     pub fn action_url(&self, path: &str, token: &str) -> String;
 
+    /// Branding for a release preview.
+    #[must_use]
+    pub fn branding(&self) -> &MailBranding;
+
     /// Build mail state from an already shared transport.
     #[must_use]
     pub fn from_transport(
@@ -444,6 +472,13 @@ impl MailState {
 
     /// Send a rendered email.
     pub async fn send(&self, email: &Email) -> ApiResult<()>;
+
+    /// Submit one reviewed message.
+    pub async fn send_topic(&self, email: &TopicEmail) -> TopicOutcome;
+
+    /// Name of the configured topic backend.
+    #[must_use]
+    pub fn topic_transport(&self) -> Option<&'static str>;
 }
 
 /// Hook payload for namespace deletion.
@@ -583,6 +618,50 @@ where
     type Rejection = AdminError;
 }
 
+/// A product's topics and limits. Without an operator account the service
+/// cannot send.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub struct UpdatesConfig {
+    /// Display in this order. Empty catalogs disable enrollment.
+    pub topics: Vec<EmailTopic>,
+    /// Product-local operator account, excluded from subscriber mail.
+    pub test_user_id: Option<Uuid>,
+    /// Minimum time between any two submissions in this database.
+    pub min_interval_ms: i64,
+    /// Total submissions allowed per subscriber and release.
+    pub max_attempts: i32,
+    /// Product-local path for the account preferences link.
+    pub settings_path: String,
+}
+
+impl UpdatesConfig {
+    /// Read the deployment limits and optional test account for a single
+    /// product topic.
+    pub fn app_updates(description: &str, settings_path: &str) -> Result<Self, UpdatesConfigError>;
+
+    /// Reject duplicate keys and missing consent text before serving a request.
+    pub fn validate(&self) -> Result<(), UpdatesConfigError>;
+}
+
+/// The caller supplied an invalid catalog or deployment setting.
+#[derive(
+    Debug,
+    Display,
+    std::error::Error,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+#[error("invalid email updates setting: {0}")]
+pub struct UpdatesConfigError(_);
+
 /// Build the mountable Ankh admin router under `/admin/v1`.
 pub fn admin_router() -> Router;
 
@@ -596,6 +675,9 @@ pub async fn emit_admin_audit(state: &AnkhWebState, event: AdminAuditEvent);
 pub fn router<S>() -> Router<S>
 where
     S: 'static + Clone + Send + Sync;
+
+/// Log route patterns only. A fallback request may contain a bearer token.
+pub async fn trace_request(request: Request, next: Next) -> Response;
 
 pub mod test_support {
     //! In-process router and application harness used by tests and the demo server.

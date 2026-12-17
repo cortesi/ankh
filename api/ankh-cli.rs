@@ -11,6 +11,7 @@
 use std::{
     collections::HashMap,
     fmt::{Debug, Display},
+    num::NonZeroU64,
     ops::Deref,
     path::{Path, PathBuf},
 };
@@ -33,6 +34,7 @@ use serde_core::{
     de::{Deserialize, DeserializeOwned},
     ser::Serialize,
 };
+use uuid::Uuid;
 
 /// Trait for types that can be rendered.
 pub trait Render {
@@ -222,6 +224,12 @@ impl Subcommand for AuthCommand {}
 /// Common top-level commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub enum CommonCommand {
+    /// Manage email topics and releases.
+    Updates {
+        /// Operation to perform.
+        #[command(subcommand)]
+        command: UpdatesCommand,
+    },
     /// Authentication commands.
     Auth {
         /// Subcommand to run.
@@ -404,6 +412,12 @@ pub enum Error {
         /// Error message from API.
         message: String,
     },
+    /// A send ended with unfinished work.
+    #[error("incomplete: inspect the release with updates show {0}")]
+    Incomplete(Uuid),
+    /// The operator supplied incompatible arguments.
+    #[error("invalid_input: {0}")]
+    InvalidInput(&'static str),
     /// IO error.
     #[error("io error: {0}")]
     Io(std::io::Error),
@@ -562,6 +576,27 @@ pub struct ListUsersParams {
     /// Email filter.
     pub email: Option<String>,
 }
+
+/// Control the update service.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum ModeCommand {
+    /// Change the mode for this product.
+    Set {
+        /// New mode.
+        #[arg(value_parser=["off","test","live"])]
+        mode: String,
+        /// Current mode revision.
+        #[arg(long)]
+        revision: i64,
+        /// Exact host from doctor.
+        #[arg(long)]
+        confirm: String,
+    },
+}
+
+impl FromArgMatches for ModeCommand {}
+
+impl Subcommand for ModeCommand {}
 
 /// Organization invite commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -824,6 +859,205 @@ pub enum SysadminsCommand {
 impl FromArgMatches for SysadminsCommand {}
 
 impl Subcommand for SysadminsCommand {}
+
+/// Manage email subscriptions and releases.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum UpdatesCommand {
+    /// Control which messages can be sent.
+    Mode {
+        /// Mode operation.
+        #[command(subcommand)]
+        command: ModeCommand,
+    },
+    /// Inspect configuration and mode without sending mail.
+    Doctor,
+    /// List topics or inspect one topic.
+    Topics {
+        /// Topic key.
+        topic: Option<String>,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// Show account preferences and eligibility.
+    User {
+        /// Account UUID or email.
+        user: String,
+        /// Topic key.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Include the decision history.
+        #[arg(long)]
+        history: bool,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// List subscriptions.
+    Subscribers {
+        /// Topic key.
+        topic: String,
+        /// Filter by state.
+        #[arg(long,value_parser=["active","ended"],default_value="active")]
+        state: String,
+        /// Filter by current eligibility.
+        #[arg(long,value_parser=["yes","no"])]
+        eligible: Option<String>,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// Record a direct request from a verified account.
+    Subscribe {
+        /// Verified account UUID.
+        user_uuid: Uuid,
+        /// Topic key.
+        topic: String,
+        /// Date of the direct request (YYYY-MM-DD).
+        #[arg(long)]
+        requested_on: Option<String>,
+    },
+    /// End the named subscription.
+    Unsubscribe {
+        /// Account UUID or email.
+        user: String,
+        /// Topic key.
+        topic: String,
+        /// Active subscription UUID.
+        #[arg(long)]
+        subscription: Uuid,
+        /// Exact topic key.
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Find drafts and releases, including cancelled and discarded records.
+    Releases {
+        /// Topic key.
+        #[arg(long)]
+        topic: Option<String>,
+        /// Release key.
+        #[arg(long)]
+        key: Option<String>,
+        /// Filter by state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// Freeze the message and its audience.
+    Preview {
+        /// Topic key.
+        topic: String,
+        /// Release key.
+        #[arg(long)]
+        key: String,
+        /// Message subject.
+        #[arg(long)]
+        subject: String,
+        /// Markdown file or - for standard input.
+        #[arg(long)]
+        body: PathBuf,
+        /// Existing draft UUID to replace.
+        #[arg(long)]
+        replace: Option<Uuid>,
+    },
+    /// Inspect a draft or release.
+    Show {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Show one stored body with placeholder links.
+        #[arg(long,value_parser=["text","html","markdown"])]
+        part: Option<String>,
+    },
+    /// Discard a draft and free its key.
+    Discard {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Exact release key.
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Send one marked copy to the configured test account.
+    Test {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Reuse a test request UUID.
+        #[arg(long)]
+        request: Option<Uuid>,
+    },
+    /// Confirm or resume a release.
+    Send {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Exact release key.
+        #[arg(long)]
+        confirm: String,
+        /// Stop after this many submissions.
+        #[arg(long)]
+        max_messages: Option<NonZeroU64>,
+    },
+    /// Stop a confirmed release permanently.
+    Cancel {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Exact release key.
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Inspect frozen subscribers or tests.
+    Recipients {
+        /// Draft or release UUID.
+        id: Uuid,
+        /// Filter by state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Filter by current eligibility.
+        #[arg(long,value_parser=["yes","no"])]
+        eligible: Option<String>,
+        /// Account UUID or email.
+        #[arg(long)]
+        user: Option<String>,
+        /// Select tests only.
+        #[arg(long)]
+        tests: bool,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// List attempts for one recipient.
+    Attempts {
+        /// Recipient UUID.
+        recipient_id: Uuid,
+        /// Page through the results.
+        #[command(flatten)]
+        page: ListArgs,
+    },
+    /// Record an outcome or retry a temporary rejection.
+    Resolve {
+        /// Attempt UUID.
+        attempt_id: Uuid,
+        /// Provider outcome.
+        #[arg(long,value_parser=["accepted","temporary","permanent"],requires="evidence",required_unless_present="retry")]
+        outcome: Option<String>,
+        /// Provider ID for an accepted message.
+        #[arg(long, requires = "outcome", required_if_eq("outcome", "accepted"))]
+        message_id: Option<String>,
+        /// Evidence reference.
+        #[arg(long, requires = "outcome")]
+        evidence: Option<String>,
+        /// Requeue a temporary rejection.
+        #[arg(long, requires = "confirm")]
+        retry: bool,
+        /// Exact release key.
+        #[arg(long, requires = "retry")]
+        confirm: Option<String>,
+    },
+}
+
+impl FromArgMatches for UpdatesCommand {}
+
+impl Subcommand for UpdatesCommand {}
 
 /// User management commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]

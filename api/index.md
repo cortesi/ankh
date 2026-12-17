@@ -22,7 +22,7 @@ Transactional mail rendering, delivery, and test capture.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-mail-ses, ankh-web
-- Items: 42
+- Items: 52
 - Exposes: chrono
 
 ## ankh-mail-ses
@@ -52,7 +52,7 @@ Shared API payload and identifier types for Ankh services.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web
-- Items: 317
+- Items: 345
 - Exposes: chrono, serde_core, swc_common, ts-rs, uuid
 
 ## ankh-cli
@@ -63,8 +63,8 @@ Shared command-line administration plumbing for Ankh consumers.
 - Workspace dependencies: ankh-types
 - Workspace dependents: none
 - Unnameable: crate::output::RenderTable
-- Items: 88
-- Exposes: ankh-types, chrono, clap_builder, http, inquire, reqwest, serde_core, serde_json, swc_common, toml
+- Items: 90
+- Exposes: ankh-types, chrono, clap_builder, http, inquire, reqwest, serde_core, serde_json, swc_common, toml, uuid
 
 ## ankh-db
 
@@ -73,7 +73,7 @@ Canonical Ankh identity database schema and query layer.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
-- Items: 175
+- Items: 202
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata
@@ -93,8 +93,8 @@ Shared Ankh web services, extractors, routers, hooks, and audit seams.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-db, ankh-mail, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo
-- Items: 93
-- Exposes: ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common
+- Items: 104
+- Exposes: ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common, tokio-postgres, uuid
 
 ## ankh-demo
 
@@ -104,8 +104,8 @@ Library backing the local Ankh demo server.
 - Binaries: ankh-demo
 - Workspace dependencies: ankh-db, ankh-mail, ankh-testdata, ankh-web
 - Workspace dependents: none
-- Items: 5
-- Exposes: ankh-db, ankh-testdata, axum
+- Items: 6
+- Exposes: ankh-db, ankh-testdata, ankh-web, axum
 
 ## ankh-xtask
 

@@ -19,6 +19,7 @@ use std::{error::Error, path::PathBuf};
 
 use ankh_db::AnkhDbPool;
 use ankh_testdata::SeededIdentityIds;
+use ankh_web::{AnkhWebState, UpdatesConfig, UpdatesConfigError};
 use axum::Router;
 
 /// Database that `cargo xtask db start` provisions and the demo connects to.
@@ -30,6 +31,7 @@ pub const MAIL_OUT_DIR: &str = "tmp/mail";
 
 /// Build the merged public + admin router wired to demo-friendly state, with
 /// the built `@ankh/demo-web` single-page app served as the fallback.
+/// Call `drain_updates` on the returned state when the server stops.
 ///
 /// `base_url` should match the address the server will actually be reached at
 /// so links in captured mail are clickable; `mail_dir` receives [`DevMailer`]
@@ -40,7 +42,11 @@ pub fn build_app(
     pool: AnkhDbPool,
     base_url: &str,
     mail_dir: impl Into<PathBuf>,
-) -> Result<Router, Box<dyn Error>>;
+    updates: UpdatesConfig,
+) -> Result<(Router, AnkhWebState), Box<dyn Error>>;
+
+/// Load the demo catalog and deployment settings.
+pub fn demo_updates() -> Result<UpdatesConfig, UpdatesConfigError>;
 
 /// Directory the built `@ankh/demo-web` bundle is emitted to (see its
 /// `vite.config.ts`).

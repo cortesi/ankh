@@ -30,8 +30,11 @@ pub enum TopicError {
 
 /// Account snapshot taken under the user lock.
 struct Owner {
+    /// Stable account identifier.
     id: Uuid,
+    /// Current account email.
     address: String,
+    /// Whether this address was verified.
     verified: bool,
 }
 
@@ -54,8 +57,11 @@ async fn owner(tx: &Transaction<'_>, id: Uuid) -> Result<Owner, TopicError> {
 
 /// Choice and revision for one topic.
 struct Choice {
+    /// Open subscription, if any.
     active: Option<Uuid>,
+    /// The address has changed since opt-in.
     mismatch: bool,
+    /// Last decision, or zero before the first choice.
     revision: i64,
 }
 

@@ -137,7 +137,8 @@ pub(super) async fn attempts(
         .await?
         .ok_or_else(missing)?;
     let rows=db.client().query("SELECT to_jsonb(report),to_jsonb(report.attempt_no) FROM (
- SELECT id,recipient_id,attempt_no,actor_id,started_at,deadline,finished_at,
+ SELECT (SELECT e.sender FROM email_recipients r JOIN email_releases e ON e.id=r.release_id WHERE r.id=$1) AS sender,
+ id,recipient_id,attempt_no,actor_id,started_at,deadline,finished_at,
  CASE WHEN outcome='in-flight' AND deadline<=statement_timestamp() THEN 'unknown' ELSE outcome END AS outcome,
  provider_id,error_code,resolved_by,resolved_at,evidence_ref,retry_requested
  FROM email_attempts WHERE recipient_id=$1 AND attempt_no>coalesce($2::integer,0)
