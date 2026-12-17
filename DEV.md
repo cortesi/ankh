@@ -100,7 +100,7 @@ Ankh is developed as a sibling checkout beside its consumers:
 ../ankh
 ../pinpoint
 ../restless
-../verber-mono/verber-web
+../verber-mono/site
 ```
 
 `pinpoint` is a module: it adds the bug reporter to each leaf on top of Ankh
@@ -115,7 +115,7 @@ Both leaves build against most Ankh crates and the `@ankh/*` frontend packages,
 so any change to a consumed surface is a breaking change. Before committing such
 a change:
 
-- Update `../restless` and `../verber-mono/verber-web` in the same change.
+- Update `../restless` and `../verber-mono/site` in the same change.
 - Remember that `ankh-types` DTO changes force each leaf to regenerate its
   checked-in `generated.d.ts` (the leaves prepend Ankh's shared declarations to
   their own product declarations).

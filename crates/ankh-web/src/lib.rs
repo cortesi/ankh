@@ -10,6 +10,8 @@ mod hooks;
 mod mail;
 mod services;
 mod state;
+mod updates;
+pub use updates::{UpdatesConfig, UpdatesConfigError, trace_request};
 /// In-process router and application harness used by tests and the demo server.
 pub mod test_support;
 

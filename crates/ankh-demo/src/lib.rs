@@ -14,7 +14,7 @@ use std::{error::Error, path::PathBuf};
 use ankh_db::AnkhDbPool;
 use ankh_mail::{DevMailer, MailBranding, MailCatalog, PublicBaseUrl};
 use ankh_testdata::{ADMIN, ALICE, BOB, DEFAULT_ORG, MAIL, SeededIdentityIds};
-use ankh_web::{AnkhWebConfig, AnkhWebState, CookieConfig, MailState, admin_router, router};
+use ankh_web::{AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, admin_router, router};
 use axum::{Extension, Router};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -74,7 +74,14 @@ fn build_state(
     let branding = MailBranding::new("Ankh Demo", public_base_url, MAIL.sender, MAIL.support);
     let mail = MailState::new(DevMailer::new(mail_dir), MailCatalog::shared(), branding);
 
+    let mut updates = UpdatesConfig::app_updates("Send me Ankh demo updates.", "/")?;
+    let mut second=updates.topics[0].clone();
+    second.key="demo-news".into();
+    second.label="Demo news".into();
+    second.description="Send me news about the demo.".into();
+    updates.topics.push(second);
     let config = AnkhWebConfig {
+        updates,
         cookie: CookieConfig {
             secure: false,
             ..CookieConfig::default()

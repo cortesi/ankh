@@ -1,8 +1,10 @@
 //! Shared Ankh web application state.
 
 use std::{
+    future::Future,
     num::NonZeroU32,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use ankh_constants::{
@@ -11,7 +13,10 @@ use ankh_constants::{
     SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE,
 };
 use ankh_db::AnkhDbPool;
+use tokio::{task::JoinHandle, time::timeout};
+use tokio_util::task::TaskTracker;
 
+use super::updates::UpdatesConfig;
 use crate::{
     admin::{AdminAudit, TracingAdminAudit},
     auth::RateLimiters,
@@ -120,6 +125,8 @@ impl Default for RateLimitConfig {
 /// Shared Ankh web configuration.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnkhWebConfig {
+    /// Optional email topics and dispatch settings.
+    pub updates: UpdatesConfig,
     /// Cookie behavior.
     pub cookie: CookieConfig,
     /// Device authorization behavior.
@@ -135,6 +142,9 @@ pub struct AnkhWebConfig {
 /// independent rate limiters.
 #[derive(Clone)]
 pub struct AnkhWebState {
+    /// Serialize task registration with shutdown. Network I/O runs outside the
+    /// lock.
+    submissions: Arc<Mutex<TaskTracker>>,
     /// Ankh identity database pool.
     db_pool: AnkhDbPool,
     /// Mail renderer and transport.
@@ -163,8 +173,13 @@ impl AnkhWebState {
     /// Build shared web state with explicit config and no-op hooks.
     #[must_use]
     pub fn with_config(db_pool: AnkhDbPool, mail: MailState, config: AnkhWebConfig) -> Self {
+        config
+            .updates
+            .validate()
+            .expect("invalid email topic catalog");
         let rate_limiters = Arc::new(RateLimiters::new(&config.rate_limits));
         Self {
+            submissions: Arc::new(Mutex::new(TaskTracker::new())),
             db_pool,
             mail,
             config,
@@ -173,6 +188,33 @@ impl AnkhWebState {
             admin_audit: Arc::new(TracingAdminAudit),
             hook_failures: Arc::new(Mutex::new(Vec::new())),
             audit_failures: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Registration and shutdown share a lock so no task can start after a
+    /// drain.
+    pub(crate) fn track<F>(&self, work: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let tasks = self.submissions.lock().expect("submission tracker lock");
+        (!tasks.is_closed()).then(|| tasks.spawn(work))
+    }
+
+    /// Stop accepting submissions and let committed attempts finish before
+    /// shutdown.
+    pub async fn drain_updates(&self) {
+        let tasks = {
+            let tasks = self.submissions.lock().expect("submission tracker lock");
+            tasks.close();
+            tasks.clone()
+        };
+        if timeout(Duration::from_secs(25), tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown left unresolved email attempts");
         }
     }
 

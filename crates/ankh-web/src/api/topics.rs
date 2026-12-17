@@ -1,0 +1,168 @@
+//! Authenticated preferences and anonymous, single-subscription unsubscribe
+//! links.
+use ankh_db::{
+    AnkhDb,
+    topics::{self, TopicError},
+};
+use ankh_types::{EmailTopicPreference, EmailTopicsResponse, UpdateEmailTopicRequest};
+use axum::{
+    Extension, Form, Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request},
+    http::{
+        StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY},
+    },
+    response::{Html, IntoResponse, Response},
+    routing,
+};
+use sha2::{Digest, Sha256};
+
+use crate::{AnkhWebState, ApiError, ApiResult, RequireSession};
+
+/// The unsubscribe endpoints never resolve the browser session.
+pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    Router::new()
+        .route("/api/v1/me/email-topics", routing::get(list))
+        .route("/api/v1/me/email-topics/{key}", routing::put(save))
+        .route(
+            "/api/v1/email/unsubscribe/{token}",
+            routing::get(form)
+                .post(unsubscribe)
+                .layer(DefaultBodyLimit::max(8192)),
+        )
+}
+
+/// Map storage errors to non-identifying messages.
+fn refusal(e: TopicError) -> ApiError {
+    match e {
+        TopicError::Missing => ApiError::not_found("Account no longer exists"),
+        TopicError::Conflict => ApiError::conflict("Reload email settings and choose again"),
+        TopicError::Unverified => ApiError::forbidden("Verify your email to subscribe"),
+        TopicError::Database(_) => ApiError::internal("Could not access email settings"),
+    }
+}
+
+/// Acquire a connection without exposing database details.
+async fn connect(state: &AnkhWebState) -> ApiResult<AnkhDb> {
+    state
+        .db_pool()
+        .get()
+        .await
+        .map_err(|_| ApiError::service_unavailable("Email settings unavailable"))
+}
+
+/// Return only topics in the current product catalog.
+async fn list(
+    Extension(state): Extension<AnkhWebState>,
+    RequireSession(session): RequireSession,
+) -> ApiResult<impl IntoResponse> {
+    let settings: EmailTopicsResponse = topics::preferences(
+        &mut connect(&state).await?,
+        &session.email,
+        &state.config().updates.topics,
+    )
+    .await
+    .map_err(refusal)?;
+    Ok(([(CACHE_CONTROL, "no-store")], Json(settings)))
+}
+
+/// Save a preference under the authenticated user's lock.
+async fn save(
+    Extension(state): Extension<AnkhWebState>,
+    RequireSession(session): RequireSession,
+    Path(key): Path<String>,
+    Json(input): Json<UpdateEmailTopicRequest>,
+) -> ApiResult<Json<EmailTopicPreference>> {
+    let topic = state
+        .config()
+        .updates
+        .topics
+        .iter()
+        .find(|t| t.key == key)
+        .ok_or_else(|| ApiError::not_found("Unknown email topic"))?;
+    topics::save(&mut connect(&state).await?, &session.email, topic, &input)
+        .await
+        .map(Json)
+        .map_err(refusal)
+}
+
+/// Never embed the token, a destination or a remote resource.
+fn page(status: StatusCode, body: &'static str) -> Response {
+    (
+        status,
+        [
+            (CACHE_CONTROL, "no-store"),
+            (REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(body),
+    )
+        .into_response()
+}
+
+/// GET and HEAD cannot change consent, including visits from scanners.
+async fn form() -> Response {
+    page(
+        StatusCode::OK,
+        r#"<!doctype html><html lang="en"><title>Email updates</title><form method="post"><button type="submit" name="List-Unsubscribe" value="One-Click">Unsubscribe</button></form></html>"#,
+    )
+}
+
+/// Require exactly one named field, with no attachments.
+async fn one_click(req: Request) -> bool {
+    const FIELD: &str = "List-Unsubscribe";
+    const VALUE: &str = "One-Click";
+    if req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("multipart/form-data"))
+        })
+    {
+        let Ok(mut body) = Multipart::from_request(req, &()).await else {
+            return false;
+        };
+        let Ok(Some(field)) = body.next_field().await else {
+            return false;
+        };
+        if field.name() != Some(FIELD)
+            || field.file_name().is_some()
+            || !matches!(field.text().await.as_deref(), Ok(VALUE))
+        {
+            return false;
+        }
+        matches!(body.next_field().await, Ok(None))
+    } else {
+        let Ok(Form(fields)) = Form::<Vec<(String, String)>>::from_request(req, &()).await else {
+            return false;
+        };
+        matches!(fields.as_slice(),[(key,value)] if key==FIELD && value==VALUE)
+    }
+}
+
+/// Ignore cookies and respond identically to expired, repeated and successful
+/// links.
+async fn unsubscribe(
+    Extension(state): Extension<AnkhWebState>,
+    Path(token): Path<String>,
+    req: Request,
+) -> Response {
+    if !one_click(req).await {
+        return page(StatusCode::BAD_REQUEST, "Invalid unsubscribe request");
+    }
+    let Ok(mut db) = connect(&state).await else {
+        return page(StatusCode::SERVICE_UNAVAILABLE, "Please try again");
+    };
+    if topics::unsubscribe_link(&mut db, &Sha256::digest(token.as_bytes()))
+        .await
+        .is_err()
+    {
+        return page(StatusCode::SERVICE_UNAVAILABLE, "Please try again");
+    }
+    page(
+        StatusCode::OK,
+        "If the subscription was active, it has been cancelled.",
+    )
+}

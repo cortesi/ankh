@@ -10,6 +10,7 @@ mod pool;
 mod schema;
 mod support;
 pub mod test_support;
+pub mod topics;
 
 use std::{result, time::Duration};
 
@@ -840,9 +841,9 @@ mod tests {
         }
     }
 
-    /// Proves the version constant names the account state schema.
+    /// Proves the version constant names the email subscription schema.
     #[test]
-    fn schema_version_is_two() {
-        assert_eq!(ANKH_SCHEMA_VERSION, 2);
+    fn schema_version_is_three() {
+        assert_eq!(ANKH_SCHEMA_VERSION, 3);
     }
 }

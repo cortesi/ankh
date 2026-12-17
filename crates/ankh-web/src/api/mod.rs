@@ -3,6 +3,7 @@
 mod auth_routes;
 mod device_routes;
 mod org_routes;
+mod topics;
 
 use std::{error::Error, fmt};
 
@@ -172,6 +173,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
+        .merge(topics::router())
         .route("/api/v1/auth/signup", routing::post(auth_routes::signup))
         .route("/api/v1/auth/login", routing::post(auth_routes::login))
         .route("/api/v1/auth/logout", routing::post(auth_routes::logout))

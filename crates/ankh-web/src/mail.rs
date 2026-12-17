@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use ankh_mail::{Email, MailBranding, MailCatalog, Mailer};
+use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
 use async_trait::async_trait;
 
 use crate::api::{ApiError, ApiResult};
@@ -10,6 +10,14 @@ use crate::api::{ApiError, ApiResult};
 /// Object-safe mail transport used by web state.
 #[async_trait]
 pub trait MailTransport: Send + Sync {
+    /// Submit a single topic message.
+    async fn send_topic(&self, _email: &TopicEmail) -> TopicOutcome {
+        TopicOutcome::Permanent("disabled".into())
+    }
+    /// Return the transport name if the backend supports topic mail.
+    fn topic_transport(&self) -> Option<&'static str> {
+        None
+    }
     /// Send an email message.
     async fn send(&self, email: &Email) -> ankh_mail::Result<()>;
 }
@@ -21,6 +29,12 @@ where
 {
     async fn send(&self, email: &Email) -> ankh_mail::Result<()> {
         Mailer::send(self, email).await
+    }
+    async fn send_topic(&self, email: &TopicEmail) -> TopicOutcome {
+        Mailer::send_topic(self, email).await
+    }
+    fn topic_transport(&self) -> Option<&'static str> {
+        Mailer::topic_transport(self)
     }
 }
 
@@ -87,6 +101,20 @@ impl MailState {
         self.branding.action_url(path, token)
     }
 
+    /// Branding for a release preview.
+    #[must_use]
+    pub fn branding(&self) -> &MailBranding {
+        &self.branding
+    }
+    /// Submit one reviewed message.
+    pub async fn send_topic(&self, email: &TopicEmail) -> TopicOutcome {
+        self.transport.send_topic(email).await
+    }
+    /// Name of the configured topic backend.
+    #[must_use]
+    pub fn topic_transport(&self) -> Option<&'static str> {
+        self.transport.topic_transport()
+    }
     /// Send a rendered email.
     pub async fn send(&self, email: &Email) -> ApiResult<()> {
         self.transport

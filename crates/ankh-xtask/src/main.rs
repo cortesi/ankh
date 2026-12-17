@@ -24,7 +24,7 @@ const DEFAULT_POSTGRES_PORT: u16 = 55_435;
 /// `ankh_db::test_support::POSTGRES_PORT_ENV_VAR`).
 const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
 /// Current Ankh schema version (mirrors `ankh_db::ANKH_SCHEMA_VERSION`).
-const ANKH_SCHEMA_VERSION: i32 = 2;
+const ANKH_SCHEMA_VERSION: i32 = 3;
 /// Local Ankh test database name.
 const TEST_DATABASE_NAME: &str = "ankh-test";
 /// Relative path to local Postgres data.
@@ -34,7 +34,8 @@ const POSTGRES_SOCKET_RELATIVE_PATH: &str = "tmp/run";
 /// Relative path to local Postgres logs.
 const POSTGRES_LOG_RELATIVE_PATH: &str = "tmp/logs/postgres.log";
 /// SQL used to reset the local Ankh test database.
-const DROP_TABLES_SQL: &str = "DROP TABLE IF EXISTS org_invites, org_members, organizations, sysadmin_tokens, sysadmins, \
+const DROP_TABLES_SQL: &str = "DROP TABLE IF EXISTS email_deleted_counts, email_attempts, email_recipients, \
+     email_releases, email_dispatch_control, email_decisions, email_subscriptions, org_invites, org_members, organizations, sysadmin_tokens, sysadmins, \
      invites, tokens, sessions, device_sessions, device_auth_grants, users, namespaces, \
      ankh_settings, ankh_schema_version CASCADE";
 
@@ -203,7 +204,7 @@ fn build_demo_frontend() -> Result<(), Box<dyn Error>> {
 
 /// Consumer checkouts validated by `check-siblings`, relative to the Ankh
 /// root's parent: the leaves and the modules.
-const SIBLING_CONSUMERS: [&str; 3] = ["pinpoint", "restless", "verber-mono/verber-web"];
+const SIBLING_CONSUMERS: [&str; 3] = ["pinpoint", "restless", "verber-mono/site"];
 
 /// Run each present consumer's own `tidy` and `test` gates against this
 /// Ankh tree.
