@@ -1,10 +1,12 @@
 //! Draft control, explicit recovery and one submission per claim.
 
-use ankh_db::delivery::{self, Claim, Decision, Draft, Outcome, Request, Settings};
+use ankh_db::delivery::{
+    self, Claim, Decision, Draft, Outcome, Request, Review, Selection, Settings,
+};
 use ankh_mail::{TopicOutcome, TopicTemplate, render_topic};
 use ankh_types::update_admin::{
-    ConfirmRequest, ConfirmResponse, ModeRequest, PreviewRequest, ResolveRequest, StepRequest,
-    StepResponse, TestRequest,
+    ConfirmRequest, ConfirmResponse, DryRunRequest, KeyRequest, ModeRequest, PreviewRequest,
+    ResolveRequest, StepRequest, StepResponse, TestRequest,
 };
 use axum::{Extension, Json, extract::Path, http::StatusCode, response::Response};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,10 +16,12 @@ use sha2::{Digest, Sha256};
 use url::{Position, Url};
 use uuid::Uuid;
 
-use super::{AdminError, AdminResult, AnkhWebState, Reply, connect, created, disabled, invalid};
+use super::{
+    AdminError, AdminResult, AnkhWebState, Reply, connect, created, disabled, invalid, missing,
+};
 
 /// Confirm the public host, including any nonstandard port.
-fn host(state: &AnkhWebState) -> AdminResult<String> {
+pub(super) fn host(state: &AnkhWebState) -> AdminResult<String> {
     let url = Url::parse(&state.mail().link_url("")).map_err(|_| disabled())?;
     if !url.has_host() {
         return Err(disabled());
@@ -30,12 +34,6 @@ pub(super) fn blockers(state: &AnkhWebState) -> Vec<&'static str> {
     let cfg = &state.config().updates;
     let mail = state.mail();
     let mut reasons = vec![];
-    if cfg.topics.is_empty() {
-        reasons.push("empty catalog")
-    }
-    if cfg.test_user_id.is_none() {
-        reasons.push("UPDATES_TEST_USER_ID")
-    }
     if cfg.min_interval_ms <= 0 {
         reasons.push("UPDATES_MIN_INTERVAL_MS")
     }
@@ -45,15 +43,7 @@ pub(super) fn blockers(state: &AnkhWebState) -> Vec<&'static str> {
     if mail.topic_transport().is_none() {
         reasons.push("transport")
     }
-    if render_topic(
-        mail.branding(),
-        "Updates",
-        &cfg.settings_path,
-        "Updates",
-        "Updates",
-    )
-    .is_err()
-    {
+    if render_topic(mail.branding(), "Updates", true, "Updates", "Updates").is_err() {
         reasons.push("mail branding")
     }
     reasons
@@ -66,8 +56,7 @@ fn settings(state: &AnkhWebState) -> AdminResult<Settings> {
         return Err(disabled());
     }
     Ok(Settings {
-        topics: cfg.topics.iter().map(|t| t.key.clone()).collect(),
-        test_user: cfg.test_user_id.ok_or_else(disabled)?,
+        test_user: cfg.test_user_id,
         sender: state.mail().branding().sender.clone(),
         min_interval_ms: cfg.min_interval_ms,
         max_attempts: cfg.max_attempts,
@@ -87,6 +76,19 @@ pub(super) async fn doctor(Extension(state): Extension<AnkhWebState>) -> Reply {
     let branding = mail.branding();
     let mut result = json!({"host":host(&state).unwrap_or_default(),"origin":mail.link_url(""),"public_link_origin":mail.link_url(""),"product":branding.app_name,
  "schema_version":version,"transport":mail.topic_transport(),"sender":branding.sender,"test_user_id":cfg.test_user_id,"min_interval_ms":cfg.min_interval_ms,"max_attempts":cfg.max_attempts,"missing":blockers(&state),"mode":"off","revision":0});
+    if version >= Some(4) {
+        result["open_work"] = db
+            .client()
+            .query_one(
+                "SELECT jsonb_build_object(
+          'drafts',(SELECT count(*) FROM email_releases WHERE state='draft'),
+          'pending',(SELECT count(*) FROM email_recipients WHERE state='pending'),
+          'unresolved',(SELECT count(*) FROM email_recipients WHERE state='in-flight'))",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+    }
     if let Some(id) = cfg.test_user_id {
         result["test_user_active"] = json!(
             db.client()
@@ -97,6 +99,12 @@ pub(super) async fn doctor(Extension(state): Extension<AnkhWebState>) -> Reply {
                 .await?
                 .is_some()
         );
+    }
+    if cfg.test_user_id.is_none() {
+        result["missing"]
+            .as_array_mut()
+            .expect("missing settings list")
+            .push(json!("UPDATES_TEST_USER_ID"));
     }
     if version >= Some(3)
         && let Some(row) = db
@@ -148,22 +156,22 @@ pub(super) async fn preview(
     Extension(actor): Extension<Uuid>,
     Json(r): Json<PreviewRequest>,
 ) -> AdminResult<Response> {
-    let cfg = &state.config().updates;
-    let topic = cfg
-        .topics
-        .iter()
-        .find(|t| t.key == r.topic)
-        .ok_or_else(invalid)?;
-    let branding = state.mail().branding();
-    let template = render_topic(
-        branding,
-        &topic.label,
-        &cfg.settings_path,
-        &r.subject,
-        &r.body,
-    )
-    .map_err(|_| invalid())?;
     let mut db = connect(&state).await?;
+    let row = db
+        .client()
+        .query_opt(
+            "SELECT label,retired_at IS NOT NULL FROM email_topics WHERE key=$1",
+            &[&r.topic],
+        )
+        .await?
+        .ok_or_else(missing)?;
+    if row.try_get::<_, bool>(1)? {
+        return Err(AdminError::conflict("Topic is retired"));
+    }
+    let label: String = row.try_get(0)?;
+    let branding = state.mail().branding();
+    let template = render_topic(branding, &label, r.topic != "users", &r.subject, &r.body)
+        .map_err(|_| invalid())?;
     let id = delivery::preview(
         db.client_mut(),
         actor,
@@ -175,7 +183,8 @@ pub(super) async fn preview(
             text_template: &template.text_body,
             html_template: &template.html_body,
             sender: &branding.sender,
-            test_user: cfg.test_user_id,
+            label: &label,
+            test_only: r.test_only,
             replace: r.replace,
         },
     )
@@ -198,7 +207,7 @@ pub(super) async fn discard(
     Extension(state): Extension<AnkhWebState>,
     Extension(actor): Extension<Uuid>,
     Path(id): Path<Uuid>,
-    Json(r): Json<ConfirmRequest>,
+    Json(r): Json<KeyRequest>,
 ) -> Reply {
     delivery::discard(connect(&state).await?.client_mut(), actor, id, &r.confirm).await?;
     Ok(Json(json!({"id":id,"state":"discarded"})))
@@ -209,7 +218,7 @@ pub(super) async fn cancel(
     Extension(state): Extension<AnkhWebState>,
     Extension(actor): Extension<Uuid>,
     Path(id): Path<Uuid>,
-    Json(r): Json<ConfirmRequest>,
+    Json(r): Json<KeyRequest>,
 ) -> Reply {
     delivery::cancel(connect(&state).await?.client_mut(), actor, id, &r.confirm).await?;
     Ok(Json(json!({"id":id,"state":"cancelled"})))
@@ -228,6 +237,11 @@ pub(super) async fn confirm(
         id,
         &r.confirm,
         &settings(&state)?,
+        Review {
+            host: &host(&state)?,
+            hash: &r.review,
+            only_user: r.only_user,
+        },
     )
     .await?;
     Ok(Json(ConfirmResponse {
@@ -262,24 +276,96 @@ pub(super) async fn resolve(
     Ok(Json(json!({"id":id,"retry":r.retry})))
 }
 
-/// Only the digest goes into the database.
+/// Inspect the same target selection used for a claim without minting any
+/// tokens.
+pub(super) async fn dry_run(
+    Extension(state): Extension<AnkhWebState>,
+    Extension(actor): Extension<Uuid>,
+    Path(id): Path<Uuid>,
+    Json(r): Json<DryRunRequest>,
+) -> Reply {
+    let mut db = connect(&state).await?;
+    let key = match (r.operation.as_str(), r.request, r.confirm) {
+        ("send", None, Some(key)) => Some(key),
+        ("send", None, None) => Some(
+            db.client()
+                .query_opt("SELECT release_key FROM email_releases WHERE id=$1", &[&id])
+                .await?
+                .ok_or_else(missing)?
+                .try_get(0)?,
+        ),
+        ("test", Some(_), None) => None,
+        _ => return Err(invalid()),
+    };
+    let mut result = delivery::dry_run(
+        db.client_mut(),
+        actor,
+        id,
+        Selection {
+            host: &host(&state)?,
+            request: r.request,
+            only_user: r.only_user,
+            test_user: state.config().updates.test_user_id,
+            key: key.as_deref(),
+        },
+    )
+    .await?;
+    let mut reasons = blockers(&state);
+    if r.operation == "send"
+        && result["topic"] != "users"
+        && !state.mail().link_url("").starts_with("https://")
+    {
+        reasons.push("HTTPS required for unsubscribe")
+    }
+    if result["sender"].is_string() && result["sender"] != state.mail().branding().sender {
+        reasons.push("sender changed")
+    }
+    result["blockers"]
+        .as_array_mut()
+        .ok_or_else(invalid)?
+        .extend(reasons.into_iter().map(|s| json!(s)));
+    Ok(Json(result))
+}
+
+/// Only a live subscription has an unsubscribe token. The database rechecks the
+/// target.
 async fn claim(
     state: &AnkhWebState,
     actor: Uuid,
     id: Uuid,
     request: Request<'_>,
-) -> AdminResult<(Claim, String)> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|_| AdminError::internal("randomness unavailable"))?;
-    let token = URL_SAFE_NO_PAD.encode(bytes);
-    let digest = Sha256::digest(token.as_bytes());
+    review: Review<'_>,
+) -> AdminResult<(Claim, Option<String>)> {
+    let mut db = connect(state).await?;
+    let optional = matches!(request, Request::Subscriber { .. })
+        && db
+            .client()
+            .query_opt(
+                "SELECT topic<>'users' FROM email_releases WHERE id=$1",
+                &[&id],
+            )
+            .await?
+            .ok_or_else(missing)?
+            .try_get::<_, bool>(0)?;
+    let token = if optional {
+        if !state.mail().link_url("").starts_with("https://") {
+            return Err(disabled());
+        }
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).map_err(|_| AdminError::internal("randomness unavailable"))?;
+        Some(URL_SAFE_NO_PAD.encode(bytes))
+    } else {
+        None
+    };
+    let digest = token.as_ref().map(|token| Sha256::digest(token.as_bytes()));
     let claim = delivery::claim(
-        connect(state).await?.client_mut(),
+        db.client_mut(),
         actor,
         id,
         request,
         &settings(state)?,
-        &digest,
+        digest.as_ref().map(|d| &d[..]),
+        review,
     )
     .await?;
     Ok((claim, token))
@@ -289,17 +375,18 @@ async fn claim(
 async fn submit(
     state: &AnkhWebState,
     mail: delivery::Mail,
-    token: &str,
+    token: Option<&str>,
     test: bool,
 ) -> AdminResult<&'static str> {
     let branding = state.mail().branding();
-    let url = branding.link_url(&format!("/api/v1/email/unsubscribe/{token}"));
+    let url = token.map(|token| branding.link_url(&format!("/api/v1/email/unsubscribe/{token}")));
     let template = TopicTemplate {
+        optional: mail.topic != "users",
         subject: mail.subject,
         text_body: mail.text_template,
         html_body: mail.html_template,
     };
-    let result = match template.message(branding, &mail.address, &url, test) {
+    let result = match template.message(branding, &mail.address, url.as_deref(), test) {
         Ok(message) if branding.sender == mail.sender => state.mail().send_topic(&message).await,
         _ => TopicOutcome::Permanent("invalid_message".into()),
     };
@@ -329,12 +416,25 @@ pub(super) async fn test(
     Path(id): Path<Uuid>,
     Json(r): Json<TestRequest>,
 ) -> Reply {
-    let (claim, token) = claim(&state, actor, id, Request::Test(r.request)).await?;
+    let (claim, token) = claim(
+        &state,
+        actor,
+        id,
+        Request::Test(r.request),
+        Review {
+            host: &host(&state)?,
+            hash: &r.review,
+            only_user: r.only_user,
+        },
+    )
+    .await?;
     let (recipient, attempt, outcome) = match claim {
         Claim::Send(mail) => (
             mail.recipient,
             mail.attempt,
-            submit(&state, mail, &token, true).await?.to_owned(),
+            submit(&state, mail, token.as_deref(), true)
+                .await?
+                .to_owned(),
         ),
         Claim::Replay {
             recipient,
@@ -373,12 +473,21 @@ pub(super) async fn step(
             key: &r.confirm,
             revision: r.revision,
         },
+        Review {
+            host: &host(&state)?,
+            hash: &r.review,
+            only_user: r.only_user,
+        },
     )
     .await?;
     let (recipient_id, outcome, submitted) = match claim {
         Claim::Send(mail) => (
             Some(mail.recipient),
-            Some(submit(&state, mail, &token, false).await?.to_owned()),
+            Some(
+                submit(&state, mail, token.as_deref(), false)
+                    .await?
+                    .to_owned(),
+            ),
             true,
         ),
         Claim::Skipped(id) => (Some(id), Some("skipped".to_owned()), false),

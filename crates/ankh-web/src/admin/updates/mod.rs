@@ -1,6 +1,7 @@
-//! Administrative controls for optional release mail.
+//! Administrative controls for topics and release mail.
 
 mod accounts;
+mod catalog;
 mod dispatch;
 mod page;
 mod releases;
@@ -12,7 +13,7 @@ use axum::{
     Extension, Json, Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post, put},
@@ -33,7 +34,23 @@ pub(super) fn router() -> Router {
     Router::new()
         .route("/doctor", audited("updates.doctor", get(dispatch::doctor)))
         .route("/mode", audited("updates.mode", put(dispatch::mode)))
-        .route("/topics", audited("updates.topics", get(accounts::topics)))
+        .route(
+            "/topics",
+            audited("updates.topics", get(catalog::list).post(catalog::create)),
+        )
+        .route(
+            "/topics/{key}",
+            audited(
+                "updates.topic",
+                get(catalog::show)
+                    .patch(catalog::edit)
+                    .delete(catalog::retire),
+            ),
+        )
+        .route(
+            "/releases/{id}/dry-run",
+            audited("updates.dry-run", post(dispatch::dry_run)),
+        )
         .route(
             "/topics/{key}/subscribers",
             audited("updates.subscribers", get(accounts::subscribers)),
@@ -101,6 +118,72 @@ fn audited(action: &'static str, route: MethodRouter) -> MethodRouter {
     route.layer(middleware::from_fn_with_state(action, authorize))
 }
 
+/// Distinguish catalog operations on the same resource.
+fn action_for_method(action: &'static str, method: &Method) -> &'static str {
+    match (action, method) {
+        ("updates.topics", &Method::POST) => "updates.topic.create",
+        ("updates.topic", &Method::PATCH) => "updates.topic.edit",
+        ("updates.topic", &Method::DELETE) => "updates.topic.delete",
+        _ => action,
+    }
+}
+
+/// Reject ambiguous confirmations. Read-only POST requests carry sensitive
+/// selectors.
+fn confirmed_host(action: &str, request: &Request, current: &str) -> bool {
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        || matches!(
+            action,
+            "updates.dry-run" | "updates.user" | "updates.recipients"
+        )
+    {
+        return true;
+    }
+    let mut confirmations = request.headers().get_all("x-confirm-host").iter();
+    !current.is_empty()
+        && confirmations
+            .next()
+            .is_some_and(|v| v.as_bytes() == current.as_bytes())
+        && confirmations.next().is_none()
+}
+
+/// Buffer submission bodies before registering work. Log only validated keys.
+async fn audit_request(
+    mut request: Request,
+    action: &str,
+    submission: bool,
+) -> AdminResult<(Request, Option<String>, bool)> {
+    let mut key = None;
+    let mut valid_body = true;
+    if submission || matches!(action, "updates.topic.create" | "updates.topic.delete") {
+        let (parts, body) = request.into_parts();
+        let json = to_bytes(body, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| invalid())?;
+        if action == "updates.topic.create" {
+            key = serde_json::from_slice::<Value>(&json).ok().and_then(|v| {
+                v["key"]
+                    .as_str()
+                    .filter(|k| catalog::valid(k))
+                    .map(str::to_owned)
+            });
+        } else if action == "updates.topic.delete" {
+            valid_body = json.is_empty();
+        }
+        request = Request::from_parts(parts, Body::from(json));
+    }
+    if action.starts_with("updates.topic.") && action != "updates.topic.create" {
+        key = request
+            .uri()
+            .path()
+            .rsplit('/')
+            .next()
+            .filter(|k| catalog::valid(k))
+            .map(str::to_owned);
+    }
+    Ok((request, key, valid_body))
+}
+
 /// A disconnected client can drop its wait, but the server owns the submission
 /// and audit.
 async fn authorize(
@@ -111,6 +194,7 @@ async fn authorize(
     mut request: Request,
     next: Next,
 ) -> AdminResult<Response> {
+    let action = action_for_method(action, request.method());
     let id = request
         .uri()
         .path()
@@ -119,23 +203,27 @@ async fn authorize(
     request.extensions_mut().insert(admin.id.0);
     ctx.user_agent = None;
     let submission = matches!(action, "updates.test" | "updates.step");
-    // An incomplete request must not reserve a task before shutdown.
-    if submission {
-        let (parts, body) = request.into_parts();
-        let json = to_bytes(body, 2 * 1024 * 1024)
-            .await
-            .map_err(|_| invalid())?;
-        request = Request::from_parts(parts, Body::from(json));
-    }
+    let current = dispatch::host(&state).unwrap_or_default();
+    let confirmed = confirmed_host(action, &request, &current);
+    let (request, key, valid_body) = audit_request(request, action, submission).await?;
     let server = state.clone();
     let run = async move {
-        let response = next.run(request).await;
+        let response = if confirmed && valid_body {
+            next.run(request).await
+        } else {
+            invalid().into_response()
+        };
         let target = response
             .extensions()
             .get::<Uuid>()
             .copied()
             .or(id)
             .map_or_else(|| "updates".into(), |value| value.to_string());
+        let target = if action.starts_with("updates.topic.") {
+            format!("{current}/{}", key.as_deref().unwrap_or("invalid"))
+        } else {
+            target
+        };
         emit_admin_audit(
             &server,
             AdminAuditEvent::new(

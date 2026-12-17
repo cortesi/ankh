@@ -10,7 +10,6 @@ use axum::{
     extract::{Path, Query},
     response::Response,
 };
-use chrono::{NaiveDate, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -20,28 +19,20 @@ use super::{
 };
 use crate::services::auth::normalize_email;
 
-/// Parameter one selects the test account. Parameter two contains current topic
-/// keys.
-const ELIGIBILITY: &str = "CASE WHEN s.id IS NULL THEN 'unsubscribed'
+/// Optional delivery requires the original membership, address and active
+/// account.
+const ELIGIBILITY: &str = "CASE WHEN t.key='users' THEN
+ CASE WHEN u.verified_at IS NULL THEN 'unverified' ELSE 'eligible' END
+ WHEN s.id IS NULL THEN 'unsubscribed'
  WHEN s.ended_at IS NOT NULL THEN 'ended'
- WHEN NOT (s.topic=ANY($2::text[])) THEN 'retired'
+ WHEN t.retired_at IS NOT NULL THEN 'retired'
  WHEN u.account_state<>'active' THEN u.account_state
+ WHEN u.verified_at IS NULL THEN 'unverified'
  WHEN lower(btrim(u.email))<>lower(btrim(s.address)) THEN 'address-mismatch'
- WHEN u.id=$1 THEN 'operator' ELSE 'eligible' END";
+ ELSE 'eligible' END";
 
 /// Mask addresses before they leave the database.
-const MASK: &str = "left(s.address,1)||'***@'||split_part(s.address,'@',2)";
-
-/// Catalog keys for eligibility checks, including an empty catalog.
-fn keys(state: &AnkhWebState) -> Vec<&str> {
-    state
-        .config()
-        .updates
-        .topics
-        .iter()
-        .map(|t| t.key.as_str())
-        .collect()
-}
+const MASK: &str = "left(address,1)||'***@'||split_part(address,'@',2)";
 
 /// Resolve personal selectors only from JSON bodies.
 async fn target(db: &AnkhDb, user: UserTargetRequest) -> AdminResult<Uuid> {
@@ -67,31 +58,10 @@ pub(super) async fn subscribe(
     Extension(actor): Extension<Uuid>,
     Json(r): Json<SubscribeRequest>,
 ) -> AdminResult<Response> {
-    if !keys(&state).contains(&r.topic.as_str()) {
-        return Err(missing());
+    if r.topic == "users" {
+        return Err(AdminError::conflict("Reserved topic"));
     }
-    let date = r
-        .requested_on
-        .map(|input| {
-            let date = input.parse::<NaiveDate>().map_err(|_| invalid())?;
-            if input != date.to_string()
-                || date > Utc::now().date_naive()
-                || input.len() != 10
-                || input.starts_with("0000")
-            {
-                return Err(invalid());
-            }
-            Ok(date)
-        })
-        .transpose()?;
-    let id = topics::subscribe(
-        &mut connect(&state).await?,
-        r.user_id,
-        &r.topic,
-        actor,
-        date,
-    )
-    .await?;
+    let id = topics::subscribe(&mut connect(&state).await?, r.user_id, &r.topic, actor).await?;
     Ok(created(
         id,
         json!({"user_id":r.user_id,"topic":r.topic,"subscription_id":id}),
@@ -104,6 +74,9 @@ pub(super) async fn unsubscribe(
     Extension(actor): Extension<Uuid>,
     Json(r): Json<UnsubscribeRequest>,
 ) -> AdminResult<Response> {
+    if r.topic == "users" {
+        return Err(AdminError::conflict("Reserved topic"));
+    }
     if r.topic != r.confirm {
         return Err(invalid());
     }
@@ -118,56 +91,7 @@ pub(super) async fn unsubscribe(
     ))
 }
 
-/// Include historical keys from releases and subscriptions.
-pub(super) async fn topics(
-    Extension(state): Extension<AnkhWebState>,
-    Query(q): Query<ListQuery>,
-) -> Reply {
-    let page = Page::<String>::new("topics", &q)?;
-    let cfg = &state.config().updates;
-    let sql=format!("WITH catalog AS (
- SELECT unnest($2::text[]) AS topic UNION SELECT topic FROM email_releases UNION SELECT topic FROM email_subscriptions
- ), report AS (
- SELECT c.topic AS key,NOT (c.topic=ANY($2)) AS retired,
- (SELECT jsonb_object_agg(reason,total) FROM (
- SELECT {ELIGIBILITY} AS reason,count(*) AS total FROM email_subscriptions s JOIN users u ON u.id=s.user_id
- WHERE s.topic=c.topic AND s.ended_at IS NULL GROUP BY 1) counts) AS eligibility,
- (SELECT count(*) FROM email_recipients r WHERE r.topic=c.topic AND r.test_id IS NULL AND r.state IN ('pending','in-flight')) AS outstanding,
- (SELECT e.id FROM email_releases e WHERE e.topic=c.topic ORDER BY created_at DESC,id DESC LIMIT 1) AS latest_release
- FROM catalog c WHERE ($3::text IS NULL OR c.topic=$3) AND ($4::text IS NULL OR c.topic>$4) ORDER BY c.topic LIMIT $5)
- SELECT to_jsonb(report),to_jsonb(report.key) FROM report ORDER BY key");
-    let rows = connect(&state)
-        .await?
-        .client()
-        .query(
-            &sql,
-            &[
-                &cfg.test_user_id,
-                &keys(&state),
-                &q.topic,
-                &page.after,
-                &page.fetch,
-            ],
-        )
-        .await?;
-    if rows.is_empty() && q.topic.is_some() && page.after.is_none() {
-        return Err(missing());
-    }
-    let mut result = page.finish(rows)?;
-    for item in result["items"].as_array_mut().expect("list items") {
-        if let Some(topic) = cfg.topics.iter().find(|t| item["key"] == t.key) {
-            item["label"] = json!(topic.label);
-            item["consent_version"] = json!(topic.consent_version);
-            item["consent_text"] = json!(topic.description);
-        }
-        if item["eligibility"].is_null() {
-            item["eligibility"] = json!({})
-        }
-    }
-    Ok(Json(result))
-}
-
-/// Return each current choice alongside a separate page of decisions.
+/// Return each latest membership and a separate page of membership periods.
 pub(super) async fn lookup(
     Extension(state): Extension<AnkhWebState>,
     Query(q): Query<ListQuery>,
@@ -175,35 +99,37 @@ pub(super) async fn lookup(
 ) -> AdminResult<Response> {
     let db = connect(&state).await?;
     let id = target(&db, user).await?;
-    let page = Page::<(String, i64)>::new(("user", id), &q)?;
-    let sql=format!("WITH catalog AS (
- SELECT unnest($2::text[]) AS topic UNION SELECT topic FROM email_subscriptions WHERE user_id=$3
- )
- SELECT u.email,u.account_state,coalesce((SELECT jsonb_agg(to_jsonb(choice) ORDER BY choice.topic) FROM (
- SELECT c.topic,s.id AS subscription_id,s.id IS NOT NULL AND lower(btrim(s.address))=lower(btrim(u.email)) AS subscribed,
- coalesce(d.revision,0) AS revision,d.source,{ELIGIBILITY} AS eligibility
- FROM catalog c LEFT JOIN email_subscriptions s ON s.topic=c.topic AND s.user_id=u.id AND s.ended_at IS NULL
- LEFT JOIN LATERAL (SELECT revision,source FROM email_decisions WHERE user_id=u.id AND topic=c.topic ORDER BY revision DESC LIMIT 1) d ON true
- WHERE $4::text IS NULL OR c.topic=$4) choice),'[]'),u.verified_at IS NOT NULL
- FROM users u WHERE u.id=$3");
+    let page = Page::<(String, String, Uuid)>::new(("user", id), &q)?;
+    let sql=format!("SELECT u.email,u.account_state,u.verified_at IS NOT NULL,
+ coalesce((SELECT jsonb_agg(to_jsonb(choice) ORDER BY choice.topic) FROM (
+ SELECT t.key AS topic,t.label,t.retired_at,s.id AS subscription_id,
+ t.key='users' OR (s.id IS NOT NULL AND s.ended_at IS NULL) AS subscribed,
+ CASE WHEN t.key='users' THEN jsonb_build_object('state','automatic')
+ WHEN s.id IS NULL THEN jsonb_build_object('state','never')
+ ELSE jsonb_build_object('id',s.id,'state',CASE WHEN s.ended_at IS NULL THEN 'active' ELSE 'ended' END)
+ END AS membership,s.started_via,s.ended_via,{ELIGIBILITY} AS eligibility
+ FROM email_topics t LEFT JOIN LATERAL (
+ SELECT * FROM email_subscriptions WHERE user_id=u.id AND topic=t.key
+ ORDER BY started_at DESC,id DESC LIMIT 1) s ON true
+ WHERE $2::text IS NULL OR t.key=$2) choice),'[]')
+ FROM users u WHERE u.id=$1");
     let row = db
         .client()
-        .query_opt(
-            &sql,
-            &[
-                &state.config().updates.test_user_id,
-                &keys(&state),
-                &id,
-                &q.topic,
-            ],
-        )
+        .query_opt(&sql, &[&id, &q.topic])
         .await?
         .ok_or_else(missing)?;
+    let choices: Value = row.try_get(3)?;
+    if q.topic.is_some() && choices.as_array().is_some_and(Vec::is_empty) {
+        return Err(missing());
+    }
     let rows = if q.history.unwrap_or(false) {
-        let (topic, revision) = page.after.clone().unzip();
-        db.client().query("SELECT to_jsonb(d),jsonb_build_array(topic,revision) FROM email_decisions d
- WHERE user_id=$1 AND ($2::text IS NULL OR topic=$2) AND ($3::text IS NULL OR (topic,revision)>($3,$4))
- ORDER BY topic,revision LIMIT $5",&[&id,&q.topic,&topic,&revision,&page.fetch]).await?
+        let (topic, start, period) = match &page.after {
+            Some((topic, start, period)) => (Some(topic), Some(start), Some(period)),
+            None => (None, None, None),
+        };
+        db.client().query("SELECT to_jsonb(s)-'address',jsonb_build_array(topic,started_at,id) FROM email_subscriptions s
+ WHERE user_id=$1 AND ($2::text IS NULL OR topic=$2) AND ($3::text IS NULL OR (topic,started_at,id)>($3,$4::text::timestamptz,$5::uuid))
+ ORDER BY topic,started_at,id LIMIT $6",&[&id,&q.topic,&topic,&start,&period,&page.fetch]).await?
     } else {
         vec![]
     };
@@ -211,12 +137,12 @@ pub(super) async fn lookup(
     result["user_id"] = json!(id);
     result["email"] = json!(row.try_get::<_, String>(0)?);
     result["account_state"] = json!(row.try_get::<_, String>(1)?);
-    result["verified"] = json!(row.try_get::<_, bool>(3)?);
-    result["choices"] = row.try_get::<_, Value>(2)?;
+    result["verified"] = json!(row.try_get::<_, bool>(2)?);
+    result["choices"] = choices;
     Ok(created(id, result))
 }
 
-/// Page active or ended subscriptions in ID order.
+/// Page optional subscription periods or automatic account memberships.
 pub(super) async fn subscribers(
     Extension(state): Extension<AnkhWebState>,
     Path(topic): Path<String>,
@@ -228,32 +154,32 @@ pub(super) async fn subscribers(
         "ended" => true,
         _ => return Err(invalid()),
     };
-    let sql=format!("WITH report AS (
- SELECT s.id AS subscription_id,s.user_id,s.started_at,s.ended_at,{MASK} AS destination,{ELIGIBILITY} AS eligibility
- FROM email_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.topic=$3 AND (s.ended_at IS NOT NULL)=$4
- AND ($5::uuid IS NULL OR s.id>$5))
- SELECT to_jsonb(report),to_jsonb(subscription_id) FROM report WHERE $6::boolean IS NULL OR (eligibility='eligible')=$6
- ORDER BY subscription_id LIMIT $7");
-    let rows = connect(&state)
+    let db = connect(&state).await?;
+    db.client()
+        .query_opt("SELECT FROM email_topics WHERE key=$1", &[&topic])
         .await?
+        .ok_or_else(missing)?;
+    let sql=format!("WITH members AS (
+ SELECT s.id AS page_id,s.id AS subscription_id,s.user_id,s.started_at,s.ended_at,s.started_via,s.ended_via,s.address,{ELIGIBILITY} AS eligibility
+ FROM email_subscriptions s JOIN users u ON u.id=s.user_id JOIN email_topics t ON t.key=s.topic
+ WHERE s.topic=$1 AND (s.ended_at IS NOT NULL)=$2 AND ($3::uuid IS NULL OR s.id>$3)
+ UNION ALL SELECT id,NULL,id,NULL,NULL,NULL,NULL,email,
+ CASE WHEN verified_at IS NULL THEN 'unverified' ELSE 'eligible' END FROM users
+ WHERE $1='users' AND NOT $2 AND ($3::uuid IS NULL OR id>$3))
+ SELECT (to_jsonb(members)-'address'-'page_id')||jsonb_build_object('destination',{MASK}),to_jsonb(page_id)
+ FROM members WHERE $4::boolean IS NULL OR (eligibility='eligible')=$4 ORDER BY page_id LIMIT $5");
+    let rows = db
         .client()
         .query(
             &sql,
-            &[
-                &state.config().updates.test_user_id,
-                &keys(&state),
-                &topic,
-                &ended,
-                &page.after,
-                &q.eligible,
-                &page.fetch,
-            ],
+            &[&topic, &ended, &page.after, &q.eligible, &page.fetch],
         )
         .await?;
     Ok(Json(page.finish(rows)?))
 }
 
-/// Keep tests and subscriber rows in distinct lists.
+/// Keep tests and live rows separate. Never expose a review value in the
+/// reason.
 pub(super) async fn recipients(
     Extension(state): Extension<AnkhWebState>,
     Path(id): Path<Uuid>,
@@ -271,21 +197,28 @@ pub(super) async fn recipients(
     };
     let page = Page::<Uuid>::new(("recipients", id, user), &q)?;
     let sql=format!("WITH report AS (
- SELECT r.id,r.test_id,r.subscription_id,s.user_id,{MASK} AS destination,{EFFECTIVE} AS state,r.reason,
- CASE WHEN $4 THEN CASE ({ELIGIBILITY}) WHEN 'operator' THEN 'eligible' WHEN 'eligible' THEN 'not-operator' ELSE ({ELIGIBILITY}) END ELSE ({ELIGIBILITY}) END AS eligibility,
+ SELECT r.id,r.test_id,r.subscription_id,u.id AS user_id,coalesce(r.account_address,s.address) AS address,
+ {EFFECTIVE} AS state,CASE WHEN r.state IN ('skipped','failed') THEN r.reason END AS reason,
+ CASE WHEN r.account_id IS NULL THEN {ELIGIBILITY}
+ WHEN t.retired_at IS NOT NULL THEN 'retired'
+ WHEN lower(btrim(r.account_address))<>lower(btrim(u.email)) THEN 'address-mismatch'
+ WHEN u.verified_at IS NULL THEN 'unverified'
+ WHEN r.test_id IS NOT NULL AND u.id IS DISTINCT FROM $1::uuid THEN 'not-operator'
+ WHEN r.test_id IS NOT NULL AND u.account_state<>'active' THEN u.account_state
+ ELSE 'eligible' END AS eligibility,
  (SELECT count(*) FROM email_attempts a WHERE a.recipient_id=r.id) AS attempt_count
- FROM email_recipients r JOIN email_subscriptions s ON s.id=r.subscription_id JOIN users u ON u.id=s.user_id
- WHERE r.release_id=$3 AND (r.test_id IS NOT NULL)=$4 AND ($5::uuid IS NULL OR r.id>$5) AND ($6::uuid IS NULL OR u.id=$6))
- SELECT to_jsonb(report),to_jsonb(id) FROM report
- WHERE ($7::boolean IS NULL OR (eligibility='eligible')=$7) AND ($8::text IS NULL OR state=$8)
- ORDER BY id LIMIT $9");
+ FROM email_recipients r JOIN email_topics t ON t.key=r.topic
+ LEFT JOIN email_subscriptions s ON s.id=r.subscription_id JOIN users u ON u.id=coalesce(r.account_id,s.user_id)
+ WHERE r.release_id=$2 AND (r.test_id IS NOT NULL)=$3 AND ($4::uuid IS NULL OR r.id>$4) AND ($5::uuid IS NULL OR u.id=$5))
+ SELECT (to_jsonb(report)-'address')||jsonb_build_object('destination',{MASK}),to_jsonb(id) FROM report
+ WHERE ($6::boolean IS NULL OR (eligibility='eligible')=$6) AND ($7::text IS NULL OR state=$7)
+ ORDER BY id LIMIT $8");
     let rows = db
         .client()
         .query(
             &sql,
             &[
                 &state.config().updates.test_user_id,
-                &keys(&state),
                 &id,
                 &q.tests.unwrap_or(false),
                 &page.after,

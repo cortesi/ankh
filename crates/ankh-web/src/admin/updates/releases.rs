@@ -23,7 +23,7 @@ const STATE: &str = "CASE WHEN e.state='confirmed' AND NOT EXISTS (
 
 /// Explicit fields keep large bodies out of release lists.
 const FIELDS: &str =
-    "e.id,e.topic,e.release_key AS key,e.subject,e.sender,e.created_by,e.created_at,
+    "e.id,e.topic,t.label,t.retired_at,e.release_key AS key,e.subject,e.sender,e.created_by,e.created_at,
  e.confirmed_by,e.confirmed_at,e.cancelled_by,e.cancelled_at,e.audience_size,e.exclusions";
 
 /// Find releases, including historical drafts and completed sends.
@@ -34,7 +34,7 @@ pub(super) async fn list(
     let page = Page::<Uuid>::new("releases", &q)?;
     let sql = format!(
         "SELECT to_jsonb(report),to_jsonb(report.id) FROM (
- SELECT {FIELDS},{STATE} AS state FROM email_releases e
+ SELECT {FIELDS},{STATE} AS state FROM email_releases e JOIN email_topics t ON t.key=e.topic
  WHERE ($1::uuid IS NULL OR e.id>$1) AND ($2::text IS NULL OR e.topic=$2)
  AND ($3::text IS NULL OR e.release_key=$3)) report
  WHERE $4::text IS NULL OR state=$4 ORDER BY report.id LIMIT $5"
@@ -93,7 +93,7 @@ pub(super) async fn show(
  coalesce((SELECT jsonb_object_agg(status,members) FROM grouped WHERE members IS NOT NULL),'{{}}') AS counts,
  coalesce((SELECT jsonb_object_agg(status,tests) FROM grouped WHERE tests IS NOT NULL),'{{}}') AS tests,
  coalesce((SELECT jsonb_object_agg(status,anonymous) FROM grouped WHERE anonymous IS NOT NULL),'{{}}') AS anonymous
- FROM email_releases e LEFT JOIN email_dispatch_control c ON c.singleton WHERE e.id=$1)
+ FROM email_releases e JOIN email_topics t ON t.key=e.topic LEFT JOIN email_dispatch_control c ON c.singleton WHERE e.id=$1)
  SELECT to_jsonb(report) FROM report");
     let mut result: Value = db
         .client()
@@ -102,13 +102,7 @@ pub(super) async fn show(
         .ok_or_else(missing)?
         .try_get(0)?;
     let mut blockers = dispatch::blockers(&state);
-    if !state
-        .config()
-        .updates
-        .topics
-        .iter()
-        .any(|t| result["topic"] == t.key)
-    {
+    if !result["retired_at"].is_null() {
         blockers.push("retired topic")
     }
     if result["sender"] != state.mail().branding().sender {

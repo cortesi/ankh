@@ -8,7 +8,6 @@ use ankh_mail::{
     TopicEmail, TopicOutcome,
 };
 use ankh_testdata::{ADMIN, ALICE, BOB, SESSION_TTL, seed_identities};
-use ankh_types::EmailTopic;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -38,12 +37,30 @@ impl Client {
         } else {
             "POST"
         };
+        self.request(method, path, body, "example.com", status)
+            .await
+    }
+
+    /// Send the specified method with an explicit target host.
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        host: &str,
+        status: u16,
+    ) -> Value {
         let request = Request::builder()
             .method(method)
             .uri(format!("/admin/v1/updates/{path}"))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
-            .body(Body::from(body.to_string()))
+            .header("X-Confirm-Host", host)
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
             .unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
         let actual = response.status();
@@ -57,19 +74,110 @@ impl Client {
         serde_json::from_str(&body).unwrap()
     }
 
-    /// The operator is excluded from subscriber sends.
+    /// Edits update one permanent record. A no-op preserves the timestamp.
+    async fn catalog(&self) {
+        let create = json!({"key":"news","label":" News "});
+        self.request("POST", "topics", create.clone(), "wrong.example", 400)
+            .await;
+        self.call("topics", json!({"key":"bad--key","label":"News"}), 400)
+            .await;
+        self.call("topics", json!({"key":"news","label":"News\nother"}), 400)
+            .await;
+        self.call(
+            "topics",
+            json!({"key":"news","label":"News","extra":true}),
+            400,
+        )
+        .await;
+        let item = self.call("topics", create.clone(), 200).await;
+        assert_eq!(item["label"], "News");
+        self.call("topics", create, 409).await;
+        let page = self.call("topics?limit=1", Value::Null, 200).await;
+        assert!(page["next_cursor"].is_string());
+        self.call("topics/users", Value::Null, 200).await;
+        self.request(
+            "PATCH",
+            "topics/users",
+            json!({"label":"No"}),
+            "example.com",
+            409,
+        )
+        .await;
+        self.request("DELETE", "topics/users", Value::Null, "example.com", 409)
+            .await;
+        self.call("topics/unknown", Value::Null, 404).await;
+        let unchanged = self
+            .request(
+                "PATCH",
+                "topics/news",
+                json!({"label":"News"}),
+                "example.com",
+                200,
+            )
+            .await;
+        assert_eq!(item["changed_at"], unchanged["changed_at"]);
+        let edits = tokio::join!(
+            self.request(
+                "PATCH",
+                "topics/news",
+                json!({"label":"News A"}),
+                "example.com",
+                200
+            ),
+            self.request(
+                "PATCH",
+                "topics/news",
+                json!({"label":"News B"}),
+                "example.com",
+                200
+            )
+        );
+        assert_eq!(edits.0["label"], "News A");
+        assert_eq!(edits.1["label"], "News B");
+        self.request(
+            "PATCH",
+            "topics/news",
+            json!({"label":"<News>"}),
+            "example.com",
+            200,
+        )
+        .await;
+    }
+
+    /// Count the operator like any other member and preserve opt-outs.
     async fn subscriptions(&self, operator: Uuid, subscriber: Uuid) {
+        self.call(
+            "subscribe",
+            json!({"topic":"news","user_id":subscriber,"requested_on":"2024-01-01"}),
+            400,
+        )
+        .await;
+        self.call(
+            "subscribe",
+            json!({"topic":"users","user_id":subscriber}),
+            409,
+        )
+        .await;
         for user_id in [operator, subscriber] {
             self.call("subscribe", json!({"topic":"news","user_id":user_id}), 200)
                 .await;
         }
         let query = self
-            .call("users/lookup?history=true", json!({"email":BOB.email}), 200)
+            .call(
+                "users/lookup?topic=news&history=true",
+                json!({"email":BOB.email}),
+                200,
+            )
             .await;
         assert_eq!(query["choices"][0]["subscribed"], true);
-        assert_eq!(query["items"][0]["source"], "direct-request");
-        let topics = self.call("topics", Value::Null, 200).await;
-        assert_eq!(topics["items"][0]["eligibility"]["eligible"], 1);
+        assert_eq!(query["items"][0]["started_via"], "admin");
+        let topic = self.call("topics/news", Value::Null, 200).await;
+        assert_eq!(topic["eligible_count"], 2);
+        assert_eq!(topic["active_count"], 2);
+        let users = self
+            .call("topics/users/subscribers", Value::Null, 200)
+            .await;
+        assert!(users["items"].as_array().unwrap().len() >= 2);
         let list = self
             .call("topics/news/subscribers?limit=1", Value::Null, 200)
             .await;
@@ -97,22 +205,45 @@ impl Client {
         .await;
     }
 
+    /// End just one period, including after retirement.
+    async fn leave(&self, user: Uuid) {
+        let lookup = self
+            .call("users/lookup?topic=news", json!({"id":user}), 200)
+            .await;
+        self.call("unsubscribe",json!({"user":{"id":user},"topic":"news","confirm":"news","subscription":lookup["choices"][0]["membership"]["id"]}),200).await;
+    }
+
     /// Replaying a test returns the original result even after discard.
     async fn replay(&self) -> String {
         let draft = self
             .call(
                 "releases/preview",
-                json!({"topic":"news","key":"two","subject":"News","body":"Version two"}),
+                json!({"topic":"users","test_only":true,"key":"two","subject":"News","body":"Version two"}),
                 200,
             )
             .await;
         let path = format!("releases/{}", draft["id"].as_str().unwrap());
         let test = format!("{path}/test");
-        let body = json!({"request":Uuid::new_v4()});
+        let request = Uuid::new_v4();
+        let dry = self
+            .call(
+                &format!("{path}/dry-run"),
+                json!({"request":request,"operation":"test"}),
+                200,
+            )
+            .await;
+        assert_eq!(dry["audience_size"], 0);
+        assert_eq!(dry["recipients"][0]["address"], ALICE.email);
+        let body = json!({"request":request,"review":dry["review"]});
         let result = self.call(&test, body.clone(), 200).await;
         let report = self.call(&path, Value::Null, 200).await;
         assert_eq!(report["tests"]["accepted"], 1);
-        assert_eq!(report["counts"]["frozen"], 1);
+        assert_eq!(report["counts"], json!({}));
+        let direct = self
+            .call(&format!("{path}/recipients?tests=true"), json!({}), 200)
+            .await;
+        assert_eq!(direct["items"][0]["id"], result["recipient_id"]);
+        assert!(direct["items"][0]["subscription_id"].is_null());
         self.call(&format!("{path}/discard"), json!({"confirm":"two"}), 200)
             .await;
         assert_eq!(result, self.call(&test, body, 200).await);
@@ -134,10 +265,14 @@ impl Client {
         let response = self.app.clone().oneshot(request).await.unwrap();
         assert!(response.status().is_success());
         let user = self
-            .call("users/lookup?history=true", json!({"email":BOB.email}), 200)
+            .call(
+                "users/lookup?topic=news&history=true",
+                json!({"email":mail.to}),
+                200,
+            )
             .await;
         assert_eq!(user["choices"][0]["subscribed"], false);
-        assert_eq!(user["items"][1]["source"], "link");
+        assert_eq!(user["items"][0]["ended_via"], "link");
         self.call(
             "subscribe",
             json!({"topic":"news","user_id":user["user_id"]}),
@@ -146,8 +281,60 @@ impl Client {
         .await;
     }
 
+    /// Show a frozen message and block metadata changes until work ends.
+    async fn check_draft(&self, draft: &Value) {
+        assert_eq!(draft["audience_size"], 2);
+        assert!(draft["html"].as_str().unwrap().contains("&lt;News&gt;"));
+        let topic = self.call("topics/news", Value::Null, 200).await;
+        assert_eq!(topic["blocking_release_ids"][0], draft["id"]);
+        self.request("DELETE", "topics/news", Value::Null, "example.com", 409)
+            .await;
+        self.request(
+            "PATCH",
+            "topics/news",
+            json!({"label":"Too late"}),
+            "example.com",
+            409,
+        )
+        .await;
+    }
+
+    /// Keep links and admin opt-outs usable after retiring a key.
+    async fn check_retirement(&self, delivery: &Email, operator: Uuid, subscriber: Uuid) {
+        let retired = self
+            .request("DELETE", "topics/news", Value::Null, "example.com", 200)
+            .await;
+        assert_eq!(retired["active_count"], 2);
+        assert_eq!(retired["eligible_count"], 0);
+        self.call("topics", json!({"key":"news","label":"News"}), 409)
+            .await;
+        self.unsubscribe_link(delivery).await;
+        self.leave(if delivery.to == ALICE.email {
+            subscriber
+        } else {
+            operator
+        })
+        .await;
+        let active = self.call("topics", Value::Null, 200).await;
+        assert!(
+            active["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["key"] != "news")
+        );
+        let all = self.call("topics?all=true", Value::Null, 200).await;
+        assert!(
+            all["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["key"] == "news" && row["retired"] == true)
+        );
+    }
+
     /// Confirm once, submit one message and verify all public reports.
-    async fn send(&self) {
+    async fn send(&self, subscriber: Uuid) {
         let doctor = self.call("doctor", Value::Null, 200).await;
         assert_eq!(doctor["mode"], "off");
         let mode = json!({"mode":"live","revision":0,"confirm":"example.com"});
@@ -163,7 +350,7 @@ impl Client {
                 200,
             )
             .await;
-        assert_eq!(draft["audience_size"], 1);
+        self.check_draft(&draft).await;
         let id = draft["id"].as_str().unwrap();
         let path = format!("releases/{id}");
         let releases = self.call("releases?state=draft", Value::Null, 200).await;
@@ -172,24 +359,59 @@ impl Client {
             .call(&format!("{path}?part=text"), Value::Null, 200)
             .await;
         assert_eq!(copy["body"], draft["text"]);
+        let dry_path = format!("{path}/dry-run");
+        self.call(
+            &dry_path,
+            json!({"operation":"send","only_user":subscriber}),
+            409,
+        )
+        .await;
+        let dry = self.call(&dry_path, json!({"operation":"send"}), 200).await;
+        assert_eq!(dry["count"], 2);
+        self.call(&format!("{path}/confirm"), json!({"confirm":"one"}), 400)
+            .await;
+        self.call(
+            &format!("{path}/confirm"),
+            json!({"confirm":"one","review":"a".repeat(64)}),
+            409,
+        )
+        .await;
         let confirm = self
-            .call(&format!("{path}/confirm"), json!({"confirm":"one"}), 200)
+            .call(
+                &format!("{path}/confirm"),
+                json!({"confirm":"one","review":dry["review"]}),
+                200,
+            )
             .await;
         let step = self
             .call(
                 &format!("{path}/step"),
-                json!({"confirm":"one","revision":confirm["revision"]}),
+                json!({"confirm":"one","revision":confirm["revision"],"review":dry["review"]}),
                 200,
             )
             .await;
         assert_eq!(step["submitted"], true);
         let report = self.call(&path, Value::Null, 200).await;
-        assert_eq!(report["state"], "complete");
+        assert_eq!(report["counts"]["pending"], 1);
         assert_eq!(report["counts"]["accepted"], 1);
         let recipients = self
             .call(&format!("{path}/recipients"), json!({}), 200)
             .await;
-        let recipient = recipients["items"][0]["id"].as_str().unwrap();
+        let recipient = recipients["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["state"] == "accepted")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !recipients
+                .to_string()
+                .contains(dry["review"].as_str().unwrap())
+        );
+        self.call(&format!("{path}/cancel"), json!({"confirm":"one"}), 200)
+            .await;
         assert!(!recipients.to_string().contains(BOB.email));
         let attempts = self
             .call(
@@ -233,8 +455,9 @@ async fn admin_updates_router() {
         };
         client.call("doctor", Value::Null, 401).await;
         client.token = token;
+        client.catalog().await;
         client.subscriptions(operator, subscriber).await;
-        client.send().await;
+        client.send(subscriber).await;
         let delivery = mailer.take_sent();
         assert_eq!(delivery.len(), 1);
         let db = fresh.pool().get().await?;
@@ -244,8 +467,14 @@ async fn admin_updates_router() {
             .unwrap();
         drop(db);
         let test = client.replay().await;
-        assert_eq!(mailer.take_sent().len(), 1);
-        client.unsubscribe_link(&delivery[0]).await;
+        let marked = mailer.take_sent();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].to, ALICE.email);
+        assert!(marked[0].subject.starts_with("[TEST]"));
+        assert!(!marked[0].text_body.contains("/api/v1/email/unsubscribe/"));
+        client
+            .check_retirement(&delivery[0], operator, subscriber)
+            .await;
         state.drain_updates().await;
         client
             .call(&test, json!({"request":Uuid::new_v4()}), 409)
@@ -336,7 +565,7 @@ async fn admin_updates_disconnect() {
             token,
         };
         client
-            .call("subscribe", json!({"topic":"news","user_id":operator}), 200)
+            .call("topics", json!({"key":"news","label":"News"}), 200)
             .await;
         client
             .call(
@@ -354,7 +583,21 @@ async fn admin_updates_disconnect() {
             .await;
         let path = format!("releases/{}", draft["id"].as_str().unwrap());
         let test = format!("{path}/test");
-        let request = client.call(&test, json!({"request":Uuid::new_v4()}), 200);
+        let request_id = Uuid::new_v4();
+        let dry = client
+            .call(
+                &format!("{path}/dry-run"),
+                json!({"operation":"test","request":request_id,"only_user":operator}),
+                200,
+            )
+            .await;
+        assert_eq!(dry["count"], 1);
+        assert_eq!(dry["audience_size"], 0);
+        let request = client.call(
+            &test,
+            json!({"request":request_id,"review":dry["review"],"only_user":operator}),
+            200,
+        );
         tokio::select! {
         _ = paused.started.notified()=>{},
         result=request=>panic!("test finished before receipt: {result}")
@@ -380,15 +623,8 @@ async fn admin_updates_disconnect() {
 /// One active topic and a configured test user.
 fn configuration(operator: Uuid) -> AnkhWebConfig {
     let mut config = AnkhWebConfig::default();
-    config.updates.topics = vec![EmailTopic {
-        key: "news".into(),
-        label: "News".into(),
-        description: "Email me".into(),
-        consent_version: "1".into(),
-    }];
     config.updates.test_user_id = Some(operator);
     config.updates.min_interval_ms = 1;
     config.updates.max_attempts = 2;
-    config.updates.settings_path = "/settings".into();
     config
 }
