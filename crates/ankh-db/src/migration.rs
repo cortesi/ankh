@@ -47,6 +47,8 @@ pub struct Migration<'a> {
     topics: &'a [TopicSeed],
     /// Product steps to apply alongside identity.
     product: Option<ProductSchema>,
+    /// Immutable SQL following the initial product conversion.
+    upgrades: &'static [&'static str],
     /// Runtime role to grant after verification.
     role: Option<&'a str>,
     /// Pause workers on initial conversion.
@@ -103,6 +105,7 @@ impl<'a> Migration<'a> {
         Self {
             topics,
             product: None,
+            upgrades: &[],
             role: None,
             pause: false,
             reports: false,
@@ -113,6 +116,14 @@ impl<'a> Migration<'a> {
     #[must_use]
     pub fn product(mut self, product: ProductSchema) -> Self {
         self.product = Some(product);
+        self
+    }
+
+    /// Append product migrations in order, starting at the baseline plus two.
+    /// Keep every released entry unchanged, including whitespace.
+    #[must_use]
+    pub fn product_upgrades(mut self, upgrades: &'static [&'static str]) -> Self {
+        self.upgrades = upgrades;
         self
     }
 
@@ -165,28 +176,36 @@ impl<'a> Migration<'a> {
         .await?;
         tx.batch_execute("SET LOCAL search_path=public,pg_temp")
             .await?;
-        let expected = self.steps();
+        let expected = self.steps()?;
+        let baseline = &expected[..expected.len() - self.upgrades.len()];
         let installed = exists(&tx, "schema_migrations").await?;
-        if installed {
-            let add_reports = self.check_ledger(tx.client(), &expected).await?;
+        let pending = if installed {
+            let (add_reports, pending) = self.check_ledger(tx.client(), &expected).await?;
             if add_reports {
                 self.install_reports(&tx, false).await?;
-                record(&tx, &expected, "pinpoint").await?;
+                record(
+                    &tx,
+                    expected.iter().filter(|step| step.component == "pinpoint"),
+                )
+                .await?;
             }
+            pending
         } else {
             self.convert(&tx, prepare).await?;
             tx.batch_execute(include_str!("../sql/ledger.sql")).await?;
-            if self.pause {
-                tx.execute("UPDATE worker_control SET paused=true WHERE id=1", &[])
-                    .await?;
+            record(&tx, baseline).await?;
+            self.upgrades.len()
+        };
+        if pending > 0 {
+            for sql in &self.upgrades[self.upgrades.len() - pending..] {
+                tx.batch_execute(sql).await?;
             }
-            record(&tx, &expected, "ankh").await?;
-            if self.reports {
-                record(&tx, &expected, "pinpoint").await?;
-            }
-            if let Some(p) = self.product {
-                record(&tx, &expected, p.name).await?;
-            }
+            let suffix = &expected[expected.len() - pending..];
+            record(&tx, suffix).await?;
+        }
+        if self.pause && (!installed || pending > 0) {
+            tx.execute("UPDATE worker_control SET paused=true WHERE id=1", &[])
+                .await?;
         }
         self.verify(tx.client()).await?;
         self.grant_runtime(&tx).await?;
@@ -197,9 +216,9 @@ impl<'a> Migration<'a> {
     /// Require the exact modules, versions and checksums without installing
     /// missing components. A database error is distinct from a stale schema.
     pub async fn is_current(&self, client: &Client) -> Result<bool> {
-        match self.check_ledger(client, &self.steps()).await {
-            Ok(false) => {}
-            Ok(true) | Err(Error::Migration(_)) => return Ok(false),
+        match self.check_ledger(client, &self.steps()?).await {
+            Ok((false, 0)) => {}
+            Ok(_) | Err(Error::Migration(_)) => return Ok(false),
             Err(error) => return Err(error),
         }
         match self.verify(client).await {
@@ -251,7 +270,7 @@ impl<'a> Migration<'a> {
     }
 
     /// Keep both baselines in the history, including for a fresh installation.
-    fn steps(&self) -> Vec<Step> {
+    fn steps(&self) -> Result<Vec<Step>> {
         let mut steps = vec![
             Step::new(
                 "ankh",
@@ -280,13 +299,28 @@ impl<'a> Migration<'a> {
         }
         if let Some(p) = self.product {
             steps.push(Step::new(p.name, p.baseline, &[p.install]));
-            steps.push(Step::new(p.name, p.baseline + 1, &[p.prepare, p.upgrade]));
+            let mut version = p
+                .baseline
+                .checked_add(1)
+                .ok_or_else(|| Error::Migration("product version overflow".into()))?;
+            steps.push(Step::new(p.name, version, &[p.prepare, p.upgrade]));
+            for sql in self.upgrades {
+                version = version
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Migration("product version overflow".into()))?;
+                steps.push(Step::new(p.name, version, &[sql]));
+            }
+        } else if !self.upgrades.is_empty() {
+            return Err(Error::Migration(
+                "product upgrades require a product".into(),
+            ));
         }
-        steps
+        Ok(steps)
     }
 
-    /// Return true only for an explicit first installation of reports.
-    async fn check_ledger(&self, tx: &Client, steps: &[Step]) -> Result<bool> {
+    /// Return whether reports need installation and the length of the pending
+    /// product suffix.
+    async fn check_ledger(&self, tx: &Client, steps: &[Step]) -> Result<(bool, usize)> {
         let mut missing: Vec<_> = steps.iter().collect();
         for row in tx
             .query(
@@ -306,18 +340,24 @@ impl<'a> Migration<'a> {
                     "unknown or changed migration {name} {version}"
                 )));
             };
-            missing.swap_remove(i);
+            missing.remove(i);
         }
-        if missing.is_empty() {
-            return Ok(false);
-        }
-        if self.reports
-            && missing.len() == 2
-            && missing.iter().all(|s| s.component == "pinpoint")
+        let add_reports = self.reports
+            && missing.iter().filter(|s| s.component == "pinpoint").count() == 2
             && !exists(tx, "bug_reports").await?
-            && !exists(tx, "pinpoint_schema_version").await?
+            && !exists(tx, "pinpoint_schema_version").await?;
+        if add_reports {
+            missing.retain(|s| s.component != "pinpoint");
+        }
+        // Only an unbroken suffix can be new. Never repair missing historical
+        // rows.
+        let pending = missing.len();
+        if pending <= self.upgrades.len()
+            && missing
+                .into_iter()
+                .eq(steps[steps.len() - pending..].iter())
         {
-            return Ok(true);
+            return Ok((add_reports, pending));
         }
         Err(Error::Migration("incomplete migration ledger".into()))
     }
@@ -409,9 +449,9 @@ impl<'a> Migration<'a> {
     }
 }
 
-/// Record the verified history of one component.
-async fn record(tx: &Transaction<'_>, steps: &[Step], name: &str) -> Result<()> {
-    for step in steps.iter().filter(|s| s.component == name) {
+/// Record only the steps applied in this transaction.
+async fn record<'a>(tx: &Transaction<'_>, steps: impl IntoIterator<Item = &'a Step>) -> Result<()> {
+    for step in steps {
         tx.execute(
             "INSERT INTO schema_migrations(component,version,checksum) VALUES($1,$2,$3)",
             &[&step.component, &step.version, &step.checksum],
@@ -666,8 +706,124 @@ mod tests {
 
     use tokio::runtime::Builder;
 
-    use super::{Migration, TopicSeed};
+    use super::{Migration, ProductSchema, TopicSeed};
+    #[cfg(feature = "reports")]
+    use crate::reports;
     use crate::{Result, schema_sql, test_support::with_fresh_db};
+
+    const DEMO: ProductSchema = ProductSchema {
+        name: "demo",
+        baseline: 26,
+        install: "CREATE TABLE schema_version(version integer); CREATE TABLE items(id integer PRIMARY KEY)",
+        prepare: "",
+        upgrade: "INSERT INTO items VALUES(1)",
+        verify: "SELECT EXISTS(SELECT FROM items WHERE id=1)",
+        grants: "",
+        verify_runtime: "SELECT true",
+    };
+
+    const ADD_COLUMN: &str = "ALTER TABLE items ADD COLUMN active boolean DEFAULT false";
+    const ACTIVATE: &str = "UPDATE items SET active=true WHERE id=1";
+
+    fn product(sql: &'static [&'static str]) -> Migration<'static> {
+        Migration::standalone(&[])
+            .product(DEMO)
+            .product_upgrades(sql)
+    }
+
+    #[tokio::test]
+    async fn product_upgrades_require_an_intact_prefix() -> Result<()> {
+        with_fresh_db(
+            |_| async { Ok(()) },
+            |fresh| async move {
+                let mut db = fresh.get().await?;
+                let client = db.client_mut();
+                for installed in [true, false] {
+                    client
+                        .batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+                        .await?;
+                    let latest = || product(&[ADD_COLUMN, ACTIVATE]);
+                    if installed {
+                        product(&[]).run(client).await?;
+                        assert!(!latest().is_current(client).await?);
+                        let failing = product(&[ADD_COLUMN, "SELECT 1/0"]);
+                        assert!(failing.run(client).await.is_err());
+                        assert!(product(&[]).is_current(client).await?);
+                        product(&[ADD_COLUMN]).run(client).await?;
+                    }
+                    latest().run(client).await?;
+                    assert!(latest().is_current(client).await?);
+                    assert!(
+                        client
+                            .query_one("SELECT active FROM items", &[])
+                            .await?
+                            .get::<_, bool>(0)
+                    );
+                    client.execute("UPDATE items SET active=false", &[]).await?;
+                    latest().run(client).await?;
+                    assert!(
+                        !client
+                            .query_one("SELECT active FROM items", &[])
+                            .await?
+                            .get::<_, bool>(0)
+                    );
+                    assert!(product(&[ADD_COLUMN]).run(client).await.is_err());
+                    assert!(
+                        product(&[ADD_COLUMN, "SELECT 1"])
+                            .run(client)
+                            .await
+                            .is_err()
+                    );
+                    client
+                        .execute(
+                            "DELETE FROM schema_migrations WHERE component='demo' AND version=28",
+                            &[],
+                        )
+                        .await?;
+                    assert!(latest().run(client).await.is_err());
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "reports")]
+    #[tokio::test]
+    async fn legacy_product_applies_upgrades_after_conversion() -> Result<()> {
+        with_fresh_db(
+            |_| async { Ok(()) },
+            |fresh| async move {
+                let mut db = fresh.get().await?;
+                let client = db.client_mut();
+                client
+                    .batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+                    .await?;
+                client.batch_execute(schema_sql()).await?;
+                client.batch_execute(reports::LEGACY_SCHEMA).await?;
+                client.batch_execute(DEMO.install).await?;
+                client
+                    .batch_execute(
+                        "INSERT INTO ankh_settings(id) VALUES(1);
+                 INSERT INTO schema_version VALUES(26);
+                 INSERT INTO ankh_schema_version VALUES(4);
+                 INSERT INTO pinpoint_schema_version VALUES(1)",
+                    )
+                    .await?;
+                let latest = || product(&[ADD_COLUMN, ACTIVATE]).with_reports();
+                latest().run(client).await?;
+                assert!(latest().is_current(client).await?);
+                assert!(
+                    client
+                        .query_one("SELECT active FROM items", &[])
+                        .await?
+                        .get::<_, bool>(0)
+                );
+                Ok(())
+            },
+        )
+        .await
+    }
 
     /// A product without any optional topics must not acquire one on retry.
     #[test]

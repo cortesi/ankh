@@ -1155,6 +1155,11 @@ impl<'a> Migration<'a> {
     #[must_use]
     pub fn product(self, product: ProductSchema) -> Self;
 
+    /// Append product migrations in order, starting at the baseline plus two.
+    /// Keep every released entry unchanged, including whitespace.
+    #[must_use]
+    pub fn product_upgrades(self, upgrades: &'static [&'static str]) -> Self;
+
     /// Use one lock from discovery through the final comparison.
     pub async fn run(self, client: &mut Client) -> crate::Result<()>;
 
