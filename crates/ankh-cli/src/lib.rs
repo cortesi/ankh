@@ -20,7 +20,7 @@ pub use client::{
 pub use config::{Config, Profile};
 pub use error::{Error, Result};
 pub use output::{Format, Render, info, print_cursor};
-pub use updates::{ModeCommand, UpdatesCommand};
+pub use updates::{ModeCommand, TopicCommand, UpdatesCommand};
 
 #[cfg(test)]
 mod tests {

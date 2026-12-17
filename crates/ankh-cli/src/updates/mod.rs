@@ -8,8 +8,9 @@ use std::{
 };
 
 use ankh_types::update_admin::{
-    ConfirmRequest, ConfirmResponse, ListQuery, ModeRequest, PreviewRequest, RecipientsRequest,
-    ResolveRequest, StepRequest, StepResponse, SubscribeRequest, TestRequest, UnsubscribeRequest,
+    ConfirmRequest, ConfirmResponse, DryRunRequest, KeyRequest, ListQuery, ModeRequest,
+    PreviewRequest, RecipientsRequest, ResolveRequest, StepRequest, StepResponse, SubscribeRequest,
+    TestRequest, TopicCreateRequest, TopicEditRequest, UnsubscribeRequest,
 };
 use clap::Subcommand;
 use comfy_table::Table;
@@ -33,10 +34,20 @@ pub enum UpdatesCommand {
     },
     /// Inspect configuration and mode without sending mail.
     Doctor,
-    /// List topics or inspect one topic.
+    /// Create, edit or permanently retire an optional topic.
+    Topic {
+        /// Catalog operation.
+        #[command(subcommand)]
+        command: TopicCommand,
+    },
+    /// List active topics or inspect one key, including retired keys.
     Topics {
         /// Topic key.
+        #[arg(value_name = "KEY")]
         topic: Option<String>,
+        /// Include retired keys in the list.
+        #[arg(long, conflicts_with = "topic")]
+        all: bool,
         /// Page through the results.
         #[command(flatten)]
         page: ListArgs,
@@ -48,7 +59,7 @@ pub enum UpdatesCommand {
         /// Topic key.
         #[arg(long)]
         topic: Option<String>,
-        /// Include the decision history.
+        /// Include past and current membership periods.
         #[arg(long)]
         history: bool,
         /// Page through the results.
@@ -75,9 +86,6 @@ pub enum UpdatesCommand {
         user_uuid: Uuid,
         /// Topic key.
         topic: String,
-        /// Date of the direct request (YYYY-MM-DD).
-        #[arg(long)]
-        requested_on: Option<String>,
     },
     /// End the named subscription.
     Unsubscribe {
@@ -123,6 +131,9 @@ pub enum UpdatesCommand {
         /// Existing draft UUID to replace.
         #[arg(long)]
         replace: Option<Uuid>,
+        /// Freeze no live recipients for a marked check of the users topic.
+        #[arg(long)]
+        test_only: bool,
     },
     /// Inspect a draft or release.
     Show {
@@ -144,20 +155,40 @@ pub enum UpdatesCommand {
     Test {
         /// Draft or release UUID.
         id: Uuid,
-        /// Reuse a test request UUID.
+        /// Use the same request UUID for review and submission.
         #[arg(long)]
-        request: Option<Uuid>,
+        request: Uuid,
+        /// Inspect all destinations without submitting mail.
+        #[arg(long, conflicts_with = "review")]
+        dry_run: bool,
+        /// SHA-256 checksum from the dry run.
+        #[arg(long, required_unless_present = "dry_run", value_name = "HASH")]
+        review: Option<String>,
+        /// Require this account as the sole destination. Never filter the
+        /// audience.
+        #[arg(long, value_name = "UUID")]
+        only_user: Option<Uuid>,
     },
-    /// Confirm or resume a release.
+    /// Confirm or resume a release after reviewing its destinations.
     Send {
         /// Draft or release UUID.
         id: Uuid,
         /// Exact release key.
-        #[arg(long)]
-        confirm: String,
+        #[arg(long, required_unless_present = "dry_run")]
+        confirm: Option<String>,
         /// Stop after this many submissions.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         max_messages: Option<NonZeroU64>,
+        /// Inspect all destinations without submitting mail.
+        #[arg(long, conflicts_with = "review")]
+        dry_run: bool,
+        /// SHA-256 checksum from the dry run.
+        #[arg(long, required_unless_present = "dry_run", value_name = "HASH")]
+        review: Option<String>,
+        /// Require this account as the sole destination. Never filter the
+        /// audience.
+        #[arg(long, value_name = "UUID")]
+        only_user: Option<Uuid>,
     },
     /// Stop a confirmed release permanently.
     Cancel {
@@ -216,6 +247,65 @@ pub enum UpdatesCommand {
         confirm: Option<String>,
     },
 }
+
+/// Manage permanent topic keys within one product.
+#[derive(Debug, Clone, Subcommand)]
+pub enum TopicCommand {
+    /// Create an empty optional topic.
+    Create {
+        /// Permanent topic key.
+        key: String,
+        /// Display label.
+        #[arg(long)]
+        label: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+    /// Correct the label without changing the topic's purpose.
+    Edit {
+        /// Existing topic key.
+        key: String,
+        /// New label.
+        #[arg(long)]
+        label: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+    /// Retire a key permanently. The key cannot be reused.
+    Delete {
+        /// Existing topic key.
+        key: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+}
+
+/// Validate the key before inserting it into a path segment.
+fn topic_path(key: &str) -> Result<String> {
+    if key.len() > 64
+        || key.split('-').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    {
+        return Err(Error::InvalidInput("invalid topic key"));
+    }
+    Ok(format!("topics/{key}"))
+}
+
+/// Check controls before trimming so a newline cannot disappear silently.
+fn topic_label(label: &str) -> Result<String> {
+    if label.chars().any(char::is_control) || !(1..=100).contains(&label.trim().chars().count()) {
+        return Err(Error::InvalidInput("invalid topic label"));
+    }
+    Ok(label.trim().to_owned())
+}
+
 /// Control the update service.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ModeCommand {
@@ -263,7 +353,7 @@ impl Service<'_> {
     }
 
     /// Display the actual application before applying a confirmation.
-    async fn identify(&self, expected_host: Option<&str>) -> Result<()> {
+    async fn identify(&self, expected_host: Option<&str>) -> Result<String> {
         let doctor: Value = self
             .client
             .execute(self.request(Method::GET, "doctor"))
@@ -276,35 +366,72 @@ impl Service<'_> {
         if expected_host.is_some_and(|expected| expected != host) {
             return Err(Error::InvalidInput("host does not match doctor"));
         }
-        Ok(())
+        Ok(host.to_owned())
     }
 
-    /// Send a single request or run the subscriber loop.
+    /// Keep the same authenticated host on every write in this invocation.
     async fn execute(&self, command: UpdatesCommand) -> Result<()> {
-        match &command {
+        let host = match &command {
             UpdatesCommand::Mode {
                 command: ModeCommand::Set { confirm, .. },
-            } => self.identify(Some(confirm)).await?,
+            }
+            | UpdatesCommand::Topic {
+                command:
+                    TopicCommand::Create { confirm, .. }
+                    | TopicCommand::Edit { confirm, .. }
+                    | TopicCommand::Delete { confirm, .. },
+            } => Some(self.identify(Some(confirm)).await?),
             UpdatesCommand::Unsubscribe { confirm, topic, .. } if confirm != topic => {
                 return Err(Error::InvalidInput("confirm the exact topic"));
             }
-            UpdatesCommand::Send {
-                id,
-                confirm,
-                max_messages,
-            } => {
-                self.identify(None).await?;
-                return self.send(*id, confirm, *max_messages).await;
-            }
             UpdatesCommand::Discard { .. }
             | UpdatesCommand::Cancel { .. }
+            | UpdatesCommand::Subscribe { .. }
             | UpdatesCommand::Unsubscribe { .. }
-            | UpdatesCommand::Resolve { retry: true, .. } => self.identify(None).await?,
-            _ => {}
+            | UpdatesCommand::Preview { .. }
+            | UpdatesCommand::Resolve { .. }
+            | UpdatesCommand::Test { dry_run: false, .. } => Some(self.identify(None).await?),
+            _ => None,
+        };
+        if let UpdatesCommand::Send {
+            id,
+            confirm,
+            review,
+            only_user,
+            dry_run: false,
+            max_messages,
+        } = command
+        {
+            let request = ConfirmRequest {
+                confirm: confirm.ok_or(Error::InvalidInput("confirm the release key"))?,
+                review: review.ok_or(Error::InvalidInput("missing review checksum"))?,
+                only_user,
+            };
+            let host = self.identify(None).await?;
+            return self.send(id, request, max_messages, &host).await;
         }
+        let selection = match &command {
+            UpdatesCommand::Test {
+                dry_run: true,
+                only_user,
+                ..
+            }
+            | UpdatesCommand::Send {
+                dry_run: true,
+                only_user,
+                ..
+            } => Some(*only_user),
+            _ => None,
+        };
         let body_only = matches!(command, UpdatesCommand::Show { part: Some(_), .. });
-        let request = self.build(command)?;
+        let mut request = self.build(command)?;
+        if let Some(host) = host {
+            request = request.header("X-Confirm-Host", host);
+        }
         let data: Value = self.client.execute(request).await?;
+        if let Some(only_user) = selection {
+            check_selection(&data, only_user)?;
+        }
         if body_only && self.runtime.format == Format::Table {
             let body = data["body"]
                 .as_str()
@@ -323,10 +450,34 @@ impl Service<'_> {
         let post = |path: &str| self.request(Method::POST, path);
         Ok(match command {
             UpdatesCommand::Doctor => get("doctor"),
-            UpdatesCommand::Topics { topic, page } => get("topics").query(&ListQuery {
-                topic,
+            UpdatesCommand::Topics {
+                topic: Some(key), ..
+            } => get(&topic_path(&key)?),
+            UpdatesCommand::Topics {
+                topic: None,
+                all,
+                page,
+            } => get("topics").query(&ListQuery {
+                all: Some(all),
                 ..pagination(page)
             }),
+            UpdatesCommand::Topic { command } => match command {
+                TopicCommand::Create { key, label, .. } => {
+                    topic_path(&key)?;
+                    post("topics").json(&TopicCreateRequest {
+                        key,
+                        label: topic_label(&label)?,
+                    })
+                }
+                TopicCommand::Edit { key, label, .. } => self
+                    .request(Method::PATCH, &topic_path(&key)?)
+                    .json(&TopicEditRequest {
+                        label: topic_label(&label)?,
+                    }),
+                TopicCommand::Delete { key, .. } => {
+                    self.request(Method::DELETE, &topic_path(&key)?)
+                }
+            },
             UpdatesCommand::Mode {
                 command:
                     ModeCommand::Set {
@@ -356,29 +507,17 @@ impl Service<'_> {
                 state,
                 eligible,
                 page,
-            } => {
-                if topic.is_empty()
-                    || !topic
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                {
-                    return Err(Error::InvalidInput("invalid topic key"));
-                }
-                get(&format!("topics/{topic}/subscribers")).query(&ListQuery {
-                    state: Some(state),
-                    eligible: eligibility(eligible.as_deref()),
-                    ..pagination(page)
+            } => get(&format!("{}/subscribers", topic_path(&topic)?)).query(&ListQuery {
+                state: Some(state),
+                eligible: eligibility(eligible.as_deref()),
+                ..pagination(page)
+            }),
+            UpdatesCommand::Subscribe { user_uuid, topic } => {
+                post("subscribe").json(&SubscribeRequest {
+                    user_id: user_uuid,
+                    topic,
                 })
             }
-            UpdatesCommand::Subscribe {
-                user_uuid,
-                topic,
-                requested_on,
-            } => post("subscribe").json(&SubscribeRequest {
-                user_id: user_uuid,
-                topic,
-                requested_on,
-            }),
             UpdatesCommand::Unsubscribe {
                 user,
                 topic,
@@ -427,6 +566,7 @@ impl Service<'_> {
                 subject,
                 body,
                 replace,
+                test_only,
             } => {
                 let body = if body.as_os_str() == "-" {
                     let mut text = String::new();
@@ -441,6 +581,7 @@ impl Service<'_> {
                     subject,
                     body,
                     replace,
+                    test_only,
                 })
             }
             UpdatesCommand::Show { id, part } => {
@@ -452,19 +593,46 @@ impl Service<'_> {
                 }
             }
             UpdatesCommand::Discard { id, confirm } => {
-                post(&format!("releases/{id}/discard")).json(&ConfirmRequest { confirm })
+                post(&format!("releases/{id}/discard")).json(&KeyRequest { confirm })
             }
             UpdatesCommand::Cancel { id, confirm } => {
-                post(&format!("releases/{id}/cancel")).json(&ConfirmRequest { confirm })
+                post(&format!("releases/{id}/cancel")).json(&KeyRequest { confirm })
             }
-            UpdatesCommand::Test { id, request } => {
-                let request = request.unwrap_or_else(|| {
-                    let id = Uuid::new_v4();
-                    eprintln!("Test request {id}");
-                    id
-                });
-                post(&format!("releases/{id}/test")).json(&TestRequest { request })
-            }
+            UpdatesCommand::Test {
+                id,
+                request,
+                only_user,
+                dry_run: true,
+                ..
+            } => post(&format!("releases/{id}/dry-run")).json(&DryRunRequest {
+                operation: "test".into(),
+                request: Some(request),
+                only_user,
+                confirm: None,
+            }),
+            UpdatesCommand::Send {
+                id,
+                confirm,
+                only_user,
+                dry_run: true,
+                ..
+            } => post(&format!("releases/{id}/dry-run")).json(&DryRunRequest {
+                operation: "send".into(),
+                request: None,
+                only_user,
+                confirm,
+            }),
+            UpdatesCommand::Test {
+                id,
+                request,
+                only_user,
+                review,
+                ..
+            } => post(&format!("releases/{id}/test")).json(&TestRequest {
+                request,
+                only_user,
+                review: review.ok_or(Error::InvalidInput("missing review checksum"))?,
+            }),
             UpdatesCommand::Resolve {
                 attempt_id,
                 outcome,
@@ -494,8 +662,14 @@ impl Service<'_> {
 
     /// Fetch the summary once, even after an uncertain submission. Keep the
     /// first error.
-    async fn send(&self, id: Uuid, key: &str, limit: Option<NonZeroU64>) -> Result<()> {
-        let result = self.dispatch(id, key, limit).await;
+    async fn send(
+        &self,
+        id: Uuid,
+        confirm: ConfirmRequest,
+        limit: Option<NonZeroU64>,
+        host: &str,
+    ) -> Result<()> {
+        let result = self.dispatch(id, confirm, limit, host).await;
         let summary: Result<Value> = self
             .client
             .execute(self.request(Method::GET, &format!("releases/{id}")))
@@ -510,14 +684,18 @@ impl Service<'_> {
     }
 
     /// Pin one control revision. Never repeat a failed step.
-    async fn dispatch(&self, id: Uuid, key: &str, limit: Option<NonZeroU64>) -> Result<()> {
-        let confirm = ConfirmRequest {
-            confirm: key.to_owned(),
-        };
+    async fn dispatch(
+        &self,
+        id: Uuid,
+        confirm: ConfirmRequest,
+        limit: Option<NonZeroU64>,
+        host: &str,
+    ) -> Result<()> {
         let response: ConfirmResponse = self
             .client
             .execute(
                 self.request(Method::POST, &format!("releases/{id}/confirm"))
+                    .header("X-Confirm-Host", host)
                     .json(&confirm),
             )
             .await?;
@@ -532,6 +710,8 @@ impl Service<'_> {
         }
         let step = StepRequest {
             confirm: confirm.confirm,
+            review: confirm.review,
+            only_user: confirm.only_user,
             revision: response.revision,
         };
         let mut submitted = 0;
@@ -540,6 +720,7 @@ impl Service<'_> {
                 .client
                 .execute(
                     self.request(Method::POST, &format!("releases/{id}/step"))
+                        .header("X-Confirm-Host", host)
                         .json(&step),
                 )
                 .await?;
@@ -560,6 +741,29 @@ impl Service<'_> {
             }
         }
     }
+}
+
+/// Refuse to display a checksum for a truncated or misdirected selection.
+fn check_selection(data: &Value, only_user: Option<Uuid>) -> Result<()> {
+    let recipients = data["recipients"]
+        .as_array()
+        .ok_or_else(|| Error::InvalidResponse("missing destinations".into()))?;
+    if data["count"].as_u64() != Some(recipients.len() as u64)
+        || recipients.iter().any(|row| {
+            row["address"].as_str().is_none_or(str::is_empty)
+                || row["user_id"]
+                    .as_str()
+                    .is_none_or(|id| Uuid::parse_str(id).is_err())
+        })
+    {
+        return Err(Error::InvalidResponse("incomplete destination list".into()));
+    }
+    if let Some(id) = only_user
+        && (recipients.len() != 1 || recipients[0]["user_id"] != id.to_string())
+    {
+        return Err(Error::InvalidResponse("unexpected sole destination".into()));
+    }
+    Ok(())
 }
 
 /// Only the send command treats an incomplete release as an error.
