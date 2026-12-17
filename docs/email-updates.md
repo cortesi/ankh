@@ -1,6 +1,6 @@
 # Operate email updates
 
-Run `vadmin updates doctor` for Verber Privacy or `rcli updates doctor`
+Run `vadmin updates doctor` for Verber Privacy or `rcli --profile prod updates doctor`
 for Restless Murmur. Use a sysadmin profile for that product. Check the
 host, product, sender and public link origin before you make changes.
 Stop if any value is unexpected. `doctor` sends no mail.
@@ -20,7 +20,7 @@ Start with release mail off. If you need to stop new submissions, read
 
 ```sh
 vadmin updates mode set off --revision N --confirm HOST
-rcli updates mode set off --revision N --confirm HOST
+rcli --profile prod updates mode set off --revision N --confirm HOST
 ```
 
 | Mode | What the service permits |
@@ -46,15 +46,15 @@ captured mail for development. A no-op transport cannot send topic mail.
 
 Set both limits explicitly. Allow for both products and leave capacity
 for account mail within the regional quota. A missing or malformed value
-in any of these settings blocks optional mail. Account mail continues.
+in any of these settings blocks topic mail. Transactional mail continues.
 Check `doctor` for missing settings, schema version, transport, limits
-and the last mode change. Require `test_user_active` to be true. Verify
-the test user's subscription separately.
+and the last mode change. Require `test_user_active` to be true. The configured
+account controls only direct tests. It needs no subscription.
 
 ## Qualify one sender
 
-Repeat at setup and after a change to the mail path. Keep subscriber mail
-off until the checks pass. These checks require operator observation.
+Repeat at setup and after a change to the mail path. Hold routine releases
+until the checks pass. These checks require operator observation.
 A successful command alone does not qualify a sender.
 
 1. In the infrastructure checkout, run `uv run ./infra.py mail diff --product verber`
@@ -68,147 +68,256 @@ A successful command alone does not qualify a sender.
    with the same sender and feedback settings. Confirm both notifications
    reach that product’s support route. A simulator bounce does not add an
    entry to the [suppression list](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html).
-3. Set `test` mode. Sign in as the configured user. In **Account → Settings →
-   Email**, select **App updates** and save. Create a short `setup.md`
-   message for the operator. Use a dedicated key, even with no subscribers.
-   For example, on Restless run each command below separately.
+3. Check one marked copy and one ordinary delivery as described below.
+   Verify arrival in the intended mailbox. A direct test cannot qualify
+   unsubscribe links because it contains no working link or list headers.
+4. Test both unsubscribe actions on separate controlled subscriptions.
+   Use the footer confirmation on one delivery. Use the mail client's
+   unsubscribe action on another. Verify that each action ends only the
+   original subscription. Never exercise these actions on a membership
+   that must remain active.
 
-   ```sh
-   rcli updates doctor
-   rcli updates mode set test --revision N --confirm HOST
-   rcli updates preview app-updates --key murmur-setup --subject "Murmur mail check" --body setup.md
-   rcli updates test ID
-   ```
+## Manage the product catalog
 
-4. Check the received copy for the `[TEST]` prefix and the correct sender,
-   links and footer. Inspect the original message. Require a passing DKIM
-   signature whose `h=` list includes both `List-Unsubscribe` and
-   `List-Unsubscribe-Post`.
-5. Follow the footer link and confirm the unsubscribe. Verify the choice
-   in settings. Subscribe again there. Run `rcli updates test ID` again
-   with a **new** request ID. The first message’s links are now invalid.
-   Use the mail client’s unsubscribe action on the second message.
-   Check the result in settings, then subscribe again for release tests.
-6. Discard the setup draft with `rcli updates discard ID --confirm murmur-setup`.
-   For Verber, use `vadmin` throughout with a separate key such as
-   `privacy-setup`. Record the results separately for each sender.
-   Keep personal links and credentials out of the record.
-
-## Check a subscription
-
-Signup, waitlist release, access grants and downloads grant no consent.
-Only an explicit choice in settings or a verified direct request permits
-enrollment. Before the first Verber send, review both known direct requests
-individually. They apply only to Verber Privacy. Start Restless without
-imported subscribers.
+Prefix each remaining example with `vadmin updates` for Verber or
+`rcli --profile prod updates` for Restless Murmur. For example, run
+`rcli --profile prod updates topics --all` to include retired keys.
 
 ```sh
-vadmin updates topics app-updates
-vadmin updates user USER --topic app-updates --history
+topics
+topics build-news
+topic create build-news --label "Build news" --confirm HOST
+topic edit build-news --label "Build announcements" --confirm HOST
 ```
 
-Use the account UUID or email for `USER`. Require `verified` to be true.
-Compare the displayed address with the request. Inspect all pages for later decisions. If the request
-still applies, use the returned account UUID. Supply the actual
-`YYYY-MM-DD` request date if known. Otherwise omit `--requested-on`.
+Inspect the key before creating it. An unknown key returns 404. A duplicate,
+retired key or blocked change returns 409. After a lost response, read the
+key again before repeating any write.
+
+Use up to 64 lowercase ASCII letters and digits in groups separated by
+single hyphens. Choose a label of 1 to 100 characters for the admin list
+and message footer. Correct the label only if the purpose stays the same.
+A new purpose needs a new key and new enrollment. The last committed edit
+wins. An identical edit leaves the timestamps unchanged.
+
+Creation starts an empty topic. It adds no settings control, enrolls
+nobody and sends no message. To retire a key, inspect its blocking release
+IDs first. Resolve drafts and pending or in-flight deliveries, including
+tests and work on cancelled releases. Only then run
+`topic delete build-news --confirm HOST`.
+
+**Retirement is permanent.** The key, prior releases, membership history
+and unended subscriptions remain available for inspection. Eligibility
+falls to zero. No new enrollment, send or retry can use this key.
+Existing unsubscribe links and administrative unsubscribe still work.
+
+### Which accounts receive mail?
+
+| Topic | Membership | Live eligibility |
+| --- | --- | --- |
+| `users` (All users) | Every account, including suspended and waitlisted accounts. Membership follows account creation and deletion. | Every verified account at the frozen address, even if suspended or waitlisted. |
+| Optional topic | One active subscription per account and topic. | An active, verified account at the subscribed address. The original subscription must still be active. |
+
+Reserve `users` for essential account notices. It is read-only, has no
+unsubscribe action and never appears in settings. Obtain explicit approval
+of the notice and frozen audience before any live account broadcast.
+Keep release news on optional topics.
+
+Only `app-updates` appears in each product's settings. Verber enables
+**Verber Privacy Updates** at `/app/settings` for new accounts and, on
+upgrade, accounts without prior history. This includes accounts that cannot
+yet receive optional mail. Restless Murmur keeps **App updates** at
+`/settings` as an opt-in. Neither product displays other topics, even to
+members. Login, verification and changes in access do not enroll users.
+
+### Inspect or change an optional membership
 
 ```sh
-vadmin updates subscribe USER_UUID app-updates --requested-on DATE
-vadmin updates subscribers app-updates --state active --eligible yes
+user USER --topic TOPIC --history
+subscribers TOPIC --state active
+subscribers TOPIC --state ended
 ```
 
-An active subscription and current eligibility are separate. Delivery
-requires a verified, released, unsuspended account with the subscribed
-address. The configured test user receives only marked tests. A deleted
-account’s replacement starts unsubscribed. An address mismatch blocks
-enrollment and delivery. The user can still opt out.
+Use an account UUID or email for `USER`. Check the verified address and
+each period's start, end, source and operator. Keep any request evidence
+with the product. Ankh stores membership periods without form wording.
 
-To end a subscription, copy its active ID from the lookup. For example,
-on Restless run `rcli updates unsubscribe USER app-updates --subscription UUID --confirm app-updates`.
-A stale ID cannot end a later subscription. Only the user can opt back in
-through settings. A bounce or complaint leaves the choice unchanged.
-Do not copy SES blocks into Ankh or retry because a bounce arrived.
+For a verified account that has never joined, run `subscribe USER_UUID TOPIC`
+using the UUID from the lookup. Repeating an active enrollment changes
+nothing. To end it, run
+`unsubscribe USER TOPIC --subscription UUID --confirm TOPIC` with the active
+subscription UUID. Pending deliveries for that subscription stop.
+An admin cannot revive an ended period. Only a user with a product form
+can rejoin. The new UUID protects that choice from old links and commands.
 
-## Review a published release
+## Review destinations before any submission
 
-Use a distinct release key within the topic. Replace `VERSION` with the
-published version. Prepare a single-line subject and a Markdown file.
-Use absolute HTTPS links without credentials. Images are unsupported.
-Raw HTML appears as text. Use `--body -` to read standard input.
+Use `--dry-run` to inspect a draft while sending is off. It sends no
+message, reserves no request or rate slot, and creates no personal link.
+Read the complete result in a private terminal. Keep addresses, personal
+links and review hashes out of logs and release notes.
 
-### Verber Privacy
+Check the product host, operation, topic, ID, key, subject, mode and blockers.
+Compare the count with **every** UUID, address and applicable subscription
+ID. Check the preview exclusions and current exclusions separately. Stop on
+a partial list, unexplained difference or unexpected destination. A mode
+blocker is expected during review with sending off.
+
+The `review` value binds this selection to the administrator, host, message,
+operation and request. Pass it as `--review HASH` only after inspection.
+A mode change alone does not change the checksum. For a marked copy, use the same account and
+request UUID for review and submission. If the selection changes, inspect
+a new dry run. A checksum cannot replace authorization or approval.
+
+`--only-user UUID` requires exactly one matching destination. It never
+filters a larger audience. Use it on both commands for a single-account
+check. `--max-messages 1` limits submissions but cannot enforce identity.
+
+## Check one mailbox in each product
+
+Obtain authorization for the exact checks. Use Verber first, then Restless,
+with separate account UUIDs, release keys, subject references and request
+UUIDs. Verify the owner independently in each product. Compare the UUID
+and address with the configured account on every running task.
+Keep other sending clients stopped. **Restore off after each submission
+and on every error.** Read `doctor` for a fresh revision before each change.
+
+### Prepare a single optional membership
+
+With sending off, inspect `topics users` and `topics test`. Here `test`
+is an ordinary optional key. Create it only if absent. Check all current
+members and the owner's history before enrolling anyone. Skip an already
+correct enrollment. Stop on conflicting use, retirement, a prior opt-out
+or any other member. Never remove another member to pass a check.
 
 ```sh
-vadmin updates doctor
-vadmin updates mode set test --revision N --confirm HOST
-vadmin updates preview app-updates --key privacy-VERSION --subject "Verber Privacy VERSION" --body message.md
-vadmin updates test ID
-vadmin updates show ID --part text
-vadmin updates show ID --part html
-vadmin updates show ID
-vadmin updates recipients ID
+topic create test --label "Test" --confirm HOST
+user OWNER_UUID --topic test --history
+subscribers test --state active
+subscribe OWNER_UUID test
+subscribers test --state active
 ```
 
-### Restless Murmur
+### Send one marked account check
+
+Use harmless copy. The `--test-only` option on `users` freezes zero live
+recipients. Use the returned draft ID for `A`. A direct test uses the
+configured active, verified account independently of membership.
 
 ```sh
-rcli updates doctor
-rcli updates mode set test --revision N --confirm HOST
-rcli updates preview app-updates --key murmur-VERSION --subject "Restless Murmur VERSION" --body message.md
-rcli updates test ID
-rcli updates show ID --part text
-rcli updates show ID --part html
-rcli updates show ID
-rcli updates recipients ID
+preview users --test-only --key KEY_A --subject "PRODUCT account notice check REF_A" --body users.md
+doctor
+mode set test --revision N --confirm HOST
+test A --request UUID_A --only-user OWNER_UUID --dry-run
 ```
 
-Use the UUID from `preview` for `ID`. It identifies the draft and the
-eventual release. Compare the received test with both rendered bodies.
-Stored bodies use placeholder links. Inspect `--part markdown` for the
-source. Check the host, sender, key, exclusions and frozen recipients.
-Investigate unexpected counts. Preview counts reflect local eligibility.
-SES can suppress delivery after acceptance.
-
-If the audience is empty, stop. Discard the draft with `discard ID --confirm KEY`.
-To change the copy or refresh membership, repeat the preview command
-with `--replace ID`. Review and test the new ID from the beginning.
-Later subscriptions never join a frozen audience.
-
-### Obtain approval before enabling live mode
-
-Obtain approval for the exact product, draft ID, key, message and audience.
-If any check fails, hold the release. Run only the approved product’s
-commands. Read the revision again before enabling live mode.
+Require one matching owner destination and zero live recipients. If all
+checks pass, use this dry run's review value.
 
 ```sh
-vadmin updates doctor
-vadmin updates mode set live --revision N --confirm HOST
-vadmin updates send ID --confirm privacy-VERSION
-vadmin updates show ID
+test A --request UUID_A --only-user OWNER_UUID --review HASH_A
+doctor
+mode set off --revision N --confirm HOST
+show A
+recipients A --tests
+discard A --confirm KEY_A
 ```
 
-For an approved Restless release, use its own ID and revision.
+Verify one `[TEST]` copy, no unsubscribe action and zero live attempts.
+Stop on uncertainty. Discard the draft before enabling live mode.
+
+### Send one ordinary optional message
+
+Use the returned ID for `B`. Skip a preliminary marked copy for this
+single-mailbox check. Inspect the frozen audience while sending is off.
 
 ```sh
-rcli updates doctor
-rcli updates mode set live --revision N --confirm HOST
-rcli updates send ID --confirm murmur-VERSION
-rcli updates show ID
+preview test --key KEY_B --subject "PRODUCT delivery check REF_B" --body test.md
+show B
+send B --confirm KEY_B --only-user OWNER_UUID --dry-run
 ```
 
-Confirmation skips recipients who no longer qualify. If none remain,
-it discards the draft and frees the key. Otherwise the key stays reserved
-even after completion or cancellation. Check the final summary. Return
-the product to `off` when the sending window ends.
+Require one unended membership, one frozen row, one eligible destination
+and zero exclusions. Check the exact owner UUID, address and subscription
+ID. Review `releases` and `topics`. Require B to be the only open draft
+and check for pending or unresolved work across all topics. Stop if any
+check fails. Only after review and authorization run these commands.
+
+```sh
+doctor
+mode set live --revision N --confirm HOST
+send B --confirm KEY_B --only-user OWNER_UUID --review HASH_B --max-messages 1
+doctor
+mode set off --revision N --confirm HOST
+show B
+recipients B
+```
+
+Verify one live attempt without a test ID. Retain the release and
+subscription. Search the intended mailbox by exact subject reference.
+Check sender, recipient, product, timestamp and body. Require one matching
+copy per reference. Check spam before reporting a missing message.
+For the live copy, inspect the footer and a passing DKIM signature whose
+`h=` list covers `List-Unsubscribe` and `List-Unsubscribe-Post`. Leave
+the subscription intact. Reconcile both products separately. A provider
+receipt cannot establish arrival.
+
+## Send a routine release
+
+Use a unique release key, single-line subject and Markdown file. Use
+absolute HTTPS links without credentials. Images are unsupported. Raw
+HTML appears as text. Use `--body -` to read standard input.
+
+```sh
+preview app-updates --key KEY --subject "PRODUCT VERSION" --body message.md
+show ID --part text
+show ID --part html
+recipients ID
+test ID --request UUID --dry-run
+```
+
+Check the frozen audience and rendered copies. Use `show ID --part markdown`
+for the source. Review the marked copy's single destination. If correct,
+enable test mode, submit the same request and restore off.
+
+```sh
+doctor
+mode set test --revision N --confirm HOST
+test ID --request UUID --review TEST_HASH
+doctor
+mode set off --revision N --confirm HOST
+send ID --confirm KEY --dry-run
+```
+
+Inspect the received test, including its inert unsubscribe placeholder.
+A subscribed operator can also receive the ordinary copy. To change content
+or refresh membership, repeat preview with `--replace ID`. Review and test
+the new ID from the beginning. Later joiners never enter a frozen set.
+
+Stop on an empty audience. Obtain approval for this product, ID, key,
+message and complete live list. Only then enable live mode.
+
+```sh
+doctor
+mode set live --revision N --confirm HOST
+send ID --confirm KEY --review LIVE_HASH
+doctor
+mode set off --revision N --confirm HOST
+show ID
+```
+
+Reconcile submissions, skips and exclusions. SES can suppress delivery
+after acceptance. A bounce or complaint does not change a preference
+or justify a retry. Publishing or deploying the product never sends mail.
 
 ## Recover an interrupted send
 
 Stop after a transport error. A disconnected client can leave a submission
 running on the server. Inspect the release before continuing. These examples
-use Verber. Use `rcli` for the same operations on Restless.
+use Verber. Use `rcli --profile prod` for the same operations on Restless.
 
 ```sh
-vadmin updates releases --topic app-updates --key KEY
+vadmin updates releases --topic TOPIC --key KEY
 vadmin updates show ID
 vadmin updates recipients ID --state unknown
 vadmin updates attempts RECIPIENT_ID
@@ -237,15 +346,18 @@ later.
 
 Resolution sends nothing. Only the latest eligible subscriber attempt
 can return to pending, subject to the attempt limit. Inspect the queue.
-To resume an approved send in live mode, run `vadmin updates send ID --confirm KEY`.
+After any interruption or explicit retry, run
+`vadmin updates send ID --confirm KEY --dry-run` while off. Review all
+remaining work and approval again. Retirement blocks retries.
+Resume in live mode with `vadmin updates send ID --confirm KEY --review HASH`.
 This continues the **whole release**. Add `--max-messages 1` to limit this
 invocation to one provider submission. To stop permanently, run
 `vadmin updates cancel ID --confirm KEY`. Cancellation skips pending
 recipients and preserves late results.
 
 For an interrupted test, inspect `vadmin updates recipients ID --tests`.
-Use `vadmin updates test ID --request UUID` with the original request UUID
-to recover a recorded result. Never retry blindly. An unresolved test
+Inspect the recorded result first. A replay of the original reviewed request
+returns its prior result. Never substitute a new UUID for a missing receipt. An unresolved test
 blocks confirmation and replacement. After the deadline you can discard
 the draft, preview a new one and test explicitly. A second copy may arrive.
 
@@ -255,13 +367,13 @@ Use `--profile`, `--config`, `--base-url` and `--trace-id` with the selected
 product. Check the destination before sending credentials. Lists default
 to 50 records. Use `--limit` and pass `next_cursor` unchanged to `--cursor`
 with the same filters. For example, run
-`rcli updates subscribers app-updates --eligible no --limit 25 --format json`.
+`rcli --profile prod updates subscribers app-updates --eligible no --limit 25 --format json`.
 
 The default format is `table`. JSON results use one document on stdout.
-Progress and generated test request IDs go to stderr. Use `--quiet` to
-suppress progress. Protect account lookup results and history.
+Progress goes to stderr. Use `--quiet` to suppress progress. Protect
+account lookup results and history.
 
 A successful query exits zero even if the release has failures.
-An empty confirmation exits zero. A send with pending, in-flight, failed
-or unknown subscribers prints its summary and exits nonzero. Check the
+A send with pending, in-flight, failed or unknown recipients prints its
+summary and exits nonzero. Check the
 error code and inspect the release before any further operation.

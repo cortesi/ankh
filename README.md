@@ -10,8 +10,9 @@ leaf checkouts (`../restless` and `../verber-mono/verber-web`) through Cargo `pa
 frontend `file:` dependencies. `docs/contracts.md` is the authoritative contract
 for the shared surface and the sibling-checkout layout.
 
-See [Operate email updates](docs/email-updates.md) to qualify a sender, review
-a release, and recover an interrupted send.
+Use `vadmin updates` or `rcli --profile prod updates` to manage email topics
+and inspect destinations before sending. See [Operate email updates](docs/email-updates.md)
+for sender checks, release approval and recovery.
 
 ## Crates
 
@@ -19,7 +20,7 @@ a release, and recover an interrupted send.
 - `ankh-names` — shared namespace name policies.
 - `ankh-constants` — identity/session/mail/admin defaults.
 - `ankh-db` — canonical identity schema and database methods.
-- `ankh-mail` — transactional mail rendering and delivery.
+- `ankh-mail` — transactional and topic mail rendering and delivery.
 - `ankh-mail-ses` — mail delivery through Amazon SES.
 - `ankh-web` — Axum routers, extractors, services, hooks, and audit surfaces.
 - `ankh-cli` — common admin CLI plumbing.

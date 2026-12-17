@@ -104,12 +104,22 @@ Ankh owns:
 - `organizations`
 - `org_members`
 - `org_invites`
+- `email_topics`
+- `email_subscriptions`
+- `email_dispatch_control`
+- `email_releases`
+- `email_recipients`
+- `email_attempts`
+- `email_deleted_counts`
 
 Leaf schemas keep their own `schema_version` tables and product resources.
-Leaves bootstrap in this order: `AnkhDb::apply_schema`, the schema of each
-module (see "Module Contract"), leaf `apply_product_schema`, `AnkhDb::initialize`,
-the `initialize` of each module, then leaf `initialize`. Ankh never writes leaf
-or module schema versions, and leaves never write `ankh_schema_version`.
+A product opens one transaction and calls `migrate_identity` with the
+expected module and product versions and its topic seeds. For a fresh
+database, install the module and product schemas in that order. For a
+populated database, check all three versions before changing data.
+Apply grants and call `finish_identity` last, then commit. The product
+and each module own their version records. Repeating the migration
+checks the current structure without seeding the catalog again.
 
 `AnkhDb::set_sysadmin_password` sets the password of a sysadmin by email. One
 transaction stores the new hash, updates `updated_at`, and revokes each token of
@@ -156,8 +166,7 @@ answer 409 with `account is not verified yet` until the account is verified. `se
 The `users` columns `account_state`, `verified_at`, `suspended_at`, and
 `suspended_from` store the state, and a CHECK constraint ties them together.
 Schema version 2 replaced the version 1 columns `waitlist_status` and
-`email_verified_at`. `schema.sql` folds them into the new columns and drops
-them, so `AnkhDb::apply_schema` upgrades a version 1 database in place.
+`email_verified_at`. The current production migrator rejects version 1.
 
 A suspension is one transaction. It locks the user row, writes the suspended
 state, deletes each web session, and revokes each device session of the user.
@@ -302,6 +311,8 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `POST /api/v1/device/token`
 - `POST /api/v1/device/login`
 - `DELETE /api/v1/device/session`
+- `GET /api/v1/email/unsubscribe/{token}`
+- `POST /api/v1/email/unsubscribe/{token}`
 
 ## Admin Routes
 
@@ -339,6 +350,31 @@ dispatches `on_device_sessions_revoked` after the database mutation succeeds.
 - `POST /admin/v1/namespaces/{id}/suspend`
 - `POST /admin/v1/namespaces/{id}/reinstate`
 
+### Email updates
+
+These paths are relative to `/admin/v1/updates`. All require a sysadmin
+session. Each mutation requires `X-Confirm-Host` for the current product.
+Lookup, recipient inspection and dry runs use POST for private inputs
+but do not mutate application data.
+
+| Method | Paths |
+| --- | --- |
+| GET | `/doctor`, `/topics`, `/topics/{key}`, `/topics/{key}/subscribers` |
+| POST | `/topics`, `/users/lookup`, `/subscribe`, `/unsubscribe` |
+| PATCH, DELETE | `/topics/{key}` |
+| PUT | `/mode` |
+| GET | `/releases`, `/releases/{id}`, `/recipients/{id}/attempts` |
+| POST | `/releases/preview`, `/releases/{id}/recipients`, `/attempts/{id}/resolve` |
+| POST | `/releases/{id}/dry-run`, `/releases/{id}/test`, `/releases/{id}/confirm`, `/releases/{id}/step` |
+| POST | `/releases/{id}/discard`, `/releases/{id}/cancel` |
+
+Schema 4 stores each product's permanent topic keys and optional
+membership periods. Retirement preserves history. Only the product mounts
+its account preference routes and decides which keys appear in its forms.
+For a form write, check the observed account UUID, address and last period
+(`never`, `active(ID)` or `ended(ID)`) in the same transaction as access.
+Reload on conflict. The product owns form wording and evidence.
+
 ## CLI Command Groups
 
 `rcli` and `vadmin` keep their leaf binary names. Common Ankh command groups are
@@ -350,6 +386,7 @@ top-level variants beside product command groups:
 - device sessions, with `create`
 - sysadmins
 - settings
+- [updates](email-updates.md)
 - orgs
 - members
 - invites
@@ -376,6 +413,21 @@ is `Error::Delivery`. `ankh-mail` itself stays free of AWS types. The mail
 contract excludes SES-specific metadata, bounce handling, attachments, and
 batching: the SES account suppression list handles bounces and complaints.
 
+### Topic delivery
+
+A dry run returns the complete selected destinations and a review checksum.
+A marked test binds its request UUID to that review. Confirmation checks
+the reviewed live audience under lock. Each step carries the same review,
+release key, optional sole account UUID and confirmation's mode revision.
+A new invocation must review remaining eligible work again.
+
+Optional live mail uses a subscription target and includes an HTTPS
+unsubscribe action and both list headers. The built-in `users` topic
+uses verified account targets. A direct test uses only the configured
+active, verified account. Neither account path creates an unsubscribe
+token or list headers. The test destination can independently receive
+ordinary live mail. Tests never count toward live totals.
+
 ## Module Contract
 
 A module is a sibling project that adds a shared feature to each leaf on top
@@ -388,8 +440,8 @@ module as it composes Ankh:
   tables, so the leaf applies the module schema after `AnkhDb::apply_schema`
   and before its own product schema. A reference to `users` uses
   `ON DELETE SET NULL` or `ON DELETE CASCADE`, so that the deletion of a user
-  never fails on a module foreign key. The leaf initializes in the same order:
-  `AnkhDb::initialize`, the module, then the leaf.
+  never fails on a module foreign key. Record the Ankh version only after
+  the module and product initialization and grants succeed.
 - **Readiness.** The `health_ready` probe of the leaf compares the newest
   version in each module version table with the version constant of the module,
   beside the Ankh and the product versions. A missing table reads as not ready.
