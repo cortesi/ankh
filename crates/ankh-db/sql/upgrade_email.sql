@@ -1,15 +1,20 @@
-INSERT INTO email_subscriptions (user_id, topic, address)
-SELECT id, 'updates', email FROM users WHERE email='active@example.test';
-INSERT INTO email_decisions (user_id, topic, revision, subscription_id, subscribed, source, consent_version, consent_text)
-SELECT user_id, topic, revision, id, revision = 1, 'settings', '1', 'Send updates'
-FROM email_subscriptions CROSS JOIN generate_series(1,2) revision;
+INSERT INTO email_topics(key,label) VALUES ('updates','Updates');
+UPDATE email_topics SET label='Edited' WHERE key='app-updates';
+INSERT INTO email_subscriptions (user_id, topic, address, started_via)
+SELECT id, 'updates', email, 'user' FROM users WHERE email='active@example.test';
 INSERT INTO email_releases (topic,release_key,subject,markdown,text_template,html_template,sender,audience_size,
                             state,created_by,confirmed_by,confirmed_at)
 SELECT 'updates', key, 'subject', 'body', 'text', 'html', 'sender@example.test', 1, 'confirmed', id, id, now()
 FROM sysadmins CROSS JOIN unnest(ARRAY['one','two']) key;
 INSERT INTO email_recipients (release_id,topic,subscription_id,state)
-SELECT r.id,r.topic,s.id,'accepted' FROM email_releases r JOIN email_subscriptions s USING (topic);
+SELECT r.id,r.topic,s.id,'accepted' FROM email_releases r JOIN email_subscriptions s USING (topic) WHERE r.topic='updates';
 INSERT INTO email_attempts (recipient_id, attempt_no, unsubscribe_digest, actor_id, deadline, outcome, provider_id, finished_at)
 SELECT r.id, 1, sha256(uuid_send(r.id)), a.id, now()+interval '1 minute', 'accepted', 'example', now()
-FROM email_recipients r CROSS JOIN sysadmins a;
-UPDATE email_subscriptions SET ended_at=now();
+FROM email_recipients r CROSS JOIN sysadmins a WHERE r.topic='updates';
+INSERT INTO email_recipients (release_id,topic,account_id,account_address,state,test_id)
+SELECT r.id,r.topic,u.id,u.email,'accepted',gen_random_uuid()
+FROM email_releases r CROSS JOIN users u WHERE u.email='active@example.test' AND r.topic='updates';
+INSERT INTO email_attempts (recipient_id, attempt_no, actor_id, deadline, outcome, provider_id, finished_at)
+SELECT r.id, 1, a.id, now()+interval '1 minute', 'accepted', 'marked', now()
+FROM email_recipients r CROSS JOIN sysadmins a WHERE r.test_id IS NOT NULL;
+UPDATE email_subscriptions SET ended_at=now(), ended_via='link' WHERE topic='updates';

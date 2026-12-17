@@ -238,7 +238,24 @@ CREATE INDEX IF NOT EXISTS org_invites_org_id_idx ON org_invites(org_id);
 CREATE INDEX IF NOT EXISTS org_invites_email_idx ON org_invites(email);
 CREATE INDEX IF NOT EXISTS org_invites_expires_at_idx ON org_invites(expires_at);
 
--- Product-local email preferences and transactional delivery records.
+-- Catalog installation. Seed the reserved key only when creating this table.
+DO $$
+BEGIN
+    IF to_regclass('public.email_topics') IS NULL THEN
+        CREATE TABLE email_topics (
+            key text PRIMARY KEY CHECK (key COLLATE "C" ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+                                       AND char_length(key) <= 64),
+            label text NOT NULL CHECK (char_length(btrim(label)) BETWEEN 1 AND 100),
+            created_at timestamptz NOT NULL DEFAULT now(),
+            changed_at timestamptz NOT NULL DEFAULT now(),
+            changed_by uuid,
+            retired_at timestamptz,
+            CHECK (key <> 'users' OR (retired_at IS NULL AND label = 'All users'))
+        );
+        INSERT INTO email_topics (key, label) VALUES ('users', 'All users');
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS email_subscriptions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -246,7 +263,17 @@ CREATE TABLE IF NOT EXISTS email_subscriptions (
     address text NOT NULL CHECK (btrim(address) <> ''),
     started_at timestamptz NOT NULL DEFAULT now(),
     ended_at timestamptz,
-    UNIQUE (id, user_id, topic),
+    started_via text NOT NULL,
+    started_by uuid,
+    ended_via text,
+    ended_by uuid,
+    CONSTRAINT email_subscriptions_topic_fk FOREIGN KEY (topic) REFERENCES email_topics(key) ON DELETE RESTRICT,
+    CONSTRAINT email_optional_topic CHECK (topic <> 'users'),
+    CONSTRAINT email_start_source CHECK (started_via IN ('user', 'admin', 'default')),
+    CONSTRAINT email_start_actor CHECK ((started_via = 'admin') = (started_by IS NOT NULL)),
+    CONSTRAINT email_end_time CHECK ((ended_at IS NULL) = (ended_via IS NULL)),
+    CONSTRAINT email_end_source CHECK (ended_via IN ('user', 'admin', 'link')),
+    CONSTRAINT email_end_actor CHECK ((ended_via IS NOT DISTINCT FROM 'admin') = (ended_by IS NOT NULL)),
     UNIQUE (id, topic),
     CHECK (ended_at IS NULL OR ended_at >= started_at)
 );
@@ -258,32 +285,6 @@ CREATE INDEX IF NOT EXISTS email_subscribers_by_topic
 
 CREATE INDEX IF NOT EXISTS email_subscription_history
     ON email_subscriptions (user_id, topic, started_at);
-
-CREATE TABLE IF NOT EXISTS email_decisions (
-    user_id uuid NOT NULL,
-    topic text NOT NULL,
-    revision bigint NOT NULL CHECK (revision > 0),
-    subscription_id uuid NOT NULL,
-    subscribed boolean NOT NULL,
-    source text NOT NULL CHECK (source IN
-        ('settings', 'direct-request', 'admin-opt-out', 'link')),
-    actor_id uuid,
-    requested_on date,
-    consent_version text,
-    consent_text text,
-    recorded_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (user_id, topic, revision),
-    FOREIGN KEY (subscription_id, user_id, topic)
-        REFERENCES email_subscriptions(id, user_id, topic) ON DELETE CASCADE,
-    CHECK ((source IN ('direct-request', 'admin-opt-out')) = (actor_id IS NOT NULL)),
-    CHECK (requested_on IS NULL OR source = 'direct-request'),
-    CHECK (source = 'settings' OR subscribed = (source = 'direct-request')),
-    CHECK ((source = 'settings') = (consent_version IS NOT NULL)),
-    CHECK ((source = 'settings') = (consent_text IS NOT NULL))
-);
-
-CREATE INDEX IF NOT EXISTS email_decision_subscription
-    ON email_decisions (subscription_id);
 
 CREATE TABLE IF NOT EXISTS email_dispatch_control (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
@@ -297,6 +298,7 @@ CREATE TABLE IF NOT EXISTS email_dispatch_control (
 CREATE TABLE IF NOT EXISTS email_releases (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     topic text NOT NULL,
+    CONSTRAINT email_releases_topic_fk FOREIGN KEY (topic) REFERENCES email_topics(key) ON DELETE RESTRICT,
     release_key text NOT NULL CHECK (release_key <> ''),
     subject text NOT NULL,
     markdown text NOT NULL,
@@ -327,17 +329,31 @@ CREATE TABLE IF NOT EXISTS email_recipients (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     release_id uuid NOT NULL,
     topic text NOT NULL,
-    subscription_id uuid NOT NULL,
+    subscription_id uuid,
     test_id uuid UNIQUE,
     state text NOT NULL CHECK (state IN
         ('frozen', 'pending', 'in-flight', 'accepted', 'skipped', 'failed')),
     reason text,
+    account_id uuid REFERENCES users(id) ON DELETE CASCADE,
+    account_address text,
+    CONSTRAINT email_recipient_target CHECK (
+        (topic <> 'users' AND test_id IS NULL AND subscription_id IS NOT NULL
+         AND account_id IS NULL AND account_address IS NULL)
+        OR (subscription_id IS NULL AND account_id IS NOT NULL
+            AND account_address IS NOT NULL AND btrim(account_address) <> ''
+            AND (topic = 'users' OR test_id IS NOT NULL))
+    ),
     FOREIGN KEY (release_id, topic)
         REFERENCES email_releases(id, topic),
     FOREIGN KEY (subscription_id, topic)
         REFERENCES email_subscriptions(id, topic) ON DELETE CASCADE,
     CHECK (test_id IS NULL OR state IN ('in-flight', 'accepted', 'failed'))
 );
+CREATE INDEX IF NOT EXISTS email_recipient_account ON email_recipients(account_id)
+    WHERE account_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS email_release_account
+    ON email_recipients(release_id, account_id)
+    WHERE test_id IS NULL AND account_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS email_open_test
     ON email_recipients (release_id) WHERE test_id IS NOT NULL AND state = 'in-flight';
 CREATE UNIQUE INDEX IF NOT EXISTS email_release_member
@@ -351,7 +367,7 @@ CREATE TABLE IF NOT EXISTS email_attempts (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     recipient_id uuid NOT NULL REFERENCES email_recipients(id) ON DELETE CASCADE,
     attempt_no integer NOT NULL CHECK (attempt_no > 0),
-    unsubscribe_digest bytea NOT NULL UNIQUE CHECK (octet_length(unsubscribe_digest) = 32),
+    unsubscribe_digest bytea UNIQUE CHECK (octet_length(unsubscribe_digest) = 32),
     actor_id uuid NOT NULL,
     started_at timestamptz NOT NULL DEFAULT now(),
     deadline timestamptz NOT NULL,
@@ -409,3 +425,17 @@ DROP TRIGGER IF EXISTS email_recipient_deleted ON email_recipients;
 CREATE TRIGGER email_recipient_deleted AFTER DELETE ON email_recipients
     REFERENCING OLD TABLE AS deleted_rows
     FOR EACH STATEMENT EXECUTE FUNCTION email_count_deleted_recipient();
+
+-- A link belongs to a subscriber delivery. Account notices and tests have none.
+CREATE OR REPLACE FUNCTION email_check_attempt_target()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (NEW.unsubscribe_digest IS NOT NULL) IS DISTINCT FROM
+       (SELECT subscription_id IS NOT NULL FROM email_recipients WHERE id = NEW.recipient_id) THEN
+        RAISE EXCEPTION 'attempt digest does not match recipient target' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE OR REPLACE TRIGGER email_attempt_target BEFORE INSERT OR UPDATE OF recipient_id, unsubscribe_digest
+    ON email_attempts FOR EACH ROW EXECUTE FUNCTION email_check_attempt_target();

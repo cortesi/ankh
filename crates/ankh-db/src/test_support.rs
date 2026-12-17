@@ -11,7 +11,7 @@ use std::{
 use tokio_postgres::{Client, Config, NoTls};
 
 use crate::{
-    AnkhDb, AnkhDbConfig, AnkhDbPool, Error, PasswordHashing, Result, hash_secret,
+    AnkhDb, AnkhDbConfig, AnkhDbPool, Error, PasswordHashing, Result, TopicSeed, hash_secret,
     pool::create_raw_pg_pool_from_config_with_max_size, schema_sql,
 };
 
@@ -289,13 +289,14 @@ async fn database_exists(config: &FreshDbConfig, database_name: &str) -> Result<
     Ok(row.get(0))
 }
 
-/// Run the production migrator on a new database and on a populated Ankh 2
-/// installation with each waitlist setting. Use the product test server.
+/// Run the production migrator on a new database and on populated Ankh 2
+/// and 3 installations with each waitlist setting. Use the product test server.
 pub async fn rehearse_upgrade<E: Display>(
     port: u16,
     pinpoint_schema: &str,
     product_schema: &str,
     seed: &str,
+    topics: &[TopicSeed],
     migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
 ) -> Result<()> {
     let config = FreshDbConfig {
@@ -309,7 +310,17 @@ pub async fn rehearse_upgrade<E: Display>(
     let result = with_fresh_db_with_config(
         config,
         |_| async { Ok(()) },
-        |fresh| run_upgrade(fresh, role, pinpoint_schema, product_schema, seed, migrate),
+        |fresh| {
+            run_upgrade(
+                fresh,
+                role,
+                pinpoint_schema,
+                product_schema,
+                seed,
+                topics,
+                migrate,
+            )
+        },
     )
     .await;
     admin.batch_execute(&cleanup).await?;
@@ -323,6 +334,7 @@ async fn run_upgrade<E: Display>(
     pinpoint_schema: &str,
     product_schema: &str,
     seed: &str,
+    topics: &[TopicSeed],
     migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
 ) -> Result<()> {
     let mut db = fresh.get().await?;
@@ -349,10 +361,32 @@ async fn run_upgrade<E: Display>(
         "signup open after retry",
     )?;
     let schema = schema_shape(db.client()).await?;
-    for waitlist in [true, false] {
+    for (history, waitlist) in [(false, true), (false, false), (true, true), (true, false)] {
         let client = db.client_mut();
         seed_upgrade(client, &role, pinpoint_schema, product_schema, seed).await?;
-        exercise_failures(client, &role, waitlist, &migrate).await?;
+        if history {
+            client
+                .batch_execute(include_str!("../sql/email_v3.sql"))
+                .await?;
+            client
+                .batch_execute("INSERT INTO ankh_schema_version VALUES (3)")
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO ankh_settings (id,waitlist_enabled) VALUES (1,$1)",
+                    &[&waitlist],
+                )
+                .await?;
+            client
+                .batch_execute(include_str!("../sql/upgrade_history.sql"))
+                .await?;
+            client
+                .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
+                .await?;
+            reject_invalid_history(client, &role, &migrate).await?;
+        } else {
+            exercise_failures(client, &role, waitlist, &migrate).await?;
+        }
         migrate(client, &role)
             .await
             .map_err(|e| Error::Migration(e.to_string()))?;
@@ -360,9 +394,12 @@ async fn run_upgrade<E: Display>(
             schema_shape(client).await? == schema,
             "schema differs from fresh install",
         )?;
+        check_catalog(client, topics, history).await?;
         client.batch_execute(
-                "UPDATE baseline SET contents = contents || '[{\"version\":3}]'::jsonb WHERE name = 'ankh_schema_version';
-                 INSERT INTO baseline SELECT name, '[]'::jsonb FROM pg_temp.snapshot() WHERE name LIKE 'email_%'").await?;
+            r#"UPDATE baseline SET contents = '[{"version":1},{"version":2},{"version":3},{"version":4}]'::jsonb
+                WHERE name='ankh_schema_version';
+             DELETE FROM baseline WHERE name LIKE 'email_%';
+             INSERT INTO baseline SELECT * FROM pg_temp.snapshot() WHERE name LIKE 'email_%'"#).await?;
         compare_rows(client).await?;
         write_as_runtime(client, &role).await?;
         migrate(client, &role)
@@ -370,9 +407,75 @@ async fn run_upgrade<E: Display>(
             .map_err(|e| Error::Migration(e.to_string()))?;
         compare_rows(client).await?;
         client.batch_execute(&format!("SET ROLE {role}")).await?;
-        check_sessions_and_deletion(&db).await?;
+        check_sessions_and_deletion(&db, history).await?;
     }
     Ok(())
+}
+
+/// A bad source sequence or unmapped key must roll back the entire conversion.
+async fn reject_invalid_history<E>(
+    client: &mut Client,
+    role: &str,
+    migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
+) -> Result<()> {
+    client
+        .batch_execute("UPDATE email_decisions SET revision=3 WHERE revision=2")
+        .await?;
+    require(migrate(client, role).await.is_err(), "accepted history gap")?;
+    client
+        .batch_execute("UPDATE email_decisions SET revision=2 WHERE revision=3")
+        .await?;
+    for key in ["users", "unknown-history"] {
+        client
+            .execute(
+                "INSERT INTO email_subscriptions(user_id,topic,address)
+             SELECT id,$1,email FROM users WHERE email='released@example.test'",
+                &[&key],
+            )
+            .await?;
+        client.execute(
+            "INSERT INTO email_decisions(user_id,topic,revision,subscription_id,subscribed,source,actor_id)
+             SELECT user_id,topic,1,id,true,'direct-request',gen_random_uuid()
+             FROM email_subscriptions WHERE topic=$1", &[&key]).await?;
+        require(
+            migrate(client, role).await.is_err(),
+            "unmapped topic accepted",
+        )?;
+        client
+            .execute("DELETE FROM email_subscriptions WHERE topic=$1", &[&key])
+            .await?;
+    }
+    compare_rows(client).await
+}
+
+/// Verify the reviewed labels and each account's enrollment or prior opt-out.
+async fn check_catalog(client: &Client, topics: &[TopicSeed], history: bool) -> Result<()> {
+    for seed in topics {
+        require(
+            client
+                .query_one(
+                    "SELECT label=$2 AND (retired_at IS NOT NULL)=$3 AND changed_by IS NULL
+             FROM email_topics WHERE key=$1",
+                    &[&seed.key, &seed.label, &seed.retired],
+                )
+                .await?
+                .get(0),
+            "wrong product seed",
+        )?;
+        let valid: bool = client.query_one(
+            "SELECT NOT EXISTS (
+                SELECT FROM users u LEFT JOIN email_subscriptions s ON s.user_id=u.id AND s.topic=$1
+                WHERE (CASE WHEN $2 AND u.email='active@example.test' AND $1='app-updates'
+                          THEN s.started_via='user' AND s.ended_at IS NOT NULL AND s.ended_via='user'
+                          WHEN $3 THEN s.started_via='default' AND s.address=u.email AND s.ended_at IS NULL
+                          ELSE s.id IS NULL END) IS NOT TRUE
+            )", &[&seed.key,&history,&seed.default]).await?.get(0);
+        require(valid, "unexpected default membership")?;
+    }
+    require(client.query_one(
+        "SELECT count(*)=CASE WHEN $1 THEN 2 ELSE 0 END AND count(unsubscribe_digest)=count(*)
+            AND NOT EXISTS (SELECT FROM email_recipients WHERE test_id IS NOT NULL)
+         FROM email_attempts", &[&history]).await?.get(0), "unexpected surviving attempts")
 }
 
 /// Populate the unchanged Ankh 2, Pinpoint and product tables.
@@ -389,7 +492,7 @@ async fn seed_upgrade(
         ))
         .await?;
     let (identity, _) = schema_sql()
-        .split_once("CREATE TABLE IF NOT EXISTS email_subscriptions")
+        .split_once("-- Catalog installation.")
         .expect("email tables follow the Ankh 2 schema");
     client.batch_execute(identity).await?;
     client.batch_execute(pinpoint_schema).await?;
@@ -491,7 +594,8 @@ async fn write_as_runtime(client: &Client, role: &str) -> Result<()> {
         "schema_version",
         "pinpoint_schema_version",
         "ankh_schema_version",
-        "email_decisions",
+        "email_subscriptions",
+        "email_topics",
     ] {
         require(
             client
@@ -499,6 +603,17 @@ async fn write_as_runtime(client: &Client, role: &str) -> Result<()> {
                 .await
                 .is_err(),
             "unprotected history",
+        )?;
+    }
+    for statement in [
+        "UPDATE email_topics SET key=key",
+        "UPDATE email_subscriptions SET started_via='user'",
+        "UPDATE email_recipients SET account_id=NULL",
+        "UPDATE email_attempts SET unsubscribe_digest=NULL",
+    ] {
+        require(
+            client.execute(statement, &[]).await.is_err(),
+            "mutable frozen data",
         )?;
     }
     client
@@ -520,7 +635,7 @@ async fn write_as_runtime(client: &Client, role: &str) -> Result<()> {
 }
 
 /// Verify authentication and account deletion with the application grants.
-async fn check_sessions_and_deletion(db: &AnkhDb) -> Result<()> {
+async fn check_sessions_and_deletion(db: &AnkhDb, history: bool) -> Result<()> {
     db.get_session("valid").await?;
     db.validate_device_session("valid").await?;
     require(
@@ -538,10 +653,9 @@ async fn check_sessions_and_deletion(db: &AnkhDb) -> Result<()> {
     require(
         client
             .query_one(
-                "SELECT count(*)=2 AND NOT EXISTS (SELECT FROM email_attempts)
-                 AND NOT EXISTS (SELECT FROM email_decisions)
+                "SELECT count(*)=CASE WHEN $1 THEN 4 ELSE 2 END AND NOT EXISTS (SELECT FROM email_attempts)
                  FROM email_deleted_counts WHERE total=1 AND state='accepted'",
-                &[],
+                &[&history],
             )
             .await?
             .get(0),

@@ -29,7 +29,10 @@ pub use ankh_types::{
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 pub use error::{AccountError, Error, Result};
-pub use migration::{grant_app_privileges, migrate_identity, restrict_app_privileges};
+pub use migration::{
+    TopicSeed, finish_identity, grant_app_privileges, migrate_identity, migrate_standalone,
+    restrict_app_privileges,
+};
 pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
     DeviceAuthGrantRequest, DeviceSession, DeviceSessionStatus, DeviceSessionSummary,
@@ -181,14 +184,18 @@ impl AnkhDb {
 
     /// Initialize Ankh identity metadata on a raw Postgres client.
     pub async fn initialize_client(client: &Client) -> Result<()> {
-        client
-            .execute(
-                "INSERT INTO ankh_schema_version (version) VALUES ($1)
-                 ON CONFLICT (version) DO NOTHING",
-                &[&ANKH_SCHEMA_VERSION],
-            )
-            .await?;
-        Self::ensure_settings_row_on_client(client).await
+        migration::initialize(client, &[]).await
+    }
+
+    /// Initialize the product catalog on first installation.
+    pub async fn initialize_with_topics(&self, topics: &[TopicSeed]) -> Result<()> {
+        migration::initialize(&self.client, topics).await
+    }
+
+    /// Bootstrap a development database with its initial product catalog.
+    pub async fn bootstrap_with_topics(&self, topics: &[TopicSeed]) -> Result<()> {
+        self.apply_schema().await?;
+        self.initialize_with_topics(topics).await
     }
 
     /// Ensure the singleton Ankh settings row exists on a raw Postgres client.
@@ -846,7 +853,7 @@ mod tests {
 
     /// Proves the version constant names the email subscription schema.
     #[test]
-    fn schema_version_is_three() {
-        assert_eq!(ANKH_SCHEMA_VERSION, 3);
+    fn schema_version_is_four() {
+        assert_eq!(ANKH_SCHEMA_VERSION, 4);
     }
 }
