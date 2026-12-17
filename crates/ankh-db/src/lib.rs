@@ -3,6 +3,7 @@
 //! Canonical Ankh identity database schema and query layer.
 
 mod account;
+pub mod delivery;
 mod error;
 mod models;
 mod pg;
