@@ -23,8 +23,9 @@ pnpm install --frozen-lockfile
 
 ## Local Postgres
 
-Ankh database integration tests use a local Postgres instance managed by the
-`cargo xtask db` commands:
+Use PostgreSQL 18 for integration tests to match the production major version.
+Put its `bin` directory first on `PATH` before running `ncode test` or `cargo xtask db`.
+On macOS, install it with `brew install postgresql@18`.
 
 - `cargo xtask db start` is idempotent: it initializes and starts the instance
   when stopped, and leaves an already-running healthy instance untouched so
