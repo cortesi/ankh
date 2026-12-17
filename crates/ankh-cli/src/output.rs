@@ -10,7 +10,7 @@ use ankh_types::admin::{
     ListMembersResponse, ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse,
     ListSysadminsResponse, ListUsersResponse, OrgDetail, OrgInvite, OrgMember, OrgSummary,
     ReleaseUserResponse, SessionSummary, SettingsResponse, SysadminSummary, UserDetail,
-    UserSummary,
+    UserInspection, UserSummary,
 };
 use chrono::{DateTime, Utc};
 use comfy_table::{Cell, Table};
@@ -116,6 +116,7 @@ impl RenderTable for Vec<UserSummary> {
             "Verified",
             "State",
             "Suspended",
+            "Signup answer",
         ]);
         for user in self {
             table.add_row(vec![
@@ -126,6 +127,7 @@ impl RenderTable for Vec<UserSummary> {
                 Cell::new(fmt_ts_opt_short(user.verified_at)),
                 Cell::new(user.state.as_str()),
                 Cell::new(fmt_ts_opt_short(user.suspended_at)),
+                Cell::new(user.signup_answer.as_deref().unwrap_or("-").escape_debug()),
             ]);
         }
         table
@@ -135,6 +137,46 @@ impl RenderTable for Vec<UserSummary> {
 impl RenderTable for ListUsersResponse {
     fn table(&self) -> Table {
         self.users.table()
+    }
+}
+
+impl RenderTable for UserInspection {
+    fn table(&self) -> Table {
+        let user = &self.user;
+        let mut table = KvTable::new()
+            .row("ID", &user.id)
+            .row("Email", &user.email)
+            .row("Username", &user.username)
+            .row("Kind", &self.kind)
+            .row("State", user.state.as_str())
+            .row("Created", fmt_ts_long(user.created_at))
+            .row("Verified", fmt_ts_opt_long(user.verified_at))
+            .row("Waitlisted", self.waitlisted)
+            .row("Suspended", fmt_ts_opt_long(user.suspended_at))
+            .row("Sign-in methods", self.sign_in_methods.join(", "))
+            .row("Web sessions", self.web_sessions)
+            .row("Device sessions", self.device_sessions)
+            .row("Owned organizations", self.owned_organizations.len())
+            .row(
+                "Signup answer",
+                user.signup_answer.as_deref().unwrap_or("-").escape_debug(),
+            );
+        for org in &self.owned_organizations {
+            table = table.row("Organization", format!("{} {}", org.id, org.name));
+        }
+        for notice in &self.notifications {
+            table = table.row(
+                "Notification",
+                format!(
+                    "{} {} {} {}",
+                    fmt_ts_long(notice.created_at),
+                    notice.kind,
+                    notice.state,
+                    notice.id
+                ),
+            );
+        }
+        table.into_table()
     }
 }
 
@@ -220,13 +262,21 @@ impl RenderTable for ListDeviceSessionsResponse {
     }
 }
 
-impl RenderTable for CreateDeviceSessionResponse {
-    fn table(&self) -> Table {
-        KvTable::new()
-            .row("ID", &self.id)
-            .row("Token", &self.token)
-            .row("Expires", fmt_ts_long(self.expires_at))
-            .into_table()
+impl Render for CreateDeviceSessionResponse {
+    fn render(&self, format: Format) {
+        println!("{}", self.render_to_string(format));
+    }
+    fn render_to_string(&self, format: Format) -> String {
+        match format {
+            Format::Table => KvTable::new()
+                .row("ID", &self.id)
+                .row("Expires", fmt_ts_long(self.expires_at))
+                .into_table()
+                .to_string(),
+            Format::Json => {
+                serde_json::json!({"id":self.id,"expires_at":self.expires_at}).to_string()
+            }
+        }
     }
 }
 
@@ -265,7 +315,12 @@ impl RenderTable for SysadminSummary {
 
 impl RenderTable for ReleaseUserResponse {
     fn table(&self) -> Table {
-        KvTable::new().row("Released", &self.email).into_table()
+        KvTable::new()
+            .row("ID", &self.id)
+            .row("Email", &self.email)
+            .row("State", self.state.as_str())
+            .row("Notice job", self.notice_id.as_deref().unwrap_or("-"))
+            .into_table()
     }
 }
 
@@ -380,7 +435,6 @@ impl RenderTable for OrgDetail {
             .row("Created By", self.created_by.as_deref().unwrap_or("-"))
             .row("Namespace ID", &self.namespace_id)
             .row("Namespace Status", &self.namespace_status)
-            .row("Namespace Generation", self.namespace_gen)
             .row("Updated", fmt_ts_long(self.updated_at))
             .row("Created", fmt_ts_long(self.created_at))
             .into_table()
@@ -444,13 +498,19 @@ impl RenderTable for ListOrgInvitesResponse {
     }
 }
 
-impl RenderTable for CreateOrgInviteResponse {
-    fn table(&self) -> Table {
-        KvTable::new()
-            .row("ID", &self.id)
-            .row("Email", &self.email)
-            .row("Token", &self.token)
-            .into_table()
+impl Render for CreateOrgInviteResponse {
+    fn render(&self, format: Format) {
+        println!("{}", self.render_to_string(format));
+    }
+    fn render_to_string(&self, format: Format) -> String {
+        match format {
+            Format::Table => KvTable::new()
+                .row("ID", &self.id)
+                .row("Email", &self.email)
+                .into_table()
+                .to_string(),
+            Format::Json => serde_json::json!({"id":self.id,"email":self.email}).to_string(),
+        }
     }
 }
 
@@ -483,6 +543,7 @@ mod tests {
         suspended_at: Option<DateTime<Utc>>,
     ) -> UserSummary {
         UserSummary {
+            signup_answer: None,
             id: "user-id".to_owned(),
             username: "user".to_owned(),
             email: email.to_owned(),
@@ -541,9 +602,9 @@ mod tests {
         assert!(json.contains(r#""suspended_at": "2026-01-02T03:02:00Z""#));
     }
 
-    /// Proves an issued device session shows its token in both formats.
+    /// Proves an issued device session omits its token in both formats.
     #[test]
-    fn issued_device_session_shows_token() {
+    fn issued_device_session_omits_token() {
         let response = CreateDeviceSessionResponse {
             id: "session-id".to_owned(),
             token: "secret-token".to_owned(),
@@ -552,12 +613,11 @@ mod tests {
 
         let table = response.render_to_string(Format::Table);
         assert!(table.contains("session-id"));
-        assert!(table.contains("secret-token"));
+        assert!(!table.contains("secret-token"));
 
         let json = response.render_to_string(Format::Json);
-        let parsed: CreateDeviceSessionResponse =
-            serde_json::from_str(&json).expect("issued session JSON parses");
-        assert_eq!(parsed, response);
+        assert!(!json.contains("secret-token"));
+        assert!(json.contains("session-id"));
     }
 
     /// Proves paginated list responses render tables of items in table mode and

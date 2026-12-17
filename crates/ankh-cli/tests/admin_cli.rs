@@ -9,7 +9,10 @@ mod tests {
         fs,
         path::{Path, PathBuf},
         process,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
     };
 
     use ankh_cli::{
@@ -29,11 +32,17 @@ mod tests {
     use ankh_types::{
         AccountStateKind, DevicePlatform,
         admin::{CreateDeviceSessionRequest, ListUsersResponse, WhoamiResponse},
+        jobs::Job,
     };
     use ankh_web::{
         AnkhWebConfig, AnkhWebState, CookieConfig, MailState, test_support::TestAppHarness,
     };
-    use axum::{Router, routing::get};
+    use axum::{
+        Router,
+        http::StatusCode,
+        response::Redirect,
+        routing::{get, post},
+    };
     use clap::Parser;
     use reqwest::Method;
     use tokio::{net::TcpListener, task::JoinHandle};
@@ -171,6 +180,21 @@ mod tests {
     /// Build shared global arguments for one command invocation.
     fn global_args(config_path: &Path, base_url: Option<&str>, format: Format) -> GlobalArgs {
         GlobalArgs {
+            expect_host: base_url
+                .map(str::to_owned)
+                .or_else(|| {
+                    Config::load_from_path(config_path)
+                        .ok()?
+                        .get_profile(Some(PROFILE))
+                        .ok()
+                        .map(|(_, p)| p.base_url.clone())
+                })
+                .and_then(|url| {
+                    reqwest::Url::parse(&url)
+                        .ok()
+                        .map(|url| url.authority().to_owned())
+                }),
+            token_out: Some(config_path.with_extension("token")),
             base_url: base_url.map(str::to_owned),
             format,
             config_path: Some(config_path.to_path_buf()),
@@ -195,15 +219,10 @@ mod tests {
 
     /// Run the common login command and return the persisted token.
     async fn login(config_path: &Path, base_url: &str) -> String {
-        run_common(
-            common_runtime(config_path, None, Format::Table),
-            CommonCommand::Auth {
-                command: AuthCommand::Login {
-                    base_url: Some(base_url.to_owned()),
-                    email: Some(ADMIN.email.to_owned()),
-                    password: Some(ADMIN.password.to_owned()),
-                },
-            },
+        ankh_cli::login(
+            &common_runtime(config_path, Some(base_url), Format::Table),
+            Some(ADMIN.email.to_owned()),
+            || Ok(ADMIN.password.to_owned()),
         )
         .await
         .expect("login succeeds");
@@ -219,7 +238,9 @@ mod tests {
 
     /// Create a client authenticated with the persisted profile token.
     fn saved_client(config_path: &Path, base_url: &str) -> AdminClient {
-        AdminClient::new(base_url).with_token(saved_token(config_path))
+        AdminClient::new(base_url)
+            .unwrap()
+            .with_token(saved_token(config_path))
     }
 
     /// Proves shared globals use the standardized flag spelling.
@@ -282,7 +303,9 @@ mod tests {
             let temp = TestTempDir::new("commands");
             let config_path = temp.path().join("config.toml");
             let token = login(&config_path, server.base_url()).await;
-            let client = AdminClient::new(server.base_url()).with_token(token);
+            let client = AdminClient::new(server.base_url())
+                .unwrap()
+                .with_token(token);
 
             run_saved(
                 &config_path,
@@ -295,6 +318,8 @@ mod tests {
                 &config_path,
                 CommonCommand::Users {
                     command: UsersCommand::List {
+                        state: None,
+                        oldest_first: false,
                         list: ListArgs {
                             limit: 10,
                             cursor: None,
@@ -474,19 +499,22 @@ mod tests {
                 },
             )
             .await;
-            {
+            let waiter = {
                 let mut db = fresh.get().await?;
                 db.add_user("waiter", "waiter@example.com", "waiter-pass")
                     .await?;
                 db.set_user_waitlisted("waiter@example.com", true).await?;
                 db.mark_email_verified("waiter@example.com").await?;
-            }
+                db.get_user_by_email("waiter@example.com").await?.id.0
+            };
             run_saved(
                 &config_path,
                 CommonCommand::Users {
-                    command: UsersCommand::Release {
+                    command: UsersCommand::Release(ankh_cli::ReleaseArgs {
                         target: "waiter@example.com".to_owned(),
-                    },
+                        dry_run: false,
+                        expect_id: Some(waiter),
+                    }),
                 },
             )
             .await;
@@ -721,6 +749,7 @@ mod tests {
         with_fresh_db(seed_identities, |fresh| async move {
             let server = TestServer::spawn(fresh.pool().clone()).await;
             let error = AdminClient::new(server.base_url())
+                .unwrap()
                 .whoami()
                 .await
                 .expect_err("missing token is rejected");
@@ -750,7 +779,7 @@ mod tests {
             Router::new().route("/malformed", get(|| async { "this is not json" })),
         )
         .await;
-        let client = AdminClient::new(server.base_url());
+        let client = AdminClient::new(server.base_url()).unwrap();
         let error = client
             .execute::<WhoamiResponse>(client.request(Method::GET, "/malformed"))
             .await
@@ -758,8 +787,8 @@ mod tests {
 
         match error {
             Error::InvalidResponse(message) => {
-                assert!(message.contains("expected ident"));
-                assert!(message.contains("this is not json"));
+                assert!(message.contains("JSON"));
+                assert!(!message.contains("this is not json"));
             }
             other => panic!("expected invalid response, got {other:?}"),
         }
@@ -825,7 +854,14 @@ mod tests {
                 .await
                 .expect("issue device session");
             let json = issued.render_to_string(Format::Json);
-            assert!(json.contains(issued.token.as_str()));
+            assert!(!json.contains(issued.token.as_str()));
+            let first_token = fs::read_to_string(config_path.with_extension("token")).unwrap();
+            let first = fresh
+                .get()
+                .await?
+                .validate_device_session(&first_token)
+                .await?;
+            assert_eq!(first.id, sessions[0].id);
             let session = fresh
                 .get()
                 .await?
@@ -842,8 +878,10 @@ mod tests {
                 .await?
                 .id
                 .to_string();
+            let mut args = global_args(&config_path, None, Format::Json);
+            args.token_out = Some(temp.path().join("alice.token"));
             let refused = run_common(
-                common_runtime(&config_path, None, Format::Json),
+                args.into_runtime(PRODUCT),
                 CommonCommand::DeviceSessions {
                     command: DeviceSessionsCommand::Create {
                         user_id: alice_id,
@@ -875,5 +913,256 @@ mod tests {
             )
             .await?;
         Ok(created.session.id.to_string())
+    }
+
+    #[tokio::test]
+    async fn rejects_profile_override_before_network_io() {
+        let temp = TestTempDir::new("binding");
+        let config_path = temp.path().join("profiles.toml");
+        let mut config = Config::default();
+        let profile = config.get_or_create_profile(PROFILE, "https://example.test/one");
+        profile.token = Some("sensitive".into());
+        profile.product = Some(PRODUCT.binary_name().to_owned());
+        profile.token_destination = Some(profile.base_url.clone());
+        config.save_to_path(&config_path).unwrap();
+        assert!(ankh_cli::get_client(&common_runtime(&config_path, None, Format::Table)).is_ok());
+        for url in [
+            "https://other.test/one",
+            "https://example.test/two",
+            "http://example.test/one",
+        ] {
+            assert!(
+                ankh_cli::get_client(&common_runtime(&config_path, Some(url), Format::Table))
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_redirects_or_overrides_and_local_logout_survives_maintenance() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let seen = hits.clone();
+        let other = TestServer::spawn_router(Router::new().fallback(move || async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }))
+        .await;
+        let redirect = Redirect::temporary(other.base_url());
+        let server = TestServer::spawn_router(
+            Router::new()
+                .route(
+                    "/admin/v1/sysadmins/me",
+                    get(move || async move { redirect }),
+                )
+                .route(
+                    "/admin/v1/auth/logout",
+                    post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "private-token") }),
+                ),
+        )
+        .await;
+        let temp = TestTempDir::new("failed-logout");
+        let path = temp.path().join("config.toml");
+        let mut config = Config::default();
+        config.set_default_profile("other");
+        for (name, url) in [(PROFILE, server.base_url()), ("other", other.base_url())] {
+            let profile = config.get_or_create_profile(name, url);
+            profile.token = Some("private-token".into());
+            profile.product = Some(PRODUCT.binary_name().into());
+            profile.token_destination = Some(url.into());
+        }
+        config.save_to_path(&path).unwrap();
+        let args = global_args(&path, None, Format::Json);
+        let wrong_product = ProductInfo::new("another", "unused");
+        assert!(ankh_cli::get_client(&args.clone().into_runtime(wrong_product)).is_err());
+        let mut wrong_host = args.clone();
+        wrong_host.expect_host = Some("example.test".into());
+        assert!(ankh_cli::get_client(&wrong_host.into_runtime(PRODUCT)).is_err());
+        let runtime = args.into_runtime(PRODUCT);
+        let override_url = common_runtime(&path, Some(other.base_url()), Format::Json);
+        assert!(ankh_cli::get_client(&override_url).is_err());
+        let client = ankh_cli::get_client(&runtime).unwrap();
+        assert!(matches!(
+            client.whoami().await,
+            Err(Error::Api { status: 307, .. })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let result = run_common(
+            runtime,
+            CommonCommand::Auth {
+                command: AuthCommand::Logout,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(result.to_string().contains("503"));
+        assert!(!result.to_string().contains("private-token"));
+        let after = Config::load_from_path(&path).unwrap();
+        assert!(after.profiles[PROFILE].token.is_none());
+        assert_eq!(
+            after.get_profile(None).unwrap().1.token.as_deref(),
+            Some("private-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn named_login_revokes_other_sessions_and_logout_invalidates_the_caller()
+    -> ankh_db::Result<()> {
+        with_fresh_db(seed_identities, |fresh| async move {
+            let server = TestServer::spawn(fresh.pool().clone()).await;
+            let temp = TestTempDir::new("logout");
+            let path = temp.path().join("config.toml");
+            login(&path, server.base_url()).await;
+            let old = saved_client(&path, server.base_url());
+            let runtime = common_runtime(&path, None, Format::Json);
+            ankh_cli::login(&runtime, Some(ADMIN.email.into()), || {
+                Ok(ADMIN.password.into())
+            })
+            .await
+            .unwrap();
+            let current = saved_client(&path, server.base_url());
+            run_saved(
+                &path,
+                CommonCommand::Auth {
+                    command: AuthCommand::RevokeOthers,
+                },
+            )
+            .await;
+            assert!(matches!(
+                old.whoami().await,
+                Err(Error::Api { status: 401, .. })
+            ));
+            current.whoami().await.unwrap();
+            run_saved(
+                &path,
+                CommonCommand::Auth {
+                    command: AuthCommand::Logout,
+                },
+            )
+            .await;
+            assert!(matches!(
+                current.whoami().await,
+                Err(Error::Api { status: 401, .. })
+            ));
+            Ok(())
+        })
+        .await
+    }
+
+    #[test]
+    fn command_line_rejects_inline_passwords() {
+        assert!(
+            HarnessCli::try_parse_from(["harness", "auth", "login", "--password", "sensitive"])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_queue_pins_the_account_across_ties_and_address_reuse() -> ankh_db::Result<()>
+    {
+        with_fresh_db(seed_identities, |fresh| async move {
+            let server = TestServer::spawn(fresh.pool().clone()).await;
+            let temp = TestTempDir::new("queue");
+            let path = temp.path().join("config.toml");
+            login(&path,server.base_url()).await;
+            let client = saved_client(&path,server.base_url());
+            {
+                let mut db = fresh.get().await?;
+                for name in ["queueone","queuetwo","queuethree"] {
+                    let email = format!("{name}@example.test");
+                    db.add_user(name,&email,"waiter-pass").await?;
+                    db.set_user_waitlisted(&email,true).await?;
+                    db.mark_email_verified(&email).await?;
+                }
+                db.client().execute("UPDATE users SET created_at='2025-02-01T00:00:00Z' WHERE email LIKE 'queue%'", &[]).await?;
+            }
+            let mut page = ListUsersParams { limit:Some(1),state:Some(AccountStateKind::VerifiedWaitlisted),email:Some("QUEuE".into()),oldest_first:true,cursor:None};
+            let first = client.list_users(&page).await.unwrap();
+            let user = &first.users[0];
+            assert_eq!(user.state,AccountStateKind::VerifiedWaitlisted);
+            page.cursor = first.next_cursor;
+            assert!(page.cursor.is_some());
+            for changed in [
+                ListUsersParams { oldest_first:false, ..page.clone() },
+                ListUsersParams { email:None, ..page.clone() },
+                ListUsersParams { state:None, ..page.clone() },
+            ] {
+                assert!(matches!(client.list_users(&changed).await, Err(Error::Api{status:400,..})));
+            }
+            let account = client.inspect_user(&format!("  {} ",user.email.to_uppercase())).await.unwrap();
+            assert_eq!(account.user.id,user.id);
+            let runtime = common_runtime(&path,None,Format::Json);
+            let mut args = ankh_cli::ReleaseArgs {target:user.email.clone(),expect_id:Some(user.id.parse().unwrap()),dry_run:true};
+            run_saved(&path,CommonCommand::Users { command:UsersCommand::Release(args.clone()) }).await;
+            assert!(client.inspect_user(&user.id).await.unwrap().waitlisted);
+            client.delete_user(&user.id).await.unwrap();
+            let second = client.list_users(&page).await.unwrap();
+            assert!(second.users[0].id > user.id);
+            page.cursor = second.next_cursor;
+            let third = client.list_users(&page).await.unwrap();
+            assert!(third.users[0].id > second.users[0].id);
+            assert!(third.next_cursor.is_none());
+            {
+                let mut db = fresh.get().await?;
+                db.add_user("replacement",&user.email,"waiter-pass").await?;
+                db.set_user_waitlisted(&user.email,true).await?;
+                db.mark_email_verified(&user.email).await?;
+            }
+            args.dry_run = false;
+            assert!(matches!(args.preview(&client,&runtime,"Release").await, Err(Error::InvalidInput(_))));
+            let replacement = client.inspect_user(&user.email).await.unwrap();
+            assert_ne!(user.id,replacement.user.id);
+            assert!(replacement.waitlisted);
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn job_commands_show_redacted_health_and_never_repeat_refused_retries() {
+        let id = uuid::Uuid::new_v4();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let server = TestServer::spawn_router(Router::new()
+            .route("/admin/v1/jobs",get(||async{axum::Json(serde_json::json!([]))}))
+            .route("/admin/v1/jobs/doctor",get(||async{axum::Json(serde_json::json!({"paused":true,"overdue":1,"stuck":1,"uncertain":1,"quarantined":1}))}))
+            .route("/admin/v1/jobs/{id}",get(move||async move{axum::Json(serde_json::json!({"id":id,"kind":"release","age_seconds":120,"state":"uncertain","attempts":1,"next_attempt":null,"reason":"unknown result","payload":"private"}))}))
+            .route("/admin/v1/jobs/{id}/retry",post(move ||async move {
+                count.fetch_add(1,Ordering::SeqCst);
+                (StatusCode::CONFLICT,"private")
+            }))).await;
+        let temp = TestTempDir::new("jobs");
+        let path = temp.path().join("config.toml");
+        let mut config = Config::default();
+        let profile = config.get_or_create_profile(PROFILE, server.base_url());
+        profile.token = Some("secret".into());
+        profile.product = Some(PRODUCT.binary_name().into());
+        profile.token_destination = Some(server.base_url().into());
+        config.save_to_path(&path).unwrap();
+        for command in [
+            ankh_cli::JobsCommand::List,
+            ankh_cli::JobsCommand::Doctor,
+            ankh_cli::JobsCommand::Inspect { id },
+        ] {
+            run_saved(&path, CommonCommand::Jobs { command }).await;
+        }
+        let client = saved_client(&path, server.base_url());
+        let job: Job = client
+            .execute(client.request(Method::GET, &format!("/admin/v1/jobs/{id}")))
+            .await
+            .unwrap();
+        for format in [Format::Json, Format::Table] {
+            let text = job.render_to_string(format);
+            assert!(!text.contains("private"));
+            assert!(text.contains("unknown result"));
+        }
+        let error = run_common(
+            common_runtime(&path, None, Format::Json),
+            CommonCommand::Jobs {
+                command: ankh_cli::JobsCommand::Retry { id },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("fresh account mail"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

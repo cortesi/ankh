@@ -21,13 +21,18 @@ use crate::{
         SettingsResponse, SysadminIdentity, SysadminSummary, TransferOwnershipRequest,
         UpdateOrgRequest, UserDetail, UserSummary, WaitlistSettingsRequest, WhoamiResponse,
     },
+    controls::{
+        ChangeEmailRequest, ChangePasswordRequest, ClosurePreview, ReauthenticateRequest,
+        WebSessionInfo, WebSessionsResponse,
+    },
     public::{
-        AuthMeResponse, CreateDeviceSessionResponse, CreateOrgInput, DeviceAuthorizationRequest,
-        DeviceAuthorizationResponse, DevicePlatform, DeviceSessionInfo, DeviceTokenRequest,
-        DeviceTokenResponse, ForgotPasswordRequest, InviteInfo, LoginRequest as PublicLoginRequest,
-        MemberInfo, OrgInfo, OrgInviteDetails, OrgMemberInfo, ResetPasswordRequest, SignupRequest,
+        AuthMeResponse, CreateOrgInput, DeviceAuthorizationDetails, DeviceAuthorizationRequest,
+        DeviceAuthorizationResponse, DeviceConfirmationRequest, DevicePlatform, DeviceSessionInfo,
+        DeviceTokenRequest, DeviceTokenResponse, ForgotPasswordRequest, InviteInfo,
+        LoginRequest as PublicLoginRequest, MemberInfo, OrgInfo, OrgInviteDetails, OrgMemberInfo,
+        PendingInvitation, ResetPasswordRequest, SignupAnswer, SignupQuestion, SignupRequest,
         UserInfo, ValidateResetTokenRequest, ValidateResetTokenResponse, VerificationRequest,
-        WaitlistStatusResponse,
+        VerifyEmailRequest, VerifyEmailResponse, WaitlistStatusResponse,
     },
 };
 
@@ -68,6 +73,7 @@ pub fn typescript_declaration_body() -> String {
     push::<UserId>(&mut output, &cfg);
     push::<DevicePlatform>(&mut output, &cfg);
 
+    push::<crate::PublicCapabilities>(&mut output, &cfg);
     push::<EmailMembership>(&mut output, &cfg);
     push::<EmailTopicPreference>(&mut output, &cfg);
     push::<EmailTopicsResponse>(&mut output, &cfg);
@@ -77,8 +83,11 @@ pub fn typescript_declaration_body() -> String {
     push::<AuthMeResponse>(&mut output, &cfg);
     push::<SignupRequest>(&mut output, &cfg);
     push::<PublicLoginRequest>(&mut output, &cfg);
+    push::<crate::VerificationStatus>(&mut output, &cfg);
     push::<WaitlistStatusResponse>(&mut output, &cfg);
     push::<VerificationRequest>(&mut output, &cfg);
+    push::<VerifyEmailRequest>(&mut output, &cfg);
+    push::<VerifyEmailResponse>(&mut output, &cfg);
 
     push::<ForgotPasswordRequest>(&mut output, &cfg);
     push::<ValidateResetTokenRequest>(&mut output, &cfg);
@@ -91,8 +100,19 @@ pub fn typescript_declaration_body() -> String {
     push::<InviteInfo>(&mut output, &cfg);
     push::<OrgInviteDetails>(&mut output, &cfg);
 
+    push::<WebSessionInfo>(&mut output, &cfg);
+    push::<WebSessionsResponse>(&mut output, &cfg);
+    push::<ReauthenticateRequest>(&mut output, &cfg);
+    push::<ChangePasswordRequest>(&mut output, &cfg);
+    push::<ChangeEmailRequest>(&mut output, &cfg);
+    push::<ClosurePreview>(&mut output, &cfg);
+
     push::<DeviceSessionInfo>(&mut output, &cfg);
-    push::<CreateDeviceSessionResponse>(&mut output, &cfg);
+    push::<DeviceAuthorizationDetails>(&mut output, &cfg);
+    push::<DeviceConfirmationRequest>(&mut output, &cfg);
+    push::<PendingInvitation>(&mut output, &cfg);
+    push::<SignupAnswer>(&mut output, &cfg);
+    push::<SignupQuestion>(&mut output, &cfg);
     push::<DeviceAuthorizationRequest>(&mut output, &cfg);
     push::<DeviceAuthorizationResponse>(&mut output, &cfg);
     push::<DeviceTokenRequest>(&mut output, &cfg);

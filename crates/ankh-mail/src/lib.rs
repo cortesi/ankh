@@ -28,6 +28,12 @@ pub type IdGenerator = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Shared template names.
 pub mod template {
+    /// Confirm your new email address.
+    pub const CONFIRM_EMAIL: &str = "confirm_email";
+    /// Your email address changed.
+    pub const EMAIL_CHANGED: &str = "email_changed";
+    /// Your password changed.
+    pub const PASSWORD_CHANGED: &str = "password_changed";
     /// Email verification template.
     pub const EMAIL_VERIFICATION: &str = "email_verification";
     /// Password reset template.
@@ -65,6 +71,16 @@ pub trait Mailer: Send + Sync {
     /// Submit one topic message. Require explicit support from the backend.
     fn send_topic(&self, _message: &TopicEmail) -> impl Future<Output = TopicOutcome> + Send {
         async { TopicOutcome::Permanent("UnsupportedTransport".into()) }
+    }
+
+    /// Submit account mail once. Only a classified refusal permits retry.
+    fn submit(&self, email: &Email) -> impl Future<Output = TopicOutcome> + Send {
+        async move {
+            match self.send(email).await {
+                Ok(()) => TopicOutcome::Accepted(String::new()),
+                Err(_) => TopicOutcome::Uncertain,
+            }
+        }
     }
 
     /// Send an account email message.
@@ -261,6 +277,21 @@ struct EmbeddedTemplate {
 
 /// Shared embedded templates keyed by name.
 const DEFAULT_TEMPLATES: &[EmbeddedTemplate] = &[
+    EmbeddedTemplate {
+        name: template::PASSWORD_CHANGED,
+        text: include_str!("../templates/password_changed.txt"),
+        html: include_str!("../templates/password_changed.html"),
+    },
+    EmbeddedTemplate {
+        name: template::EMAIL_CHANGED,
+        text: include_str!("../templates/email_changed.txt"),
+        html: include_str!("../templates/email_changed.html"),
+    },
+    EmbeddedTemplate {
+        name: template::CONFIRM_EMAIL,
+        text: include_str!("../templates/confirm_email.txt"),
+        html: include_str!("../templates/confirm_email.html"),
+    },
     EmbeddedTemplate {
         name: template::EMAIL_VERIFICATION,
         text: include_str!("../templates/email_verification.txt"),

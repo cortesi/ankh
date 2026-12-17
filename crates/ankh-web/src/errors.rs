@@ -2,8 +2,6 @@
 
 /// Error shown for malformed email addresses.
 pub const INVALID_EMAIL: &str = "Invalid email address";
-/// Error shown when a password is too short.
-pub const PASSWORD_TOO_SHORT: &str = "Password too short";
 /// Error shown for invalid usernames.
 pub const INVALID_USERNAME: &str = "Invalid username";
 /// Error shown when a username uses a reserved name.

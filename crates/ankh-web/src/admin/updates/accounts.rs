@@ -112,7 +112,7 @@ pub(super) async fn lookup(
  SELECT * FROM email_subscriptions WHERE user_id=u.id AND topic=t.key
  ORDER BY started_at DESC,id DESC LIMIT 1) s ON true
  WHERE $2::text IS NULL OR t.key=$2) choice),'[]')
- FROM users u WHERE u.id=$1");
+ FROM account_standing u WHERE u.id=$1");
     let row = db
         .client()
         .query_opt(&sql, &[&id, &q.topic])
@@ -161,7 +161,7 @@ pub(super) async fn subscribers(
         .ok_or_else(missing)?;
     let sql=format!("WITH members AS (
  SELECT s.id AS page_id,s.id AS subscription_id,s.user_id,s.started_at,s.ended_at,s.started_via,s.ended_via,s.address,{ELIGIBILITY} AS eligibility
- FROM email_subscriptions s JOIN users u ON u.id=s.user_id JOIN email_topics t ON t.key=s.topic
+ FROM email_subscriptions s JOIN account_standing u ON u.id=s.user_id JOIN email_topics t ON t.key=s.topic
  WHERE s.topic=$1 AND (s.ended_at IS NOT NULL)=$2 AND ($3::uuid IS NULL OR s.id>$3)
  UNION ALL SELECT id,NULL,id,NULL,NULL,NULL,NULL,email,
  CASE WHEN verified_at IS NULL THEN 'unverified' ELSE 'eligible' END FROM users
@@ -208,7 +208,7 @@ pub(super) async fn recipients(
  ELSE 'eligible' END AS eligibility,
  (SELECT count(*) FROM email_attempts a WHERE a.recipient_id=r.id) AS attempt_count
  FROM email_recipients r JOIN email_topics t ON t.key=r.topic
- LEFT JOIN email_subscriptions s ON s.id=r.subscription_id JOIN users u ON u.id=coalesce(r.account_id,s.user_id)
+ LEFT JOIN email_subscriptions s ON s.id=r.subscription_id JOIN account_standing u ON u.id=coalesce(r.account_id,s.user_id)
  WHERE r.release_id=$2 AND (r.test_id IS NOT NULL)=$3 AND ($4::uuid IS NULL OR r.id>$4) AND ($5::uuid IS NULL OR u.id=$5))
  SELECT (to_jsonb(report)-'address')||jsonb_build_object('destination',{MASK}),to_jsonb(id) FROM report
  WHERE ($6::boolean IS NULL OR (eligibility='eligible')=$6) AND ($7::text IS NULL OR state=$7)

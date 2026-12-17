@@ -325,7 +325,7 @@ pub enum ModeCommand {
 
 /// Execute one command with the selected profile and trace ID.
 pub async fn run(runtime: &CommonRuntime, command: UpdatesCommand) -> Result<()> {
-    let client = get_client(runtime)?.for_updates()?;
+    let client = get_client(runtime)?;
     let service = Service {
         client: &client,
         runtime,
@@ -732,6 +732,16 @@ impl Service<'_> {
                     "{recipient} {}",
                     response.outcome.as_deref().unwrap_or("unknown")
                 );
+            }
+            if response.submitted && response.outcome.as_deref() != Some("accepted") {
+                return Err(Error::Incomplete(id));
+            }
+            if response.pending
+                && !response.submitted
+                && response.recipient_id.is_none()
+                && response.wait_ms == 0
+            {
+                return Err(Error::InvalidResponse("Missing pacing interval".into()));
             }
             if !response.pending || limit.is_some_and(|n| submitted >= n.get()) {
                 return Ok(());

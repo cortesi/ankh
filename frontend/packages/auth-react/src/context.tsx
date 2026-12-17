@@ -1,4 +1,4 @@
-import type { OrgInfo, UserInfo } from "@ankh/types";
+import type { OrgInfo, UserInfo, SignupRequest } from "@ankh/types";
 import {
   createContext,
   startTransition,
@@ -7,28 +7,24 @@ import {
   useEffect,
   useMemo,
   useState,
+  useRef,
   type PropsWithChildren,
   type ReactNode,
 } from "react";
 import { Navigate, useLocation } from "react-router-dom";
 
-import { Alert, Spinner } from "@ankh/ui";
+import { Alert, Button, Spinner } from "@ankh/ui";
 
-import { type AnkhApi, createAnkhApi } from "./api";
+import { ApiError, asMessage, type AnkhApi, createAnkhApi } from "./api";
 import { AuthContext } from "./auth-context";
+import { isWaitlisted } from "./standing";
 
 export interface AuthContextValue {
   user: UserInfo | null;
   isLoading: boolean;
   refresh(): Promise<void>;
   login(email: string, password: string): Promise<UserInfo>;
-  signup(
-    username: string,
-    email: string,
-    password: string,
-    inviteToken?: string | null,
-    orgInviteToken?: string | null,
-  ): Promise<UserInfo>;
+  signup(request: SignupRequest): Promise<UserInfo>;
   logout(): Promise<void>;
   clearAuthState(): void;
 }
@@ -88,84 +84,146 @@ export function AuthProvider({ api, children }: AuthProviderProps) {
   );
 }
 
+// Only a change signal crosses tabs. Each tab checks its own cookie with the server.
+const SESSION_CHANGE = "ankh.session-change";
+export function notifySessionChange() {
+  try {
+    window.localStorage.setItem(SESSION_CHANGE, crypto.randomUUID());
+  } catch {
+    // Focus and visibility checks also work without storage.
+  }
+}
+
 function AuthStateProvider({ children }: PropsWithChildren) {
   const api = useAnkhApi();
   const [user, setUser] = useState<UserInfo | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const generation = useRef(0);
+  const changing = useRef(false);
+  const [identity, setIdentity] = useState(0);
+  const lastUser = useRef<UserInfo | null>(null);
+
+  const identify = useCallback((account: UserInfo | null) => {
+    if (lastUser.current && account && lastUser.current.id !== account.id)
+      setIdentity((i) => i + 1);
+    lastUser.current = account;
+    setUser(account);
+    setChecking(false);
+    setIsLoading(false);
+    setError(null);
+  }, []);
 
   const refresh = useCallback(async () => {
+    if (changing.current) return;
+    const version = ++generation.current;
     try {
       const response = await api.auth.getCurrentUser();
-      startTransition(() => {
-        setUser(response.user);
-        setIsLoading(false);
-      });
-    } catch {
-      startTransition(() => {
-        setUser(null);
-        setIsLoading(false);
-      });
+      if (version === generation.current) identify(response.user);
+    } catch (caught) {
+      if (version !== generation.current) return;
+      if (caught instanceof ApiError && caught.status === 401) identify(null);
+      else setError(asMessage(caught));
     }
-  }, [api]);
+  }, [api, identify]);
 
   useEffect(() => {
     void refresh();
+    function check() {
+      if (document.visibilityState === "hidden" || changing.current) return;
+      setChecking(true);
+      void refresh();
+    }
+    function changed(event: StorageEvent) {
+      if (event.key !== SESSION_CHANGE) return;
+      setChecking(true);
+      ++generation.current;
+      void refresh();
+    }
+    function restored(event: PageTransitionEvent) {
+      if (event.persisted) check();
+    }
+    window.addEventListener("pageshow", restored);
+    window.addEventListener("focus", check);
+    window.addEventListener("storage", changed);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      ++generation.current;
+      window.removeEventListener("pageshow", restored);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("storage", changed);
+      document.removeEventListener("visibilitychange", check);
+    };
   }, [refresh]);
 
-  const login = useCallback(
-    async (email: string, password: string) => {
-      const nextUser = await api.auth.login({ email, password });
-      startTransition(() => {
-        setUser(nextUser);
-      });
-      return nextUser;
+  const change = useCallback(
+    async <T extends UserInfo | null>(action: () => Promise<T>) => {
+      if (changing.current) throw new Error("A sign-in change is already in progress.");
+      changing.current = true;
+      const version = ++generation.current;
+      try {
+        const account = await action();
+        notifySessionChange();
+        if (version !== generation.current)
+          throw new Error("Your session changed. Please try again.");
+        identify(account);
+        return account;
+      } finally {
+        changing.current = false;
+        if (version !== generation.current) void refresh();
+      }
     },
-    [api],
+    [identify, refresh],
+  );
+
+  const login = useCallback(
+    (email: string, password: string) => change(() => api.auth.login({ email, password })),
+    [api, change],
   );
 
   const signup = useCallback(
-    async (
-      username: string,
-      email: string,
-      password: string,
-      inviteToken?: string | null,
-      orgInviteToken?: string | null,
-    ) => {
-      const nextUser = await api.auth.signup({
-        username,
-        email,
-        password,
-        invite_token: inviteToken ?? null,
-        org_invite_token: orgInviteToken ?? null,
-      });
-      startTransition(() => {
-        setUser(nextUser);
-      });
-      return nextUser;
-    },
-    [api],
+    (request: SignupRequest) => change(() => api.auth.signup(request)),
+    [api, change],
   );
 
   const clearAuthState = useCallback(() => {
-    startTransition(() => {
-      setUser(null);
-    });
-  }, []);
+    ++generation.current;
+    identify(null);
+    notifySessionChange();
+  }, [identify]);
 
   const logout = useCallback(async () => {
     try {
-      await api.auth.logout();
-    } finally {
-      clearAuthState();
+      await change(async () => {
+        await api.auth.logout(user?.id);
+        return null;
+      });
+    } catch (caught) {
+      setError(asMessage(caught));
+      throw caught;
     }
-  }, [api, clearAuthState]);
+  }, [api, change, user?.id]);
 
   const value = useMemo<AuthContextValue>(
     () => ({ user, isLoading, refresh, login, signup, logout, clearAuthState }),
     [user, isLoading, refresh, login, signup, logout, clearAuthState],
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  // Hide private views during a cross-tab check without losing drafts on a failed read.
+  const hidden = (checking && !!user) || (isLoading && !!error);
+  return (
+    <AuthContext.Provider value={value}>
+      {error ? (
+        <Alert variant="error">
+          {error} <Button onClick={() => void refresh()}>Retry</Button>
+        </Alert>
+      ) : null}
+      <div key={identity} style={{ display: hidden ? "none" : "contents" }}>
+        {children}
+      </div>
+    </AuthContext.Provider>
+  );
 }
 
 export function useAuth() {
@@ -183,6 +241,7 @@ export function CurrentOrgProvider({
 }: CurrentOrgProviderProps) {
   const api = useAnkhApi();
   const { isLoading: isAuthLoading, user } = useAuth();
+  const generation = useRef(0);
   const [orgs, setOrgs] = useState<OrgInfo[]>([]);
   const [currentOrgId, setCurrentOrgIdState] = useState<string | null>(() =>
     readStoredOrgId(storageKey),
@@ -190,21 +249,21 @@ export function CurrentOrgProvider({
   const [isLoading, setIsLoading] = useState(false);
 
   const reload = useCallback(async () => {
+    const version = ++generation.current;
     if (isAuthLoading) {
       return;
     }
-    if (!user) {
-      startTransition(() => {
-        setOrgs([]);
-        setCurrentOrgIdState(null);
-        setIsLoading(false);
-      });
+    if (!user || isWaitlisted(user)) {
+      setOrgs([]);
+      setCurrentOrgIdState(null);
+      setIsLoading(false);
       return;
     }
 
     setIsLoading(true);
     try {
       const nextOrgs = await api.orgs.listOrgs();
+      if (version !== generation.current) return;
       startTransition(() => {
         setOrgs(nextOrgs);
         const personalOrg = findPersonalOrg(nextOrgs);
@@ -215,9 +274,8 @@ export function CurrentOrgProvider({
         setIsLoading(false);
       });
     } catch {
+      if (version !== generation.current) return;
       startTransition(() => {
-        setOrgs([]);
-        setCurrentOrgIdState(null);
         setIsLoading(false);
       });
     }
@@ -285,7 +343,7 @@ export function Protected({ children, loadingFallback, loginPath = "/login" }: P
     );
   }
   if (!user) {
-    return <Navigate replace state={{ from: location.pathname }} to={loginPath} />;
+    return <Navigate replace state={{ from: location.pathname + location.hash }} to={loginPath} />;
   }
   return <>{children}</>;
 }

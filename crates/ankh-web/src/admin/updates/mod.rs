@@ -195,6 +195,12 @@ async fn authorize(
     next: Next,
 ) -> AdminResult<Response> {
     let action = action_for_method(action, request.method());
+    // Charge the confirmation once. Subsequent steps use the delivery budget.
+    if matches!(action, "updates.confirm" | "updates.test") {
+        state
+            .rate_limiters()
+            .check_admin_update(&admin.id.to_string())?;
+    }
     let id = request
         .uri()
         .path()
@@ -324,6 +330,12 @@ impl From<delivery::Error> for AdminError {
                 Self::conflict("Delivery state or confirmation does not match")
             }
             delivery::Error::Disabled => disabled(),
+            delivery::Error::Paused => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance",
+                "Workers are paused",
+            ),
+            delivery::Error::Budget => Self::rate_limited("Hourly mail budget exhausted"),
             delivery::Error::Revision => Self::new(
                 StatusCode::CONFLICT,
                 "revision_conflict",

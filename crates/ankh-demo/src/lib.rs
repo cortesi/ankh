@@ -14,11 +14,8 @@ use std::{error::Error, path::PathBuf};
 use ankh_db::AnkhDbPool;
 use ankh_mail::{DevMailer, MailBranding, MailCatalog, PublicBaseUrl};
 use ankh_testdata::{ADMIN, ALICE, BOB, DEFAULT_ORG, MAIL, SeededIdentityIds};
-use ankh_web::{
-    AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, admin_router,
-    email_settings_router_for_topics, router,
-};
-use axum::{Extension, Router};
+use ankh_web::{Ankh, AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig};
+use axum::{Extension, Router, http::StatusCode, routing::any};
 use tower_http::services::{ServeDir, ServeFile};
 
 /// Database that `cargo xtask db start` provisions and the demo connects to.
@@ -36,20 +33,34 @@ pub const MAIL_OUT_DIR: &str = "tmp/mail";
 /// artifacts. Requests that match no API or admin route fall through to the SPA
 /// at [`frontend_dist_dir`]; when that bundle has not been built (e.g.
 /// `--no-frontend`), those requests simply 404.
-pub fn build_app(
+pub async fn build_app(
     pool: AnkhDbPool,
     base_url: &str,
     mail_dir: impl Into<PathBuf>,
     updates: UpdatesConfig,
 ) -> Result<(Router, AnkhWebState), Box<dyn Error>> {
-    let state = build_state(pool, base_url, mail_dir, updates)?;
-    let app = Router::new()
-        .merge(router())
-        .merge(admin_router())
-        .merge(email_settings_router_for_topics(&[
-            "app-updates",
-            "demo-news",
-        ]))
+    let public_base_url = PublicBaseUrl::new(base_url)?;
+    let branding = MailBranding::new("Ankh Demo", public_base_url, MAIL.sender, MAIL.support);
+    let mail = MailState::new(DevMailer::new(mail_dir), MailCatalog::shared(), branding);
+
+    let config = AnkhWebConfig {
+        updates,
+        cookie: CookieConfig {
+            secure: false,
+            ..CookieConfig::default()
+        },
+        ..AnkhWebConfig::default()
+    };
+    let Ankh { router, state } = Ankh::builder("demo")
+        .development()
+        .config(config)
+        .topics(&["app-updates", "demo-news"])
+        .build(pool, mail)
+        .await?;
+    let app = router
+        .route("/api/{*rest}", any(|| async { StatusCode::NOT_FOUND }))
+        .route("/admin/{*rest}", any(|| async { StatusCode::NOT_FOUND }))
+        .route("/dev/{*rest}", any(|| async { StatusCode::NOT_FOUND }))
         .fallback_service(spa_service())
         .layer(Extension(state.clone()));
     Ok((app, state))
@@ -67,33 +78,6 @@ fn spa_service() -> ServeDir<ServeFile> {
     let dist = frontend_dist_dir();
     let index = dist.join("index.html");
     ServeDir::new(dist).fallback(ServeFile::new(index))
-}
-
-/// Assemble the shared web state with HTTP-localhost-friendly cookies and a dev
-/// mailer.
-///
-/// The session cookie's `Secure` attribute is cleared so cookie auth works over
-/// plain HTTP on localhost (the default is `true`, which browsers drop over
-/// HTTP).
-fn build_state(
-    pool: AnkhDbPool,
-    base_url: &str,
-    mail_dir: impl Into<PathBuf>,
-    updates: UpdatesConfig,
-) -> Result<AnkhWebState, Box<dyn Error>> {
-    let public_base_url = PublicBaseUrl::new(base_url)?;
-    let branding = MailBranding::new("Ankh Demo", public_base_url, MAIL.sender, MAIL.support);
-    let mail = MailState::new(DevMailer::new(mail_dir), MailCatalog::shared(), branding);
-
-    let config = AnkhWebConfig {
-        updates,
-        cookie: CookieConfig {
-            secure: false,
-            ..CookieConfig::default()
-        },
-        ..AnkhWebConfig::default()
-    };
-    Ok(AnkhWebState::with_config(pool, mail, config))
 }
 
 /// Print the login credentials produced by seeding.

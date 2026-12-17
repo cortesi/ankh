@@ -6,13 +6,14 @@ use std::{
     future::Future,
     process, result,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Client, Config, NoTls, error::SqlState};
 
 use crate::{
-    AnkhDb, AnkhDbConfig, AnkhDbPool, Error, PasswordHashing, Result, TopicSeed, hash_secret,
-    pool::create_raw_pg_pool_from_config_with_max_size, schema_sql,
+    AnkhDb, AnkhDbConfig, AnkhDbPool, Error, Migration, PasswordHashing, Result, TokenKind,
+    TopicSeed, check_runtime, pool::create_raw_pg_pool_from_config_with_max_size, schema_sql,
 };
 
 /// Default local Postgres port reserved for Ankh tests.
@@ -153,6 +154,27 @@ where
     Run: FnOnce(FreshDb) -> RunFuture,
     RunFuture: Future<Output = Result<T>>,
 {
+    with_empty_db(
+        config,
+        |pool| async move { setup_database(&pool, seed).await },
+        run,
+    )
+    .await
+}
+
+/// Start with no installed components so a product can supply its complete
+/// migration.
+pub async fn with_empty_db<T, Seed, SeedFuture, Run, RunFuture>(
+    config: FreshDbConfig,
+    seed: Seed,
+    run: Run,
+) -> Result<T>
+where
+    Seed: FnOnce(AnkhDbPool) -> SeedFuture,
+    SeedFuture: Future<Output = Result<()>>,
+    Run: FnOnce(FreshDb) -> RunFuture,
+    RunFuture: Future<Output = Result<T>>,
+{
     let database_name = next_database_name(config.database_prefix.as_str());
     create_database(&config, database_name.as_str()).await?;
 
@@ -169,7 +191,7 @@ where
             ..AnkhDbConfig::default()
         },
     );
-    let setup_result = setup_database(&pool, seed).await;
+    let setup_result = seed(pool.clone()).await;
     if setup_result.is_err() {
         drop_database(&config, database_name.as_str()).await?;
         setup_result?;
@@ -195,7 +217,7 @@ where
     Seed: FnOnce(AnkhDbPool) -> SeedFuture,
     SeedFuture: Future<Output = Result<()>>,
 {
-    let db = pool.get().await?;
+    let mut db = pool.get().await?;
     db.bootstrap().await?;
     drop(db);
     seed(pool.clone()).await
@@ -289,8 +311,9 @@ async fn database_exists(config: &FreshDbConfig, database_name: &str) -> Result<
     Ok(row.get(0))
 }
 
-/// Run the production migrator on a new database and on populated Ankh 2
-/// and 3 installations with each waitlist setting. Use the product test server.
+/// Run the production migrator on fresh and populated Ankh 2, 3 and 4
+/// installations with each waitlist setting. Supply the frozen Pinpoint and
+/// product schemas and a seed that populates both legacy version tables.
 pub async fn rehearse_upgrade<E: Display>(
     port: u16,
     pinpoint_schema: &str,
@@ -310,16 +333,18 @@ pub async fn rehearse_upgrade<E: Display>(
     let result = with_fresh_db_with_config(
         config,
         |_| async { Ok(()) },
-        |fresh| {
+        |fresh| async move {
+            let mut db = install_product(fresh, port, &role, &migrate).await?;
             run_upgrade(
-                fresh,
-                role,
+                &mut db,
+                &role,
                 pinpoint_schema,
                 product_schema,
                 seed,
                 topics,
                 migrate,
             )
+            .await
         },
     )
     .await;
@@ -327,39 +352,13 @@ pub async fn rehearse_upgrade<E: Display>(
     result
 }
 
-/// Add schema 3 membership and delivery fixtures.
-async fn seed_history(client: &Client, waitlist: bool) -> Result<()> {
-    client
-        .batch_execute(include_str!("../sql/email_v3.sql"))
-        .await?;
-    client
-        .batch_execute("INSERT INTO ankh_schema_version VALUES (3)")
-        .await?;
-    client
-        .execute(
-            "INSERT INTO ankh_settings (id,waitlist_enabled) VALUES (1,$1)",
-            &[&waitlist],
-        )
-        .await?;
-    client
-        .batch_execute(include_str!("../sql/upgrade_history.sql"))
-        .await?;
-    client
-        .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
-        .await?;
-    Ok(())
-}
-
-/// Compare a new install with two upgrades and check the old credentials.
-async fn run_upgrade<E: Display>(
+/// Two independent migration connections must serialize the initial install.
+async fn install_product<E: Display>(
     fresh: FreshDb,
-    role: String,
-    pinpoint_schema: &str,
-    product_schema: &str,
-    seed: &str,
-    topics: &[TopicSeed],
+    port: u16,
+    role: &str,
     migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
-) -> Result<()> {
+) -> Result<AnkhDb> {
     let mut db = fresh.get().await?;
     let client = db.client_mut();
     client
@@ -371,50 +370,208 @@ async fn run_upgrade<E: Display>(
     )?;
     require(
         client
-            .query_one("SELECT to_regclass('ankh_settings') IS NULL", &[])
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM pg_tables WHERE schemaname='public')",
+                &[],
+            )
             .await?
             .get(0),
         "partial installation",
     )?;
-    migrate(client, &role)
-        .await
-        .map_err(|e| Error::Migration(e.to_string()))?;
+    let mut peer = admin_client(&FreshDbConfig {
+        port,
+        admin_database: fresh.database_name().to_owned(),
+        ..FreshDbConfig::default()
+    })
+    .await?;
+    let (first, second) = tokio::join!(migrate(client, role), migrate(&mut peer, role));
+    for result in [first, second] {
+        result.map_err(|error| Error::Migration(error.to_string()))?;
+    }
+    verify_ledger(client).await?;
+    reject_inherited_privileges(client, role, &migrate).await?;
+    // Use the product's actual registry on both sides of the comparison.
+    client
+        .batch_execute(
+            "DO $$ BEGIN
+                IF to_regclass('ingress_reserved_names') IS NOT NULL THEN
+                    CREATE TEMP TABLE reserved_names AS TABLE ingress_reserved_names;
+                END IF;
+            END $$",
+        )
+        .await?;
     require(
         db.get_app_settings().await?.waitlist_enabled,
         "signup open after retry",
     )?;
-    let schema = schema_shape(db.client()).await?;
-    for (history, waitlist) in [(false, true), (false, false), (true, true), (true, false)] {
-        let client = db.client_mut();
-        seed_upgrade(client, &role, pinpoint_schema, product_schema, seed).await?;
-        if history {
-            seed_history(client, waitlist).await?;
-            reject_invalid_history(client, &role, &migrate).await?;
-        } else {
-            exercise_failures(client, &role, waitlist, &migrate).await?;
-        }
-        migrate(client, &role)
-            .await
-            .map_err(|e| Error::Migration(e.to_string()))?;
+    Ok(db)
+}
+
+/// Grants through PUBLIC survive a direct REVOKE on the application role.
+/// Check the startup policy and the final verification inside the transaction.
+async fn reject_inherited_privileges<E>(
+    client: &mut Client,
+    role: &str,
+    migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
+) -> Result<()> {
+    for permission in [
+        "UPDATE(checksum) ON schema_migrations",
+        "UPDATE(paused) ON worker_control",
+        "UPDATE(action) ON account_audit",
+        "UPDATE(email) ON sysadmins",
+        "UPDATE(subject) ON email_releases",
+    ] {
+        client
+            .batch_execute(&format!("GRANT {permission} TO PUBLIC; SET ROLE {role}"))
+            .await?;
         require(
-            schema_shape(client).await? == schema,
-            "schema differs from fresh install",
+            matches!(check_runtime(client).await, Err(Error::Migration(_))),
+            "accepted inherited privilege at startup",
         )?;
-        check_catalog(client, topics, history).await?;
-        client.batch_execute(
-            r#"UPDATE baseline SET contents = '[{"version":1},{"version":2},{"version":3},{"version":4}]'::jsonb
-                WHERE name='ankh_schema_version';
-             DELETE FROM baseline WHERE name LIKE 'email_%';
-             INSERT INTO baseline SELECT * FROM pg_temp.snapshot() WHERE name LIKE 'email_%'"#).await?;
-        compare_rows(client).await?;
-        write_as_runtime(client, &role).await?;
-        migrate(client, &role)
-            .await
-            .map_err(|e| Error::Migration(e.to_string()))?;
-        compare_rows(client).await?;
-        client.batch_execute(&format!("SET ROLE {role}")).await?;
-        check_sessions_and_deletion(&db, history).await?;
+        client
+            .batch_execute(&format!("RESET ROLE; REVOKE {permission} FROM PUBLIC"))
+            .await?;
     }
+    let permission = if client
+        .query_one("SELECT to_regclass('ingress_capacity') IS NOT NULL", &[])
+        .await?
+        .get(0)
+    {
+        "UPDATE(remaining_trials) ON ingress_capacity"
+    } else {
+        "UPDATE(note_digest) ON privacy_admissions"
+    };
+    client
+        .batch_execute(&format!("GRANT {permission} TO PUBLIC"))
+        .await?;
+    require(
+        migrate(client, role).await.is_err(),
+        "accepted inherited product privilege",
+    )?;
+    client
+        .batch_execute(&format!("REVOKE {permission} FROM PUBLIC"))
+        .await?;
+    Ok(())
+}
+
+/// Compare each supported upgrade with the fresh installation.
+async fn run_upgrade<E: Display>(
+    db: &mut AnkhDb,
+    role: &str,
+    pinpoint_schema: &str,
+    product_schema: &str,
+    seed: &str,
+    topics: &[TopicSeed],
+    migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
+) -> Result<()> {
+    let schema = schema_shape(db.client()).await?;
+    for version in 2..=4 {
+        for waitlist in [true, false] {
+            let client = db.client_mut();
+            seed_upgrade(
+                client,
+                role,
+                pinpoint_schema,
+                product_schema,
+                seed,
+                version,
+                waitlist,
+            )
+            .await?;
+            if version == 3 {
+                reject_invalid_history(client, role, &migrate).await?;
+            } else {
+                exercise_failures(client, role, &migrate).await?;
+            }
+            client.batch_execute(&format!(
+                "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO {role};
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO {role};
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE,SELECT ON SEQUENCES TO {role}"
+            )).await?;
+            client
+                .batch_execute(include_str!("../sql/upgrade_expected.sql"))
+                .await?;
+            migrate(client, role)
+                .await
+                .map_err(|e| Error::Migration(e.to_string()))?;
+            verify_ledger(client).await?;
+            require(
+                schema_shape(client).await? == schema,
+                "schema differs from fresh install",
+            )?;
+            if version < 4 {
+                check_catalog(client, topics, version == 3).await?;
+            }
+            client
+                .batch_execute(include_str!("../sql/upgrade_check.sql"))
+                .await?;
+            compare_rows(client, true).await?;
+            write_as_runtime(client, role).await?;
+            if version == 4 && waitlist {
+                reject_bad_ledger(client, role, &migrate).await?;
+            }
+            migrate(client, role)
+                .await
+                .map_err(|e| Error::Migration(e.to_string()))?;
+            compare_rows(client, false).await?;
+            require(
+                schema_shape(client).await? == schema,
+                "schema changed on rerun",
+            )?;
+            client.batch_execute(&format!("SET ROLE {role}")).await?;
+            check_sessions_and_deletion(db, version).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Inspect exact component histories. A fresh or upgraded production database
+/// must start paused. A subsequent run must respect the operator's setting.
+async fn verify_ledger(client: &Client) -> Result<()> {
+    require(client.query_one(
+        "SELECT to_regclass('ankh_schema_version') IS NULL
+            AND to_regclass('schema_version') IS NULL AND to_regclass('pinpoint_schema_version') IS NULL
+            AND (SELECT paused FROM worker_control WHERE id=1)
+            AND count(*)=6 AND bool_and(CASE component
+                WHEN 'ankh' THEN version IN (4,5)
+                WHEN 'pinpoint' THEN version IN (1,2)
+                WHEN 'verber' THEN version IN (3,4) AND to_regclass('privacy_access') IS NOT NULL
+                WHEN 'restless' THEN version IN (26,27) AND to_regclass('namespace_policy') IS NOT NULL
+                ELSE false END)
+         FROM schema_migrations",&[]).await?.get(0), "wrong component history or worker pause")
+}
+
+/// Preserve new reports, devices and pending work on an incompatible rerun.
+async fn reject_bad_ledger<E>(
+    client: &mut Client,
+    role: &str,
+    migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
+) -> Result<()> {
+    require(
+        Migration::standalone(&[]).run(client).await.is_err(),
+        "accepted missing modules",
+    )?;
+    compare_rows(client, false).await?;
+    client
+        .batch_execute("CREATE TEMP TABLE ledger AS TABLE schema_migrations")
+        .await?;
+    for damage in [
+        "DELETE FROM schema_migrations WHERE component='pinpoint' AND version=1",
+        "UPDATE schema_migrations SET checksum=repeat('0',64) WHERE component='ankh'",
+        "UPDATE schema_migrations SET component='other' WHERE component IN ('verber','restless')",
+        "UPDATE schema_migrations SET version=999 WHERE component='ankh' AND version=5",
+    ] {
+        client.batch_execute(damage).await?;
+        require(
+            migrate(client, role).await.is_err(),
+            "accepted damaged ledger",
+        )?;
+        client
+            .batch_execute("TRUNCATE schema_migrations; INSERT INTO schema_migrations TABLE ledger")
+            .await?;
+        compare_rows(client, false).await?;
+    }
+    client.batch_execute("DROP TABLE ledger").await?;
     Ok(())
 }
 
@@ -451,7 +608,7 @@ async fn reject_invalid_history<E>(
             .execute("DELETE FROM email_subscriptions WHERE topic=$1", &[&key])
             .await?;
     }
-    compare_rows(client).await
+    compare_rows(client, false).await
 }
 
 /// Verify the reviewed labels and each account's enrollment or prior opt-out.
@@ -492,64 +649,82 @@ async fn check_catalog(client: &Client, topics: &[TopicSeed], history: bool) -> 
          FROM email_attempts", &[&history]).await?.get(0), "unexpected surviving attempts")
 }
 
-/// Populate the unchanged Ankh 2, Pinpoint and product tables.
+/// Install only the legacy schema and data for the requested release.
 async fn seed_upgrade(
     client: &Client,
     role: &str,
     pinpoint_schema: &str,
     product_schema: &str,
     seed: &str,
+    version: i32,
+    waitlist: bool,
 ) -> Result<()> {
     client
         .batch_execute(&format!(
             "DROP OWNED BY {role}; DROP SCHEMA public CASCADE; CREATE SCHEMA public"
         ))
         .await?;
-    let (identity, _) = schema_sql()
-        .split_once("-- Catalog installation.")
-        .expect("email tables follow the Ankh 2 schema");
+    let identity = if version == 4 {
+        schema_sql()
+    } else {
+        schema_sql()
+            .split_once("-- Catalog installation.")
+            .expect("Ankh 2 precedes the catalog")
+            .0
+    };
     client.batch_execute(identity).await?;
     client.batch_execute(pinpoint_schema).await?;
     client.batch_execute(product_schema).await?;
     client
-        .batch_execute("INSERT INTO ankh_schema_version VALUES (1),(2)")
+        .batch_execute(
+            "DO $$ BEGIN
+                IF to_regclass('ingress_reserved_names') IS NOT NULL THEN
+                    INSERT INTO ingress_reserved_names TABLE reserved_names;
+                END IF;
+            END $$",
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO ankh_schema_version SELECT generate_series(1,$1::integer)",
+            &[&version],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO ankh_settings (id,waitlist_enabled) VALUES (1,$1)",
+            &[&waitlist],
+        )
         .await?;
     client
         .batch_execute(include_str!("../sql/upgrade_accounts.sql"))
         .await?;
     client.batch_execute(seed).await?;
-    for (token, revoked) in [("valid", false), ("revoked", true)] {
-        client.execute(
-                    "INSERT INTO sessions (token_hash,email,expires_at,revoked_at)
-                     VALUES ($1,'active@example.test',now()+interval '1 day', CASE WHEN $2 THEN now() END)",
-                    &[&hash_secret(token),&revoked]).await?;
-        client.execute(
-                    "INSERT INTO device_sessions (token_hash,user_id,device_name,platform,expires_at,revoked_at)
-                     SELECT $1,id,'phone','ios',now()+interval '1 day', CASE WHEN $2 THEN now() END
-                     FROM users WHERE email='active@example.test'",
-                    &[&hash_secret(token),&revoked]).await?;
+    if version == 3 {
+        client
+            .batch_execute(include_str!("../sql/email_v3.sql"))
+            .await?;
+        client
+            .batch_execute(include_str!("../sql/upgrade_history.sql"))
+            .await?;
+    } else if version == 4 {
+        client
+            .batch_execute(include_str!("../sql/upgrade_v4.sql"))
+            .await?;
     }
+    client
+        .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
+        .await?;
     Ok(())
 }
 
-/// Inject failures before writes, before recording the version, and during
-/// grants.
-async fn exercise_failures<E: Display>(
+/// Inject malformed input, a dependency that blocks removal of the old version
+/// table and a runtime role that fails verification after grants.
+async fn exercise_failures<E>(
     client: &mut Client,
     role: &str,
-    waitlist: bool,
     migrate: impl AsyncFn(&mut Client, &str) -> result::Result<(), E>,
 ) -> Result<()> {
-    require(
-        migrate(client, role).await.is_err(),
-        "accepted missing settings",
-    )?;
-    client
-        .execute(
-            "INSERT INTO ankh_settings (id, waitlist_enabled) VALUES (1,$1)",
-            &[&waitlist],
-        )
-        .await?;
     for table in [
         "ankh_schema_version",
         "pinpoint_schema_version",
@@ -565,100 +740,163 @@ async fn exercise_failures<E: Display>(
         client
             .batch_execute(&format!("DELETE FROM {table} WHERE version=999"))
             .await?;
+        check_rollback(client, role).await?;
+    }
+    for (inject, restore, reason) in [
+        (
+            "CREATE TEMP TABLE versions AS TABLE ankh_schema_version; DELETE FROM ankh_schema_version WHERE version>1",
+            "TRUNCATE ankh_schema_version; INSERT INTO ankh_schema_version TABLE versions; DROP TABLE versions",
+            "accepted unsupported Ankh 1",
+        ),
+        (
+            "UPDATE users SET suspended_from=NULL WHERE email='suspended@example.test'",
+            "UPDATE users SET suspended_from='active' WHERE email='suspended@example.test'",
+            "accepted missing suspended standing",
+        ),
+        (
+            "CREATE TEMP TABLE settings AS TABLE ankh_settings; DELETE FROM ankh_settings",
+            "INSERT INTO ankh_settings TABLE settings; DROP TABLE settings",
+            "accepted missing settings",
+        ),
+        (
+            "UPDATE users SET password_hash='locked-active' WHERE email='active@example.test'",
+            "UPDATE users SET password_hash=(SELECT password_hash FROM sysadmins) WHERE email='active@example.test'",
+            "accepted malformed password",
+        ),
+        (
+            "ALTER TABLE bug_report_parts RENAME blob_key TO missing",
+            "ALTER TABLE bug_report_parts RENAME missing TO blob_key",
+            "accepted damaged report storage",
+        ),
+        (
+            "CREATE VIEW keep_version AS TABLE ankh_schema_version",
+            "DROP VIEW keep_version",
+            "ignored version table dependency",
+        ),
+    ] {
+        client.batch_execute(inject).await?;
+        require(migrate(client, role).await.is_err(), reason)?;
+        client.batch_execute(restore).await?;
+        check_rollback(client, role).await?;
     }
     client
-        .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
-        .await?;
-    client
-        .batch_execute(
-            "CREATE FUNCTION reject_version() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN RAISE EXCEPTION 'version failure'; END $$;
-                 CREATE TRIGGER reject_version BEFORE INSERT ON ankh_schema_version
-                 FOR EACH ROW EXECUTE FUNCTION reject_version()",
-        )
+        .batch_execute(&format!("GRANT CREATE ON SCHEMA public TO {role}"))
         .await?;
     require(
         migrate(client, role).await.is_err(),
-        "version failure ignored",
-    )?;
-    check_rollback(client, role).await?;
-    client
-        .batch_execute("DROP FUNCTION reject_version() CASCADE")
-        .await?;
-    // A missing column fails the final column grant, after broad writes have
-    // succeeded.
-    client
-        .batch_execute("CREATE TABLE email_deleted_counts (release_id uuid)")
-        .await?;
-    require(
-        migrate(client, role).await.is_err(),
-        "grant failure ignored",
+        "accepted unsafe runtime role",
     )?;
     client
-        .batch_execute("DROP TABLE email_deleted_counts")
+        .batch_execute(&format!("REVOKE CREATE ON SCHEMA public FROM {role}"))
         .await?;
-    check_rollback(client, role).await?;
-    Ok(())
+    check_rollback(client, role).await
 }
 
 /// Exercise the application role and capture a baseline for the second upgrade.
 async fn write_as_runtime(client: &Client, role: &str) -> Result<()> {
     client.batch_execute(&format!("SET ROLE {role}")).await?;
-    for table in [
-        "schema_version",
-        "pinpoint_schema_version",
-        "ankh_schema_version",
-        "email_subscriptions",
-        "email_topics",
-    ] {
-        require(
-            client
-                .execute(&format!("DELETE FROM {table} WHERE false"), &[])
-                .await
-                .is_err(),
-            "unprotected history",
-        )?;
-    }
+    check_runtime(client).await?;
+    require(
+        client
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM pg_default_acl d, aclexplode(d.defaclacl) a
+         WHERE d.defaclnamespace='public'::regnamespace AND a.grantee=current_user::regrole)",
+                &[],
+            )
+            .await?
+            .get(0),
+        "legacy default privileges remain",
+    )?;
     for statement in [
+        "DELETE FROM schema_migrations",
+        "UPDATE schema_migrations SET version=999",
+        "INSERT INTO sysadmins(email,password_hash) VALUES ('new@example.test','!')",
+        "UPDATE sysadmins SET password_hash='!'",
+        "DELETE FROM account_audit",
+        "DELETE FROM email_subscriptions",
+        "DELETE FROM email_topics",
         "UPDATE email_topics SET key=key",
         "UPDATE email_subscriptions SET started_via='user'",
         "UPDATE email_recipients SET account_id=NULL",
         "UPDATE email_attempts SET unsubscribe_digest=NULL",
+        "UPDATE email_releases SET subject='edited'",
     ] {
+        let denied = client.execute(statement, &[]).await;
         require(
-            client.execute(statement, &[]).await.is_err(),
-            "mutable frozen data",
+            matches!(denied, Err(ref error) if error.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE)),
+            "runtime role can edit protected data",
         )?;
     }
     client
         .batch_execute(include_str!("../sql/upgrade_email.sql"))
         .await?;
-    require(
-        client
-            .execute("UPDATE email_releases SET subject = 'edited'", &[])
-            .await
-            .is_err(),
-        "editable draft",
-    )?;
     client
         .batch_execute(
-            "RESET ROLE; TRUNCATE baseline; INSERT INTO baseline SELECT * FROM pg_temp.snapshot()",
+            "RESET ROLE; UPDATE worker_control SET paused=false;
+             TRUNCATE baseline; INSERT INTO baseline SELECT * FROM pg_temp.snapshot()",
         )
         .await?;
     Ok(())
 }
 
-/// Verify authentication and account deletion with the application grants.
-async fn check_sessions_and_deletion(db: &AnkhDb, history: bool) -> Result<()> {
-    db.get_session("valid").await?;
-    db.validate_device_session("valid").await?;
+/// Use the migrated credentials under the actual runtime grants.
+async fn check_sessions_and_deletion(db: &AnkhDb, version: i32) -> Result<()> {
+    let active = db
+        .verify_credentials("active@example.test", "rehearsal")
+        .await?;
+    let web = db.get_session("valid").await?;
     require(
-        db.get_session("revoked").await.is_err(),
-        "revoked session accepted",
+        web.user_id == active.id && web.email == active.email,
+        "wrong web session owner",
     )?;
     require(
-        db.validate_device_session("revoked").await.is_err(),
-        "revoked device accepted",
+        matches!(
+            db.verify_credentials("operator@example.test", "rehearsal")
+                .await,
+            Err(Error::InvalidCredentials)
+        ),
+        "operator accepted password",
+    )?;
+    require(
+        db.peek_token("verify", TokenKind::EmailVerification)
+            .await?
+            == "unverified@example.test"
+            && db.peek_token("reset", TokenKind::PasswordReset).await? == active.email
+            && matches!(
+                db.peek_token("expired", TokenKind::PasswordReset).await,
+                Err(Error::TokenExpired(_))
+            ),
+        "wrong action token owner or lifetime",
+    )?;
+    for token in ["revoked", "expired"] {
+        require(
+            matches!(db.get_session(token).await, Err(Error::SessionMissing(_))),
+            "invalid web session accepted",
+        )?;
+    }
+    for token in ["valid", "revoked"] {
+        require(
+            matches!(
+                db.validate_device_session(token).await,
+                Err(Error::DeviceSessionRevoked(_))
+            ),
+            "old personal device not revoked",
+        )?;
+    }
+    db.validate_device_session("operator").await?;
+    require(
+        db.validate_device_session("new-device").await?.user_id == active.id,
+        "new device lost on retry",
+    )?;
+    let old_admin = db.validate_sysadmin_token("admin-token").await?;
+    let (token, admin) = db
+        .sysadmin_login("admin@example.test", "rehearsal", Duration::from_secs(600))
+        .await?;
+    require(
+        admin.id == old_admin.id
+            && admin.last_login_at.is_some()
+            && db.validate_sysadmin_token(&token).await?.id == admin.id,
+        "sysadmin login lost",
     )?;
     let client = db.client();
     client
@@ -667,13 +905,15 @@ async fn check_sessions_and_deletion(db: &AnkhDb, history: bool) -> Result<()> {
     require(
         client
             .query_one(
-                "SELECT count(*)=CASE WHEN $1 THEN 4 ELSE 2 END AND NOT EXISTS (SELECT FROM email_attempts)
-                 FROM email_deleted_counts WHERE total=1 AND state='accepted'",
-                &[&history],
+                "SELECT count(*)=CASE $1::int WHEN 3 THEN 4 WHEN 4 THEN 3 ELSE 2 END
+            AND NOT EXISTS (SELECT FROM email_attempts)
+            AND NOT EXISTS (SELECT FROM bug_reports) AND NOT EXISTS (SELECT FROM bug_report_parts)
+         FROM email_deleted_counts WHERE total=1 AND state='accepted'",
+                &[&version],
             )
             .await?
             .get(0),
-        "broken email cascade",
+        "broken mail or report cascade",
     )?;
     client
         .batch_execute("RESET ROLE; DROP TABLE baseline; DROP FUNCTION pg_temp.snapshot()")
@@ -690,15 +930,10 @@ fn require(condition: bool, reason: &str) -> Result<()> {
     }
 }
 
-/// Compare constraints and indexes by definition instead of object ID.
+/// Compare catalogs by definition instead of object ID.
 async fn schema_shape(client: &Client) -> Result<Vec<String>> {
     Ok(client
-        .query(
-            "SELECT indexdef FROM pg_indexes WHERE schemaname='public'
-         UNION ALL SELECT conrelid::regclass::text || pg_get_constraintdef(oid)
-           FROM pg_constraint WHERE connamespace='public'::regnamespace ORDER BY 1",
-            &[],
-        )
+        .query(include_str!("../sql/upgrade_catalog.sql"), &[])
         .await?
         .into_iter()
         .map(|row| row.get(0))
@@ -708,18 +943,19 @@ async fn schema_shape(client: &Client) -> Result<Vec<String>> {
 /// A failed migration must leave the previous schema, grants and rows intact.
 async fn check_rollback(client: &Client, role: &str) -> Result<()> {
     require(client.query_one(
-        "SELECT to_regclass('email_releases') IS NULL AND NOT has_table_privilege($1,'users','INSERT')",
+        "SELECT to_regclass('schema_migrations') IS NULL AND to_regclass('password_credentials') IS NULL
+            AND NOT has_table_privilege($1::text,'users','INSERT')",
         &[&role]).await?.get(0),"partial migration")?;
-    compare_rows(client).await
+    compare_rows(client, false).await
 }
 
 /// Compare every table and omit credentials from failures.
-async fn compare_rows(client: &Client) -> Result<()> {
+async fn compare_rows(client: &Client, allow_new_tables: bool) -> Result<()> {
     if let Some(row) = client
         .query_opt(
             "SELECT name FROM baseline FULL JOIN pg_temp.snapshot() s USING (name)
-         WHERE baseline.contents IS DISTINCT FROM s.contents LIMIT 1",
-            &[],
+         WHERE (NOT $1 OR baseline.name IS NOT NULL) AND baseline.contents IS DISTINCT FROM s.contents LIMIT 1",
+            &[&allow_new_tables],
         )
         .await?
     {

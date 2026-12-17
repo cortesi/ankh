@@ -89,10 +89,9 @@ async fn invoke(args: &str, replies: Vec<Value>) -> (Result<()>, Vec<Call>) {
     let cli = parse(&format!("{args} --quiet --format json")).unwrap();
     let runtime = cli.global.into_runtime(ProductInfo::new("vadmin", "test"));
     let client = AdminClient::new(url)
+        .unwrap()
         .with_token("secret")
-        .with_trace_id("trace")
-        .for_updates()
-        .unwrap();
+        .with_trace_id("trace");
     let CommonCommand::Updates { command } = cli.command else {
         panic!()
     };
@@ -497,4 +496,41 @@ fn check_complete_selection() {
     assert!(check_selection(&report, Some(Uuid::nil())).is_err());
     report["count"] = json!(2);
     assert!(check_selection(&report, None).is_err());
+}
+
+/// A long reviewed audience uses one authorization and a single pinned
+/// revision.
+#[tokio::test]
+async fn large_batch_confirms_once() {
+    let mut replies = vec![doctor(), confirmed()];
+    for i in 0..500 {
+        replies.push(json!({"submitted":true,"pending":i<499,"wait_ms":0,"recipient_id":Uuid::new_v4(),"outcome":"accepted"}));
+    }
+    replies.push(json!({"counts":{"accepted":500}}));
+    let (result, calls) = invoke(&format!("send {ID} --confirm key --review hash"), replies).await;
+    result.unwrap();
+    assert_eq!(
+        calls.iter().filter(|c| c.1.ends_with("/confirm")).count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.1.ends_with("/step") && c.2["revision"] == 9)
+            .count(),
+        500
+    );
+}
+
+/// A provider refusal stops the batch for inspection.
+#[tokio::test]
+async fn failed_submission_stops_before_next_recipient() {
+    let (result,calls)=invoke(&format!("send {ID} --confirm key --review hash"),vec![
+        doctor(),confirmed(),
+        json!({"submitted":true,"pending":true,"wait_ms":0,"recipient_id":ID,"outcome":"temporary"}),
+        json!({"counts":{"failed":1,"pending":1}})
+    ]).await;
+    assert!(matches!(result, Err(Error::Incomplete(_))));
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3].0, Method::GET);
 }

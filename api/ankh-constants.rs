@@ -3,7 +3,7 @@
 // Package: ankh-constants
 // Publish: crates.io
 // Workspace dependencies: none
-// Workspace dependents: ankh-cli (dev), ankh-db, ankh-testdata, ankh-web
+// Workspace dependents: ankh-cli (dev), ankh-core, ankh-db, ankh-testdata, ankh-web
 
 //! Shared identity, session, device, mail, and admin constants.
 
@@ -46,7 +46,7 @@ pub const DEVICE_SESSION_TTL: Duration = _;
 pub const EMAIL_VERIFICATION_TTL: Duration = _;
 
 /// Minimum accepted password length.
-pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_PASSWORD_LEN: usize = 15;
 
 /// Maximum character length of an organization display name.
 pub const ORG_DISPLAY_NAME_MAX_LEN: usize = 100;

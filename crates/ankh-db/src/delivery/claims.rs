@@ -4,6 +4,7 @@ use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
 
 use super::{Error, Review, Settings, active_release, check_draft, control, enabled, review};
+use crate::jobs;
 
 /// One operator request or one step of an authorized send loop.
 #[derive(Clone, Copy)]
@@ -203,6 +204,14 @@ pub async fn claim(
         }
         (recipient, address, prior + 1)
     };
+    // Charge the operator once per batch or direct test. A paced step does
+    // not consume any provider quota. Recovery uses an independent reserve.
+    if (test.is_some() && !jobs::budget(&tx, &format!("batch/{actor}"), 60).await?)
+        || !jobs::budget(&tx, "topics", 10_000).await?
+        || !jobs::budget(&tx, &format!("topic/{}", crate::hash_secret(&address)), 20).await?
+    {
+        return Err(Error::Budget);
+    }
     let attempt = reserve(&tx, actor, recipient, number, digest, settings).await?;
     tx.commit().await?;
     Ok(Claim::Send(Mail {

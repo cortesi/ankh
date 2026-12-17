@@ -1,3 +1,4 @@
+import { isVerified } from "@ankh/auth-react";
 import {
   canManageOrg,
   DeviceSessionsPanel,
@@ -20,7 +21,7 @@ export function Dashboard() {
 
   return (
     <div className="demo-dashboard">
-      {user && !user.email_verified ? <VerificationBanner notify={notify} /> : null}
+      {user && !isVerified(user) ? <VerificationBanner notify={notify} /> : null}
 
       <Card>
         <CardHeader>
@@ -34,7 +35,7 @@ export function Dashboard() {
             <dt>Email</dt>
             <dd>{user?.email}</dd>
             <dt>Verified</dt>
-            <dd>{user?.email_verified ? "yes" : "no"}</dd>
+            <dd>{isVerified(user) ? "yes" : "no"}</dd>
           </dl>
         </CardContent>
       </Card>

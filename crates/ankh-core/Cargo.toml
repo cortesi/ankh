@@ -1,0 +1,26 @@
+[package]
+name = "ankh-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+ankh-constants = { version = "0.0.1", path = "../ankh-constants" }
+ankh-db = { version = "0.0.1", path = "../ankh-db" }
+ankh-types = { version = "0.0.1", path = "../ankh-types" }
+async-trait = "0.1.92"
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+tokio-postgres = "0.7.18"
+uuid.workspace = true
+
+[dev-dependencies]
+ankh-testdata = { path = "../ankh-testdata" }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

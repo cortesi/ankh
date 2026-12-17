@@ -2,24 +2,33 @@
 
 //! Shared command-line administration plumbing for Ankh consumers.
 
+#[cfg(feature = "reports")]
+pub mod reports;
+
+mod auth;
 mod cli;
 mod client;
 mod config;
 mod error;
+mod jobs;
 mod output;
+mod release;
 mod updates;
+pub use ankh_types::admin::ListUsersParams;
+pub use auth::{get_client, login};
 pub use cli::{
     AuthCommand, CommonCommand, CommonRuntime, DeviceSessionsCommand, GlobalArgs, ListArgs,
     OrgInvitesCommand, OrgMembersCommand, OrgsCommand, ProductInfo, SessionsCommand,
-    SettingsCommand, SysadminsCommand, UsersCommand, WaitlistCommand, get_client, run_common,
+    SettingsCommand, SysadminsCommand, UsersCommand, WaitlistCommand, run_common, user_target,
 };
 pub use client::{
     AdminClient, ListDeviceSessionsParams, ListOrgsParams, ListSessionsParams, ListSysadminsParams,
-    ListUsersParams,
 };
-pub use config::{Config, Profile};
+pub use config::{Config, Profile, TokenFile};
 pub use error::{Error, Result};
+pub use jobs::JobsCommand;
 pub use output::{Format, Render, info, print_cursor};
+pub use release::ReleaseArgs;
 pub use updates::{ModeCommand, TopicCommand, UpdatesCommand};
 
 #[cfg(test)]

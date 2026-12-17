@@ -28,6 +28,29 @@ export type UserId = string;
 
 export type DevicePlatform = string;
 
+export type PublicCapabilities = {
+  /**
+   * Members can manage organizations.
+   */
+  organizations: boolean;
+  /**
+   * Recipients can redeem an existing organization invitation.
+   */
+  org_invites: boolean;
+  /**
+   * Question for new waitlist registrations.
+   */
+  signup_question: SignupQuestion | null;
+  /**
+   * Signed-in devices can submit reports.
+   */
+  reports: boolean;
+  /**
+   * Disclosure to show before account closure, if available.
+   */
+  closure_retention: string | null;
+};
+
 export type EmailMembership = { "state": "never" } | {
   "state": "active";
   /**
@@ -97,6 +120,10 @@ export type UpdateEmailTopicRequest = {
 
 export type UserInfo = {
   /**
+   * Stable ID of the displayed account.
+   */
+  id: string;
+  /**
    * User's unique username.
    */
   username: string;
@@ -105,13 +132,9 @@ export type UserInfo = {
    */
   email: string;
   /**
-   * Whether the email has been verified.
+   * Current verification, waitlist and suspension state.
    */
-  email_verified: boolean;
-  /**
-   * Whether the account is currently waitlisted.
-   */
-  waitlisted: boolean;
+  state: AccountStateKind;
 };
 
 export type AuthMeResponse = {
@@ -142,6 +165,14 @@ export type SignupRequest = {
    * Optional organization invite token.
    */
   org_invite_token: string | null;
+  /**
+   * Key of the waitlist question shown on the form.
+   */
+  question_key: string | null;
+  /**
+   * Answer to the waitlist question.
+   */
+  answer: string | null;
 };
 
 export type LoginRequest = {
@@ -155,11 +186,26 @@ export type LoginRequest = {
   password: string;
 };
 
+export type VerificationStatus = {
+  /**
+   * Latest delivery state, or verified once the link has been redeemed.
+   */
+  state: string;
+  /**
+   * Whole seconds until a new request is allowed.
+   */
+  resend_after_seconds: number;
+};
+
 export type WaitlistStatusResponse = {
   /**
    * Whether waitlist mode is currently enabled.
    */
   waitlist_enabled: boolean;
+  /**
+   * Current question when waitlisting applies.
+   */
+  question: SignupQuestion | null;
 };
 
 export type VerificationRequest = {
@@ -167,6 +213,28 @@ export type VerificationRequest = {
    * Raw verification token.
    */
   token: string;
+};
+
+export type VerifyEmailRequest = {
+  /**
+   * Single-use verification token.
+   */
+  token: string;
+  /**
+   * Opaque action ID from the tab that requested verification.
+   */
+  request?: string | null;
+};
+
+export type VerifyEmailResponse = {
+  /**
+   * True when the current browser session belongs to the verified account.
+   */
+  matched_session: boolean;
+  /**
+   * Local confirmation page in the initiating browser, if still available.
+   */
+  next_step: string | null;
 };
 
 export type ForgotPasswordRequest = {
@@ -303,6 +371,88 @@ export type OrgInviteDetails = {
   invite_email: string;
 };
 
+export type WebSessionInfo = {
+  /**
+   * Public session ID, independent of the cookie.
+   */
+  id: SessionId;
+  /**
+   * When the session started.
+   */
+  created_at: string;
+  /**
+   * When the server last recorded use of the session.
+   */
+  last_used_at: string;
+  /**
+   * When the session expires.
+   */
+  expires_at: string;
+  /**
+   * Whether this session made the request.
+   */
+  current: boolean;
+};
+
+export type WebSessionsResponse = {
+  /**
+   * Most recently created sessions first.
+   */
+  sessions: Array<WebSessionInfo>;
+  /**
+   * Cursor for the next page, if any.
+   */
+  next_cursor: string | null;
+};
+
+export type ReauthenticateRequest = {
+  /**
+   * Current password.
+   */
+  password: string;
+};
+
+export type ChangePasswordRequest = {
+  /**
+   * New password.
+   */
+  new_password: string;
+};
+
+export type ChangeEmailRequest = {
+  /**
+   * Address that must receive the confirmation link.
+   */
+  email: string;
+};
+
+export type ClosurePreview = {
+  /**
+   * Names of organizations that block closure.
+   */
+  owned_organizations: Array<string>;
+  /**
+   * Number of organization memberships.
+   */
+  memberships: number;
+  /**
+   * Number of browser sessions.
+   */
+  web_sessions: number;
+  /**
+   * Number of device sessions.
+   */
+  device_sessions: number;
+  /**
+   * Product-specific record counts.
+   */
+  product: Record<string, number>;
+  /**
+   * Product policy for records kept after closure.
+   */
+  retention: string;
+};
+
 export type DeviceSessionInfo = {
   /**
    * Session ID.
@@ -334,19 +484,79 @@ export type DeviceSessionInfo = {
   expires_at: string;
 };
 
-export type CreateDeviceSessionResponse = {
+export type DeviceAuthorizationDetails = {
   /**
-   * Raw bearer token returned once.
-   */
-  token: string;
-  /**
-   * Device label associated with the session.
+   * Display name supplied by the application.
    */
   device_name: string;
   /**
-   * When the token expires.
+   * Platform supplied by the application.
    */
-  expires_at: string;
+  platform: DevicePlatform;
+  /**
+   * Current browser account, if signed in.
+   */
+  account: UserInfo | null;
+  /**
+   * Whether the account has exhausted its device slots.
+   */
+  at_limit: boolean;
+  /**
+   * Proof bound to this request and the current eligible web session.
+   */
+  confirmation: string | null;
+};
+
+export type DeviceConfirmationRequest = {
+  /**
+   * Opaque reference to the pending action.
+   */
+  request: string;
+  /**
+   * Proof from the most recent display of the request.
+   */
+  confirmation: string;
+};
+
+export type PendingInvitation = {
+  /**
+   * Opaque reference to the pending action.
+   */
+  request: string;
+};
+
+export type SignupAnswer = {
+  /**
+   * Key of the displayed question.
+   */
+  question_key: string;
+  /**
+   * Empty to clear an optional answer.
+   */
+  answer: string;
+};
+
+export type SignupQuestion = {
+  /**
+   * Stable identifier.
+   */
+  key: string;
+  /**
+   * Question text.
+   */
+  prompt: string;
+  /**
+   * Optional explanation.
+   */
+  help: string | null;
+  /**
+   * Maximum number of Unicode code points.
+   */
+  limit: number;
+  /**
+   * Whether the form requires a nonempty answer.
+   */
+  required: boolean;
 };
 
 export type DeviceAuthorizationRequest = {
@@ -374,17 +584,9 @@ export type DeviceAuthorizationRequest = {
 
 export type DeviceAuthorizationResponse = {
   /**
-   * Raw one-time authorization code.
-   */
-  code: string;
-  /**
    * Loopback callback URL.
    */
   callback_url: string;
-  /**
-   * When the grant expires.
-   */
-  expires_at: string;
 };
 
 export type DeviceTokenRequest = {
@@ -399,6 +601,14 @@ export type DeviceTokenRequest = {
 };
 
 export type DeviceTokenResponse = {
+  /**
+   * Identifier of the issued device session.
+   */
+  session_id: string;
+  /**
+   * Account authenticated by the exchange.
+   */
+  account: UserInfo;
   /**
    * Raw bearer token returned once.
    */
@@ -528,6 +738,10 @@ export type UserSummary = {
    * `state` is `suspended`.
    */
   suspended_at: string | null;
+  /**
+   * Current answer to the configured signup question, for the operator only.
+   */
+  signup_answer: string | null;
 };
 
 export type ListUsersResponse = {
@@ -583,13 +797,13 @@ export type UserDetail = {
 
 export type ReleaseUserRequest = {
   /**
-   * User ID to release.
+   * UUID resolved by the operator during preview.
    */
-  id: string | null;
+  id: string;
   /**
-   * User email to release.
+   * State observed before confirmation.
    */
-  email: string | null;
+  expected_state: AccountStateKind;
 };
 
 export type ReleaseUserResponse = {
@@ -597,6 +811,18 @@ export type ReleaseUserResponse = {
    * User email address.
    */
   email: string;
+  /**
+   * Resolved account UUID.
+   */
+  id: string;
+  /**
+   * Resulting account state.
+   */
+  state: AccountStateKind;
+  /**
+   * Queued notice, if any.
+   */
+  notice_id: string | null;
 };
 
 export type InviteUserRequest = {
@@ -775,10 +1001,6 @@ export type OrgDetail = {
    */
   namespace_status: string;
   /**
-   * Namespace generation.
-   */
-  namespace_gen: bigint;
-  /**
    * When the org was created.
    */
   created_at: string;
@@ -915,10 +1137,6 @@ export type CreateOrgInviteResponse = {
    * Invited email.
    */
   email: string;
-  /**
-   * Raw token returned only on creation.
-   */
-  token: string;
 };
 
 export type SettingsResponse = {
@@ -944,8 +1162,4 @@ export type NamespaceStatusResponse = {
    * Namespace status.
    */
   status: string;
-  /**
-   * Namespace generation after the mutation.
-   */
-  gen: bigint;
 };

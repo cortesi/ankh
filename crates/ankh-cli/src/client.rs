@@ -1,20 +1,33 @@
 //! HTTP client for the admin API.
 
-use ankh_types::admin::{
-    AccountStateResponse, AddMemberRequest, AdminLoginRequest as LoginRequest,
-    CreateDeviceSessionRequest, CreateDeviceSessionResponse, CreateOrgInviteRequest,
-    CreateOrgInviteResponse, CreateOrgRequest, CreateUserRequest, InviteUserRequest,
-    InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse, ListOrgInvitesResponse,
-    ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse, ListUsersResponse,
-    LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse, SetRoleRequest,
-    SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail, UserTargetRequest,
-    WaitlistSettingsRequest, WhoamiResponse,
+use std::{
+    io::{self, IsTerminal},
+    net::IpAddr,
+    time::Duration,
 };
-use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect, retry};
+
+use ankh_types::{
+    AdminCapabilities,
+    admin::{
+        AccountStateResponse, AddMemberRequest, AdminLoginRequest as LoginRequest,
+        CreateDeviceSessionRequest, CreateDeviceSessionResponse, CreateOrgInviteRequest,
+        CreateOrgInviteResponse, CreateOrgRequest, CreateUserRequest, InviteUserRequest,
+        InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse,
+        ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse,
+        ListUsersParams, ListUsersResponse, LoginResponse, OrgDetail, ReleaseUserRequest,
+        ReleaseUserResponse, SetRoleRequest, SettingsResponse, TransferOwnershipRequest,
+        UpdateOrgRequest, UserDetail, UserInspection, UserTargetRequest, WaitlistSettingsRequest,
+        WhoamiResponse,
+    },
+};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url, redirect, retry};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::from_str as parse_json;
 
-use crate::error::{Error, Result};
+use crate::{
+    CommonRuntime,
+    error::{Error, Result},
+};
 
 /// API error response structure matching the admin API.
 #[derive(Debug, Deserialize)]
@@ -28,8 +41,6 @@ struct ApiErrorResponse {
 struct ApiErrorDetail {
     /// Error code.
     code: String,
-    /// Error message.
-    message: String,
 }
 
 /// Admin API client.
@@ -45,15 +56,80 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Create a new admin client.
-    pub fn new(base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
-        Self {
-            client: Client::new(),
-            base_url,
+    /// Validate the product origin and path before accepting credentials.
+    pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
+        let invalid = Error::InvalidInput(
+            "use an HTTPS base URL without credentials, query or fragment. HTTP is only for loopback",
+        );
+        let raw = base_url.as_ref();
+        let Ok(url) = Url::parse(raw) else {
+            return Err(invalid);
+        };
+        let host = url.host_str().unwrap_or("");
+        let local = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if host.is_empty()
+            || !(url.scheme() == "https" || (url.scheme() == "http" && local))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || raw.contains(['\\', '@'])
+            || raw.chars().any(char::is_whitespace)
+        {
+            return Err(invalid);
+        }
+        let client = Client::builder()
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        Ok(Self {
+            client,
+            base_url: url.as_str().trim_end_matches('/').to_owned(),
             token: None,
             trace_id: None,
+        })
+    }
+
+    /// Return the validated destination for diagnostics.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Attach the command's trace ID to subsequent requests.
+    pub(super) fn with_trace(mut self, runtime: &CommonRuntime) -> Self {
+        self.trace_id.clone_from(&runtime.trace_id);
+        self
+    }
+
+    /// Check a script's target before any request, including read-only checks.
+    pub(super) fn check_host(&self, expected: &str) -> Result<()> {
+        let url = Url::parse(&self.base_url).expect("validated destination");
+        if expected != url.authority() {
+            return Err(Error::InvalidInput(
+                "host confirmation does not match the destination",
+            ));
         }
+        Ok(())
+    }
+
+    /// Show the operation and destination even in quiet mode. A generic yes
+    /// cannot authorize a different host.
+    pub fn confirm(&self, runtime: &CommonRuntime, effect: &str) -> Result<()> {
+        eprintln!("{} — {}", self.base_url, effect.escape_debug());
+        let expected = match &runtime.expect_host {
+            Some(value) => value.clone(),
+            None if io::stdin().is_terminal() => {
+                inquire::Text::new("Confirm host and port:").prompt()?
+            }
+            None => return Err(Error::InvalidInput("supply --expect-host HOST[:PORT]")),
+        };
+        self.check_host(&expected)
     }
 
     /// Set the bearer token for authentication.
@@ -84,36 +160,15 @@ impl AdminClient {
         req
     }
 
-    /// Disable automatic replays before sending mail or changing preferences.
-    pub(super) fn for_updates(mut self) -> Result<Self> {
-        self.client = Client::builder()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .build()?;
-        Ok(self)
-    }
-
     /// Execute a request and parse the JSON response.
     pub async fn execute<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let response = req.send().await?;
-        // An update response can include account data or private message
-        // content.
-        let sensitive = response.url().path().contains("/admin/v1/updates/");
         let status = response.status();
         let body = response.text().await?;
-
-        if status.is_success() {
-            let parsed = parse_json::<T>(&body).map_err(|err| {
-                if sensitive {
-                    Error::InvalidResponse("invalid updates payload".into())
-                } else {
-                    Error::InvalidResponse(format!("{} (body: {})", err, truncate_body(&body)))
-                }
-            })?;
-            Ok(parsed)
-        } else {
-            Err(api_error(status, &body))
+        if !status.is_success() {
+            return Err(api_error(status, &body));
         }
+        parse_json::<T>(&body).map_err(|_| Error::InvalidResponse("invalid JSON payload".into()))
     }
 
     /// Execute a request that returns no content (204).
@@ -146,19 +201,28 @@ impl AdminClient {
         self.execute(req).await
     }
 
-    /// GET /admin/v1/users
+    /// Query capabilities for the authenticated operator.
+    pub async fn capabilities(&self) -> Result<AdminCapabilities> {
+        self.execute(self.request(Method::GET, "/admin/v1/capabilities"))
+            .await
+    }
+
+    /// POST private filters in the body.
     pub async fn list_users(&self, params: &ListUsersParams) -> Result<ListUsersResponse> {
-        let mut req = self.request(Method::GET, "/admin/v1/users");
-        if let Some(limit) = params.limit {
-            req = req.query(&[("limit", limit.to_string())]);
-        }
-        if let Some(cursor) = &params.cursor {
-            req = req.query(&[("cursor", cursor)]);
-        }
-        if let Some(email) = &params.email {
-            req = req.query(&[("email", email)]);
-        }
-        self.execute(req).await
+        self.execute(
+            self.request(Method::POST, "/admin/v1/users/list")
+                .json(params),
+        )
+        .await
+    }
+
+    /// Inspect one exact address or UUID.
+    pub async fn inspect_user(&self, target: &str) -> Result<UserInspection> {
+        self.execute(
+            self.request(Method::POST, "/admin/v1/users/inspect")
+                .json(&crate::user_target(target)),
+        )
+        .await
     }
 
     /// GET /admin/v1/users/:id
@@ -431,17 +495,6 @@ impl AdminClient {
 
 // Request parameter types.
 
-/// Parameters for listing users.
-#[derive(Debug, Default)]
-pub struct ListUsersParams {
-    /// Maximum number of users to return.
-    pub limit: Option<i64>,
-    /// Pagination cursor.
-    pub cursor: Option<String>,
-    /// Email filter.
-    pub email: Option<String>,
-}
-
 /// Parameters for listing sessions.
 #[derive(Debug, Default)]
 pub struct ListSessionsParams {
@@ -477,37 +530,51 @@ pub struct ListSysadminsParams {
     pub cursor: Option<String>,
 }
 
-/// Build an [`Error::Api`] from a failed response, extracting the structured
-/// error code and message when the body parses and falling back to the status
-/// otherwise.
-fn api_error(status: StatusCode, body: &str) -> Error {
-    let (code, message) = parse_json::<ApiErrorResponse>(body)
-        .map(|e| (e.error.code, e.error.message))
-        .unwrap_or_else(|_| ("unknown".to_string(), format!("HTTP {status}")));
-
+/// Never print server text, which can contain credentials or private selectors.
+pub fn api_error(status: StatusCode, body: &str) -> Error {
+    let code = parse_json::<ApiErrorResponse>(body)
+        .ok()
+        .map(|r| r.error.code)
+        .filter(|code| {
+            matches!(
+                code.as_str(),
+                "unauthorized"
+                    | "forbidden"
+                    | "not_found"
+                    | "bad_request"
+                    | "conflict"
+                    | "invalid_input"
+                    | "disabled"
+                    | "rate_limited"
+                    | "uncertain"
+                    | "rejected"
+                    | "revision_conflict"
+                    | "not_new"
+                    | "already_archived"
+                    | "not_archived"
+                    | "internal_error"
+            )
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let message = match status {
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "HTTP 503. Service unavailable or under maintenance. Check status before retrying."
+                .into()
+        }
+        StatusCode::UNAUTHORIZED => "HTTP 401. Check authorization with auth login.".into(),
+        StatusCode::CONFLICT => format!(
+            "HTTP 409 ({code}). Inspect the current state and refresh the preview before trying again."
+        ),
+        StatusCode::TOO_MANY_REQUESTS => {
+            "HTTP 429. Rate limited. Check the next attempt time.".into()
+        }
+        _ => format!("HTTP {status} ({code})"),
+    };
     Error::Api {
         status: status.as_u16(),
         code,
         message,
     }
-}
-
-/// Truncate a response body for error reporting.
-fn truncate_body(body: &str) -> String {
-    const LIMIT: usize = 200;
-    if body.len() <= LIMIT {
-        return body.to_string();
-    }
-
-    // Back off to the nearest char boundary so slicing never splits a
-    // multi-byte character (error bodies are arbitrary bytes-as-text).
-    let end = (0..=LIMIT)
-        .rev()
-        .find(|&i| body.is_char_boundary(i))
-        .unwrap_or(0);
-    let mut result = body[..end].to_string();
-    result.push_str("...");
-    result
 }
 
 /// Parameters for listing organizations.
@@ -525,31 +592,27 @@ mod tests {
 
     use reqwest::Method;
 
-    use super::{AdminClient, truncate_body};
+    use super::AdminClient;
 
-    /// Short bodies are returned unchanged.
     #[test]
-    fn keeps_short_body() {
-        assert_eq!(truncate_body("hello"), "hello");
-    }
-
-    /// Long ASCII bodies are truncated with an ellipsis.
-    #[test]
-    fn truncates_long_ascii() {
-        let body = "a".repeat(250);
-        let out = truncate_body(&body);
-        assert_eq!(out, format!("{}...", "a".repeat(200)));
-    }
-
-    /// Truncation never panics when a multi-byte char straddles the limit.
-    #[test]
-    fn truncates_on_char_boundary() {
-        // Each '€' is three bytes; 100 of them is 300 bytes, so the 200-byte
-        // limit lands mid-character. The naive byte slice would panic here.
-        let body = "€".repeat(100);
-        let out = truncate_body(&body);
-        assert!(out.ends_with("..."));
-        assert!(out.len() <= 203);
+    fn rejects_insecure_and_ambiguous_destinations() {
+        for url in [
+            "http://192.0.2.1",
+            "https://a:b@test",
+            "https://test?a",
+            "https://test/#a",
+            "file:///test",
+        ] {
+            assert!(AdminClient::new(url).is_err());
+        }
+        for url in [
+            "https://example.test/product",
+            "http://[::1]:8080",
+            "http://localhost",
+            "http://127.0.0.1",
+        ] {
+            assert!(AdminClient::new(url).is_ok());
+        }
     }
 
     /// Trailing slashes on `base_url` are stripped so request URLs never
@@ -561,7 +624,7 @@ mod tests {
             "https://api.example.com/",
             "https://api.example.com///",
         ] {
-            let client = AdminClient::new(base);
+            let client = AdminClient::new(base).unwrap();
             let req = client
                 .request(Method::GET, "/admin/v1/users")
                 .build()

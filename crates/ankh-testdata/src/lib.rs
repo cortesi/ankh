@@ -2,6 +2,9 @@
 
 //! Deterministic identity fixtures and shared test harness helpers.
 
+#[cfg(feature = "reports")]
+pub mod reports;
+
 use std::{io, path::Path, time::Duration};
 
 use ankh_constants::{DEFAULT_SESSION_TTL, ORG_INVITE_TTL};
@@ -98,7 +101,7 @@ pub const SESSION_TTL: Duration = DEFAULT_SESSION_TTL;
 /// Primary sysadmin fixture.
 pub const ADMIN: SysadminFixture = SysadminFixture {
     email: "admin@example.com",
-    password: "password123",
+    password: "seed-only-admin-pass",
 };
 
 /// Default organization fixture.
@@ -426,7 +429,7 @@ mod tests {
                 let status = db.set_namespace_suspended(org.namespace_id, true).await?;
                 assert_eq!(status.name, DEFAULT_ORG.name);
                 assert!(status.suspended);
-                assert!(status.r#gen > 0);
+                assert_eq!(status.id, org.namespace_id);
 
                 let (sysadmin_token, sysadmin) = db
                     .sysadmin_login(ADMIN.email, ADMIN.password, DEFAULT_SYSADMIN_TOKEN_TTL)

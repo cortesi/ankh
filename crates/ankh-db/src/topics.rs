@@ -89,27 +89,27 @@ fn preference(row: &Row) -> EmailTopicPreference {
 /// this single snapshot.
 pub async fn preferences(
     db: &AnkhDb,
-    email: &str,
+    user_id: UserId,
     keys: &[String],
 ) -> Result<EmailTopicsResponse, TopicError> {
     let rows = db
         .client()
         .query(
-            "SELECT u.id, u.verified_at IS NOT NULL, t.key, s.id AS period_id,
+            "SELECT u.id, u.verified_at IS NOT NULL, u.email, t.key, s.id AS period_id,
                 s.ended_at IS NOT NULL AS ended, s.address <> u.email AS mismatch
          FROM users u
          LEFT JOIN email_topics t ON t.key=ANY($2) AND t.key <> 'users' AND t.retired_at IS NULL
          LEFT JOIN LATERAL (
              SELECT id,address,ended_at FROM email_subscriptions
              WHERE user_id=u.id AND topic=t.key ORDER BY started_at DESC LIMIT 1
-         ) s ON true WHERE u.email=$1 ORDER BY t.key",
-            &[&email, &keys],
+         ) s ON true WHERE u.id=$1 AND u.suspended_at IS NULL ORDER BY t.key",
+            &[&user_id.0, &keys],
         )
         .await?;
     let account = rows.first().ok_or(TopicError::Missing)?;
     Ok(EmailTopicsResponse {
         user_id: UserId(account.get(0)),
-        email: email.to_owned(),
+        email: account.get("email"),
         verified: account.get(1),
         topics: rows
             .iter()
@@ -168,6 +168,8 @@ enum End {
     Admin(Uuid),
     /// A recipient used the unsubscribe token.
     Link,
+    /// The subscriber confirmed a replacement contact address.
+    EmailChange,
 }
 
 /// Update only the observed subscription. The user lock prevents another change
@@ -177,6 +179,7 @@ async fn leave(tx: &Transaction<'_>, id: Uuid, end: End) -> Result<(), TopicErro
         End::User => ("user", None),
         End::Admin(id) => ("admin", Some(id)),
         End::Link => ("link", None),
+        End::EmailChange => ("email_change", None),
     };
     let affected = tx
         .execute(
@@ -198,28 +201,52 @@ async fn leave(tx: &Transaction<'_>, id: Uuid, end: End) -> Result<(), TopicErro
     Ok(())
 }
 
+/// Lock optional topics before locking the user. This includes topics with
+/// a first enrollment in progress, which has no committed period to inspect.
+pub async fn lock_subscriptions_in(tx: &Transaction<'_>, _user_id: UserId) -> crate::Result<()> {
+    tx.query(
+        "SELECT key FROM email_topics WHERE key <> 'users' ORDER BY key FOR SHARE",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Recheck all periods under the user lock. Never redirect a subscription.
+pub async fn end_subscriptions_in(tx: &Transaction<'_>, user_id: UserId) -> crate::Result<()> {
+    let periods=tx.query("SELECT id FROM email_subscriptions WHERE user_id=$1 AND ended_at IS NULL ORDER BY topic FOR UPDATE",&[&user_id.0]).await?;
+    for row in periods {
+        leave(tx, row.get(0), End::EmailChange)
+            .await
+            .map_err(|err| match err {
+                TopicError::Database(e) => crate::Error::Postgres(e),
+                _ => crate::Error::PermissionDenied("subscription changed".to_owned()),
+            })?;
+    }
+    Ok(())
+}
+
 /// Select the owner from the session. Check the displayed account and period
 /// under lock.
 pub async fn save(
     db: &mut AnkhDb,
-    email: &str,
+    user_id: UserId,
     key: &str,
     input: &UpdateEmailTopicRequest,
 ) -> Result<EmailTopicPreference, TopicError> {
     let tx = db.client_mut().transaction().await?;
     lock_topic(&tx, key, false).await?;
-    let row = tx
-        .query_opt(
-            "SELECT id,verified_at IS NOT NULL FROM users WHERE email=$1 FOR NO KEY UPDATE",
-            &[&email],
+    let user = owner(&tx, user_id.0).await?;
+    if tx
+        .query_one(
+            "SELECT suspended_at IS NOT NULL FROM users WHERE id=$1",
+            &[&user.id],
         )
         .await?
-        .ok_or(TopicError::Missing)?;
-    let user = Owner {
-        id: row.get(0),
-        address: email.to_owned(),
-        verified: row.get(1),
-    };
+        .get(0)
+    {
+        return Err(TopicError::Missing);
+    }
     if input.user_id.0 != user.id || input.email != user.address {
         return Err(TopicError::Conflict);
     }

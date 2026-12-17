@@ -30,6 +30,7 @@ mod tests {
         Request::builder()
             .method(method)
             .uri(uri)
+            .header(header::ORIGIN, "http://127.0.0.1:8080")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
             .expect("build request")
@@ -47,6 +48,7 @@ mod tests {
                 mail_path.clone(),
                 ankh_web::UpdatesConfig::from_env(),
             )
+            .await
             .expect("build demo app");
 
             // Public login as the seeded verified user succeeds and sets a
@@ -89,6 +91,7 @@ mod tests {
                 .expect("forgot-password response");
             assert_eq!(forgot.status(), StatusCode::OK);
 
+            assert!(state.run_mail_once().await?);
             let mail = read_all_dev_mail(&mail_path).expect("read dev mail");
             assert!(
                 mail.iter().any(|email| email.to == ALICE.email),
@@ -239,17 +242,21 @@ mod tests {
         path.to_owned()
     }
 
-    async fn check_resets(app: &Router, mail: &Path) {
+    async fn check_resets(app: &Router, mail: &Path, state: &ankh_web::AnkhWebState) {
         for email in [ALICE.email, BOB.email] {
-            let request = json_request(
+            let mut request = json_request(
                 Method::POST,
                 "/api/v1/auth/forgot-password",
                 &json!({"email":email}).to_string(),
             );
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, ORIGIN.parse().unwrap());
             assert_eq!(
                 app.clone().oneshot(request).await.unwrap().status(),
                 StatusCode::OK
             );
+            assert!(state.run_mail_once().await.unwrap());
         }
         let captured = read_all_dev_mail(mail).unwrap();
         assert_eq!(captured.len(), 3);
@@ -301,7 +308,7 @@ mod tests {
             updates.max_attempts = 3;
             updates.min_interval_ms = 1;
             let (app, state) =
-                build_app(fresh.pool().clone(), ORIGIN, mail.clone(), updates).unwrap();
+                build_app(fresh.pool().clone(), ORIGIN, mail.clone(), updates).await.unwrap();
             for (user_id,topic) in [(bob,"app-updates"),(alice,"demo-news"),(bob,"demo-news")] {
                     admin(
                         &app,
@@ -323,7 +330,7 @@ mod tests {
             );
             assert_eq!(choices(&app, BOB_SESSION_TOKEN).await, [false, true]);
             assert_eq!(choices(&app, ALICE_SESSION_TOKEN).await, [false, true]);
-            check_resets(&app, &mail).await;
+            check_resets(&app, &mail,&state).await;
             state.drain_updates().await;
             Ok(())
         })

@@ -13,6 +13,10 @@ use std::{
 
 use crate::command::{XtaskResult, require_bins, run_status};
 
+/// Remove the migration ledger, product tables, views and triggers together.
+/// Only the disposable databases registered by the workspace may use this.
+pub const RESET_DEV_SCHEMA: &str = "DROP SCHEMA public CASCADE; CREATE SCHEMA public";
+
 /// Prefix applied to Postgres `cluster_name` values for workspace-managed
 /// clusters.
 const MANAGED_CLUSTER_PREFIX: &str = "ankh-xtask-";
@@ -402,6 +406,11 @@ where
     Bootstrap: Fn(u16, &str) -> XtaskResult,
     Seed: Fn(u16, &str) -> XtaskResult,
 {
+    if !config.bootstrap_databases.contains(&database) {
+        return Err(
+            format!("refusing to reset unregistered development database {database}").into(),
+        );
+    }
     require_bins(&["psql"])?;
     let port = config.port.to_string();
     run_status(
@@ -1002,8 +1011,8 @@ mod tests {
 
     use super::{
         DbRequest, PostgresConfig, PostgresPaths, PostgresStatus, RunningPostgres, SeedMode,
-        ensure_db, expected_cluster_name, is_compatible_postgres, parse_probe_output,
-        postgres_status, resolve_port_from_value, run_db, stop_if_running,
+        XtaskResult, ensure_db, expected_cluster_name, is_compatible_postgres, parse_probe_output,
+        postgres_status, resolve_port_from_value, run_db, run_reset_db, stop_if_running,
     };
 
     /// Guard that ensures a temporary Postgres instance is stopped on drop.
@@ -1068,6 +1077,8 @@ mod tests {
         let config = PostgresConfig::local(55432, paths, &databases, "app-dev", "DROP TABLE x");
         assert_eq!(config.host, "localhost");
         assert_eq!(config.maintenance_database, "postgres");
+        let never = |_, _: &str| -> XtaskResult { panic!("unexpected reset") };
+        assert!(run_reset_db(&config, "unrelated", &never, &never).is_err());
         assert_eq!(config.bootstrap_databases, &databases);
     }
 

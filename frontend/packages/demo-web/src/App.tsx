@@ -1,5 +1,7 @@
 import {
   AcceptOrgInvitePage,
+  AuthorizeDevicePage,
+  ConfirmEmailChangePage,
   ForgotPasswordPage,
   LoginPage,
   Protected,
@@ -27,6 +29,22 @@ export function App() {
   return (
     <Layout>
       <Routes>
+        <Route
+          element={
+            <CenteredPage>
+              <AuthorizeDevicePage settingsPath="/dashboard" />
+            </CenteredPage>
+          }
+          path="/authorize-device"
+        />
+        <Route
+          element={
+            <CenteredPage>
+              <ConfirmEmailChangePage />
+            </CenteredPage>
+          }
+          path="/confirm-email-change"
+        />
         <Route element={<Home />} path="/" />
         <Route element={<CenteredPage>{<LoginPage />}</CenteredPage>} path="/login" />
         <Route element={<CenteredPage>{<SignupPage />}</CenteredPage>} path="/signup" />

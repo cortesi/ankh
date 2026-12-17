@@ -1,4 +1,4 @@
-//! Account state names and the device password login payloads.
+//! Account state names and device refusals.
 //!
 //! The admin user payloads report account state names, so the TypeScript
 //! declaration set includes [`AccountStateKind`]. The other payloads serve
@@ -7,8 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-
-use crate::DevicePlatform;
 
 /// Stable name of an account state.
 ///
@@ -90,37 +88,6 @@ pub struct AccountRefusal {
     pub state: InactiveState,
     /// Human-readable explanation.
     pub message: String,
-}
-
-/// Request body for the device password login.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceLoginRequest {
-    /// Account email address.
-    pub email: String,
-    /// Account password.
-    pub password: String,
-    /// Human-readable device name.
-    pub device_name: String,
-    /// Platform of the device.
-    pub platform: DevicePlatform,
-}
-
-/// Account summary in a device login response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceLoginAccount {
-    /// Account email address.
-    pub email: String,
-}
-
-/// Response body for a successful device password login.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceLoginResponse {
-    /// Raw device session bearer token, returned once.
-    pub token: String,
-    /// Device session ID.
-    pub session_id: String,
-    /// Signed-in account.
-    pub account: DeviceLoginAccount,
 }
 
 #[cfg(test)]

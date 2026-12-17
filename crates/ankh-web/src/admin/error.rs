@@ -1,32 +1,13 @@
 //! Shared admin API error envelope.
 
+use ankh_types::{ErrorDetail, ErrorEnvelope};
 use axum::{
     Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
 
 use crate::errors;
-
-/// Admin API error response body.
-#[derive(Debug, Serialize)]
-pub struct AdminErrorResponse {
-    /// Optional request ID for correlation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    /// Error details.
-    pub error: AdminErrorDetail,
-}
-
-/// Error details within an admin API error response.
-#[derive(Debug, Serialize)]
-pub struct AdminErrorDetail {
-    /// Machine-readable error code.
-    pub code: &'static str,
-    /// Human-readable error message.
-    pub message: String,
-}
 
 /// Admin API error type that can be converted into an HTTP response.
 #[derive(Debug)]
@@ -104,20 +85,24 @@ impl AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
+        let request_id = self
+            .request_id
+            .unwrap_or_else(|| crate::request_id().to_string());
         let message = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(
                 error = %self.message,
-                request_id = ?self.request_id,
+                %request_id,
                 "internal admin error"
             );
             errors::INTERNAL_ERROR.to_owned()
         } else {
             self.message
         };
-        let body = AdminErrorResponse {
-            request_id: self.request_id,
-            error: AdminErrorDetail {
-                code: self.code,
+        let body = ErrorEnvelope {
+            request_id,
+            refusal: None,
+            error: ErrorDetail {
+                code: self.code.to_owned(),
                 message,
             },
         };

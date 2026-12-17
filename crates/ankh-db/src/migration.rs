@@ -1,8 +1,10 @@
 //! Transactional upgrades for Ankh and its products.
 
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction};
 
-use crate::{ANKH_SCHEMA_VERSION, AnkhDb, Error, Result, schema_sql};
+#[cfg(feature = "reports")]
+use crate::reports;
+use crate::{ANKH_SCHEMA_VERSION, Error, Result, schema_sql};
 
 /// A reviewed topic in the product migration. The running service reads the
 /// catalog.
@@ -18,150 +20,481 @@ pub struct TopicSeed {
     pub default: bool,
 }
 
-/// Check all three versions before writing. On true install Pinpoint and the
-/// product schema. Always call [finish_identity] after applying grants.
-pub async fn migrate_identity(
-    tx: &Transaction<'_>,
-    pinpoint: i32,
-    product: i32,
-    topics: &[TopicSeed],
-) -> Result<bool> {
-    migrate(tx, Some((pinpoint, product)), topics).await
+/// SQL owned by a product. All steps run on the runner's transaction.
+#[derive(Clone, Copy)]
+pub struct ProductSchema {
+    /// Stable ledger key.
+    pub name: &'static str,
+    /// Version in the last release before the ledger.
+    pub baseline: i32,
+    /// Frozen DDL for an empty installation.
+    pub install: &'static str,
+    /// Capture comparisons and detach dependent objects.
+    pub prepare: &'static str,
+    /// Install new objects and check the converted data.
+    pub upgrade: &'static str,
+    /// Check product-specific invariants on every run.
+    pub verify: &'static str,
+    /// SQL grants. The runner replaces @runtime with a quoted role identifier.
+    pub grants: &'static str,
+    /// Predicate on the effective runtime privileges of the role in $1.
+    pub verify_runtime: &'static str,
 }
 
-/// Upgrade an Ankh-only installation. Call [finish_identity] before commit.
-pub async fn migrate_standalone(tx: &Transaction<'_>, topics: &[TopicSeed]) -> Result<()> {
-    migrate(tx, None, topics).await?;
-    Ok(())
+/// The exact module set expected by this binary.
+pub struct Migration<'a> {
+    /// Initial and retired mail topics.
+    topics: &'a [TopicSeed],
+    /// Product steps to apply alongside identity.
+    product: Option<ProductSchema>,
+    /// Runtime role to grant after verification.
+    role: Option<&'a str>,
+    /// Pause workers on initial conversion.
+    pause: bool,
+    /// Include the optional report module.
+    reports: bool,
 }
 
-/// Serialize the version check and all subsequent writes in this database.
-async fn migrate(
-    tx: &Transaction<'_>,
-    products: Option<(i32, i32)>,
-    topics: &[TopicSeed],
-) -> Result<bool> {
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock(hashtext('ankh schema')::bigint)",
-        &[],
-    )
-    .await?;
-    let fresh: bool = tx
-        .query_one(
-            "SELECT NOT EXISTS (SELECT FROM pg_tables WHERE schemaname = 'public')",
+/// Immutable statements in the order that the runner applies them.
+const IDENTITY: &str = concat!(
+    include_str!("../sql/identity_v5.sql"),
+    "\n",
+    include_str!("../sql/shared.sql"),
+    "\n",
+    include_str!("../sql/jobs.sql"),
+    "\n",
+    include_str!("../sql/actions.sql"),
+    "\n",
+    include_str!("../sql/list_indexes.sql"),
+);
+
+/// Remove policy columns only after products have verified their copies.
+const FINISH: &str = "ALTER TABLE namespaces DROP COLUMN tier, DROP COLUMN gen,
+    DROP COLUMN limits_override; DROP TABLE ankh_schema_version;";
+
+/// The version and digest identify a migration even when no data needed
+/// conversion.
+#[derive(Debug, PartialEq, Eq)]
+struct Step {
+    /// Component that owns this migration.
+    component: &'static str,
+    /// Version after applying the step.
+    version: i32,
+    /// Digest of the immutable inputs.
+    checksum: String,
+}
+
+impl Step {
+    /// Frame each statement to prevent ambiguous concatenations.
+    fn new(component: &'static str, version: i32, statements: &[&str]) -> Self {
+        // SQL cannot contain a NUL byte.
+        Self {
+            component,
+            version,
+            checksum: crate::hash_secret(&statements.join("\0")),
+        }
+    }
+}
+
+impl<'a> Migration<'a> {
+    /// Select only identity and the initial catalog.
+    #[must_use]
+    pub fn standalone(topics: &'a [TopicSeed]) -> Self {
+        Self {
+            topics,
+            product: None,
+            role: None,
+            pause: false,
+            reports: false,
+        }
+    }
+
+    /// Include the product component.
+    #[must_use]
+    pub fn product(mut self, product: ProductSchema) -> Self {
+        self.product = Some(product);
+        self
+    }
+
+    /// Install optional report storage.
+    #[cfg(feature = "reports")]
+    #[must_use]
+    pub fn with_reports(mut self) -> Self {
+        self.reports = true;
+        self
+    }
+
+    /// Apply the runtime grants and optionally pause on first installation or
+    /// upgrade.
+    #[must_use]
+    pub fn runtime(mut self, role: &'a str, pause: bool) -> Self {
+        self.role = Some(role);
+        self.pause = pause;
+        self
+    }
+
+    /// Use one lock from discovery through the final comparison.
+    pub async fn run(self, client: &mut Client) -> Result<()> {
+        self.run_with(client, async |_| Ok(())).await
+    }
+
+    /// Apply and verify all grants in the migration transaction.
+    async fn grant_runtime(&self, tx: &Transaction<'_>) -> Result<()> {
+        if let Some(role) = self.role {
+            grant_app_privileges(tx, role, self.reports).await?;
+            if let Some(p) = self.product {
+                tx.batch_execute(&p.grants.replace("@runtime", &quote_ident(role)))
+                    .await?;
+            }
+            self.verify_role(tx.client(), role).await?;
+        }
+        Ok(())
+    }
+
+    /// Seed product lookup data before taking the migration snapshots.
+    pub async fn run_with(
+        self,
+        client: &mut Client,
+        prepare: impl AsyncFnOnce(&Client) -> Result<()>,
+    ) -> Result<()> {
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext('ankh schema')::bigint)",
             &[],
         )
-        .await?
-        .get(0);
-    if fresh {
-        AnkhDb::apply_schema_to_client(tx.client()).await?;
-        if products.is_some() {
-            tx.execute("INSERT INTO ankh_settings (id, waitlist_enabled) VALUES (1, TRUE) ON CONFLICT (id) DO NOTHING", &[]).await?;
+        .await?;
+        tx.batch_execute("SET LOCAL search_path=public,pg_temp")
+            .await?;
+        let expected = self.steps();
+        let installed = exists(&tx, "schema_migrations").await?;
+        if installed {
+            let add_reports = self.check_ledger(tx.client(), &expected).await?;
+            if add_reports {
+                self.install_reports(&tx, false).await?;
+                record(&tx, &expected, "pinpoint").await?;
+            }
         } else {
-            AnkhDb::ensure_settings_row_on_client(tx.client()).await?;
-        }
-        seed_topics(tx.client(), topics).await?;
-        return Ok(true);
-    }
-    if let Some((pinpoint, product)) = products {
-        for (table, expected) in [
-            ("pinpoint_schema_version", pinpoint),
-            ("schema_version", product),
-        ] {
-            let installed: Option<i32> = tx
-                .query_one(&format!("SELECT max(version) FROM {table}"), &[])
-                .await?
-                .get(0);
-            if installed != Some(expected) {
-                return Err(Error::Migration(format!(
-                    "unexpected {table} version {installed:?}"
-                )));
+            self.convert(&tx, prepare).await?;
+            tx.batch_execute(include_str!("../sql/ledger.sql")).await?;
+            if self.pause {
+                tx.execute("UPDATE worker_control SET paused=true WHERE id=1", &[])
+                    .await?;
+            }
+            record(&tx, &expected, "ankh").await?;
+            if self.reports {
+                record(&tx, &expected, "pinpoint").await?;
+            }
+            if let Some(p) = self.product {
+                record(&tx, &expected, p.name).await?;
             }
         }
+        self.verify(tx.client()).await?;
+        self.grant_runtime(&tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
-    let version = installed_version(tx.client())
-        .await?
-        .ok_or(Error::SchemaVersionMissing)?;
-    if tx
-        .query_opt("SELECT id FROM ankh_settings WHERE id = 1 FOR UPDATE", &[])
-        .await?
-        .is_none()
-    {
-        return Err(Error::Migration("missing ankh_settings row".into()));
+
+    /// Require the exact modules, versions and checksums without installing
+    /// missing components. A database error is distinct from a stale schema.
+    pub async fn is_current(&self, client: &Client) -> Result<bool> {
+        match self.check_ledger(client, &self.steps()).await {
+            Ok(false) => {}
+            Ok(true) | Err(Error::Migration(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        match self.verify(client).await {
+            Ok(()) => Ok(true),
+            Err(Error::Migration(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
-    if version == ANKH_SCHEMA_VERSION {
+
+    /// Check the connected role against the same policy used after grants.
+    pub async fn check_runtime(&self, client: &Client) -> Result<()> {
+        let role: String = client
+            .query_one("SELECT current_user::text", &[])
+            .await?
+            .get(0);
+        self.verify_role(client, &role).await
+    }
+
+    /// Check effective permissions, including those inherited from other roles.
+    async fn verify_role(&self, client: &Client, role: &str) -> Result<()> {
+        for policy in [
+            Some(include_str!("../sql/verify_runtime.sql")),
+            Some(include_str!("../sql/verify_email_privileges.sql")),
+            self.product.map(|p| p.verify_runtime),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !client.query_one(policy, &[&role]).await?.get::<_, bool>(0) {
+                return Err(Error::Migration("unsafe runtime privileges".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check every enabled component before granting runtime access.
+    async fn verify(&self, tx: &Client) -> Result<()> {
         verify_structure(tx).await?;
-        return Ok(false);
+        check_identity(tx).await?;
+        if self.reports {
+            ensure(tx,"SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='bug_report_parts'::regclass AND attname='content' AND atttypid='bytea'::regtype AND attnotnull)
+                AND (SELECT count(*)=2 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND convalidated
+                AND conrelid IN ('bug_reports'::regclass,'bug_report_parts'::regclass))","report storage").await?;
+        }
+        if let Some(p) = self.product {
+            ensure(tx, p.verify, p.name).await?;
+        }
+        Ok(())
     }
-    if version == 2 {
-        tx.batch_execute(include_str!("../sql/email_v3.sql"))
-            .await?;
-        tx.execute("INSERT INTO ankh_schema_version (version) VALUES (3)", &[])
-            .await?;
-    } else if version != 3 {
-        return Err(Error::Migration(format!(
-            "unexpected Ankh version {version}"
-        )));
+
+    /// Keep both baselines in the history, including for a fresh installation.
+    fn steps(&self) -> Vec<Step> {
+        let mut steps = vec![
+            Step::new(
+                "ankh",
+                4,
+                &[
+                    schema_sql(),
+                    include_str!("../sql/email_v3.sql"),
+                    include_str!("../sql/convert_email.sql"),
+                    include_str!("../sql/backfill_email.sql"),
+                ],
+            ),
+            Step::new(
+                "ankh",
+                ANKH_SCHEMA_VERSION,
+                &[include_str!("../sql/ledger.sql"), IDENTITY, FINISH],
+            ),
+        ];
+        #[cfg(feature = "reports")]
+        if self.reports {
+            steps.push(Step::new("pinpoint", 1, &[reports::LEGACY_SCHEMA]));
+            steps.push(Step::new(
+                "pinpoint",
+                reports::SCHEMA_VERSION,
+                &[reports::RESET, reports::SCHEMA],
+            ));
+        }
+        if let Some(p) = self.product {
+            steps.push(Step::new(p.name, p.baseline, &[p.install]));
+            steps.push(Step::new(p.name, p.baseline + 1, &[p.prepare, p.upgrade]));
+        }
+        steps
     }
-    convert_email(tx, topics).await?;
-    verify_structure(tx).await?;
-    Ok(false)
+
+    /// Return true only for an explicit first installation of reports.
+    async fn check_ledger(&self, tx: &Client, steps: &[Step]) -> Result<bool> {
+        let mut missing: Vec<_> = steps.iter().collect();
+        for row in tx
+            .query(
+                "SELECT component,version,checksum FROM schema_migrations",
+                &[],
+            )
+            .await?
+        {
+            let name: &str = row.get(0);
+            let version: i32 = row.get(1);
+            let digest: &str = row.get(2);
+            let Some(i) = missing
+                .iter()
+                .position(|s| s.component == name && s.version == version && s.checksum == digest)
+            else {
+                return Err(Error::Migration(format!(
+                    "unknown or changed migration {name} {version}"
+                )));
+            };
+            missing.swap_remove(i);
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        if self.reports
+            && missing.len() == 2
+            && missing.iter().all(|s| s.component == "pinpoint")
+            && !exists(tx, "bug_reports").await?
+            && !exists(tx, "pinpoint_schema_version").await?
+        {
+            return Ok(true);
+        }
+        Err(Error::Migration("incomplete migration ledger".into()))
+    }
+
+    /// New and existing installations share the same checked conversion.
+    async fn convert(
+        &self,
+        tx: &Transaction<'_>,
+        prepare: impl AsyncFnOnce(&Client) -> Result<()>,
+    ) -> Result<()> {
+        let fresh: bool = tx
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM pg_tables WHERE schemaname='public')",
+                &[],
+            )
+            .await?
+            .get(0);
+        let legacy_reports = exists(tx, "pinpoint_schema_version").await?;
+        if fresh {
+            tx.batch_execute(schema_sql()).await?;
+            tx.execute(
+                "INSERT INTO ankh_settings(id,waitlist_enabled) VALUES(1,$1)",
+                &[&self.product.is_some()],
+            )
+            .await?;
+            seed_topics(tx.client(), self.topics).await?;
+            if let Some(p) = self.product {
+                tx.batch_execute(p.install).await?;
+            }
+        } else {
+            self.check_legacy(tx, legacy_reports).await?;
+            upgrade_legacy(tx, self.topics).await?;
+        }
+        prepare(tx.client()).await?;
+        verify_structure(tx).await?;
+        ensure(
+            tx,
+            include_str!("../sql/legacy_check.sql"),
+            "legacy identity",
+        )
+        .await?;
+        if let Some(p) = self.product {
+            tx.batch_execute(p.prepare).await?;
+        }
+        tx.batch_execute(IDENTITY).await?;
+        if self.reports {
+            self.install_reports(tx, legacy_reports).await?;
+        }
+        if let Some(p) = self.product {
+            tx.batch_execute(p.upgrade).await?;
+            tx.batch_execute("DROP TABLE schema_version").await?;
+        }
+        tx.batch_execute(FINISH).await?;
+        Ok(())
+    }
+
+    /// Reject incompatible legacy module sets before changing any table.
+    async fn check_legacy(&self, tx: &Transaction<'_>, legacy_reports: bool) -> Result<()> {
+        if self.product.is_some() != exists(tx, "schema_version").await?
+            || (legacy_reports && !self.reports)
+            || (self.product.is_some() && !legacy_reports)
+        {
+            return Err(Error::Migration("unexpected legacy components".into()));
+        }
+        if let Some(p) = self.product {
+            require_version(tx, "schema_version", p.baseline).await?;
+        }
+        if legacy_reports {
+            require_version(tx, "pinpoint_schema_version", 1).await?;
+        }
+        Ok(())
+    }
+
+    /// An existing v2 installation can never enter this path.
+    #[cfg(feature = "reports")]
+    async fn install_reports(&self, tx: &Transaction<'_>, legacy: bool) -> Result<()> {
+        if legacy {
+            reports::verify_legacy(tx).await?;
+            tx.batch_execute(reports::RESET).await?;
+        }
+        tx.batch_execute(reports::SCHEMA).await?;
+        Ok(())
+    }
+
+    /// Reject an incompatible database even in a binary without the module.
+    #[cfg(not(feature = "reports"))]
+    async fn install_reports(&self, _: &Transaction<'_>, _: bool) -> Result<()> {
+        Err(Error::Migration("reports unavailable".into()))
+    }
 }
 
-/// Record version 4 last. A retry leaves the existing version record intact.
-pub async fn finish_identity(tx: &Transaction<'_>) -> Result<()> {
-    if installed_version(tx.client()).await? != Some(ANKH_SCHEMA_VERSION) {
+/// Record the verified history of one component.
+async fn record(tx: &Transaction<'_>, steps: &[Step], name: &str) -> Result<()> {
+    for step in steps.iter().filter(|s| s.component == name) {
         tx.execute(
-            "INSERT INTO ankh_schema_version (version) VALUES ($1)",
-            &[&ANKH_SCHEMA_VERSION],
+            "INSERT INTO schema_migrations(component,version,checksum) VALUES($1,$2,$3)",
+            &[&step.component, &step.version, &step.checksum],
         )
         .await?;
     }
     Ok(())
 }
 
-/// Read the latest version without conflating an uninitialized schema with a
-/// missing table.
-async fn installed_version(client: &Client) -> Result<Option<i32>> {
+/// Return the recorded version for readiness checks and operator tools.
+pub async fn component_version(client: &Client, name: &str) -> Result<Option<i32>> {
     Ok(client
-        .query_one("SELECT max(version) FROM ankh_schema_version", &[])
+        .query_one(
+            "SELECT max(version) FROM schema_migrations WHERE component=$1",
+            &[&name],
+        )
         .await?
         .get(0))
 }
 
-/// Development bootstrap can also attach a fresh product to an Ankh test
-/// database.
-pub async fn initialize(client: &Client, topics: &[TopicSeed]) -> Result<()> {
-    let version = installed_version(client).await?;
-    if version.is_some_and(|v| v != ANKH_SCHEMA_VERSION) {
-        return Err(Error::Migration(
-            "upgrade the existing database before bootstrap".into(),
-        ));
+/// Detect a legacy relation without creating any objects.
+async fn exists(tx: &impl GenericClient, table: &str) -> Result<bool> {
+    Ok(tx
+        .query_one(
+            "SELECT to_regclass('public.' || $1::text) IS NOT NULL",
+            &[&table],
+        )
+        .await?
+        .get(0))
+}
+
+/// Stop before conversions on an unrecognized version.
+async fn require_version(tx: &Transaction<'_>, table: &str, version: i32) -> Result<()> {
+    let found: Option<i32> = tx
+        .query_one(&format!("SELECT max(version) FROM {table}"), &[])
+        .await?
+        .get(0);
+    if found != Some(version) {
+        return Err(Error::Migration(format!(
+            "unexpected {table} version {found:?}"
+        )));
     }
-    let new_product = !topics.is_empty()
-        && client
-            .query_one(
-                "SELECT to_regclass('public.schema_version') IS NOT NULL",
-                &[],
-            )
-            .await?
-            .get::<_, bool>(0)
-        && client
-            .query_opt("SELECT 1 FROM schema_version LIMIT 1", &[])
-            .await?
-            .is_none();
-    if version.is_none() || new_product {
-        seed_topics(client, topics).await?;
+    Ok(())
+}
+
+/// Check the identity schema before accepting traffic.
+pub async fn check_identity(client: &Client) -> Result<()> {
+    ensure(
+        client,
+        include_str!("../sql/verify_identity.sql"),
+        "identity",
+    )
+    .await
+}
+
+/// Verify a single predicate in the same snapshot as the migration.
+async fn ensure(tx: &impl GenericClient, sql: &str, name: &str) -> Result<()> {
+    if !tx.query_one(sql, &[]).await?.get::<_, bool>(0) {
+        return Err(Error::Migration(format!("invalid {name} structure")));
     }
-    if version.is_none() {
-        client
-            .execute(
-                "INSERT INTO ankh_schema_version (version) VALUES ($1) ON CONFLICT DO NOTHING",
-                &[&ANKH_SCHEMA_VERSION],
-            )
-            .await?;
+    Ok(())
+}
+
+/// Convert historical subscriptions before changing any user keys.
+async fn upgrade_legacy(tx: &Transaction<'_>, topics: &[TopicSeed]) -> Result<()> {
+    let version: Option<i32> = tx
+        .query_one("SELECT max(version) FROM ankh_schema_version", &[])
+        .await?
+        .get(0);
+    match version {
+        Some(4) => return Ok(()),
+        Some(2) => {
+            tx.batch_execute(include_str!("../sql/email_v3.sql"))
+                .await?;
+        }
+        Some(3) => {}
+        _ => {
+            return Err(Error::Migration(format!(
+                "unexpected Ankh schema version {version:?}"
+            )));
+        }
     }
-    AnkhDb::ensure_settings_row_on_client(client).await
+    convert_email(tx, topics).await
 }
 
 /// Product keys may never shadow the account notice topic.
@@ -245,7 +578,7 @@ async fn convert_email(tx: &Transaction<'_>, topics: &[TopicSeed]) -> Result<()>
 
 /// Reject a partial or damaged installation rather than repeating the seed on
 /// retry.
-async fn verify_structure(tx: &Transaction<'_>) -> Result<()> {
+async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
     let valid: bool = tx.query_one(
         "SELECT EXISTS (SELECT FROM email_topics WHERE key='users' AND label='All users' AND retired_at IS NULL)
             AND to_regclass('email_decisions') IS NULL
@@ -265,34 +598,47 @@ async fn verify_structure(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Grant runtime access to the current and future tables of a product.
-/// Apply the shared restrictions before the caller adds product restrictions.
-pub async fn grant_app_privileges(tx: &Transaction<'_>, role: &str) -> Result<()> {
+/// Revoke historical defaults before granting access to named objects.
+async fn grant_app_privileges(tx: &Transaction<'_>, role: &str, reports: bool) -> Result<()> {
     let app = quote_ident(role);
     let database: String = tx.query_one("SELECT current_database()", &[]).await?.get(0);
     tx.batch_execute(&format!(
         "GRANT CONNECT ON DATABASE {db} TO {app};
          GRANT USAGE ON SCHEMA public TO {app};
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {app};
-         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {app};
-         ALTER DEFAULT PRIVILEGES IN SCHEMA public
-           GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {app};
-         ALTER DEFAULT PRIVILEGES IN SCHEMA public
-           GRANT USAGE, SELECT ON SEQUENCES TO {app};",
-        db = quote_ident(&database),
-    ))
-    .await?;
+         REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {app};
+         REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {app};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {app};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {app};
+         GRANT SELECT ON schema_migrations, worker_control, account_standing, sysadmins TO {app};
+         GRANT UPDATE (id) ON worker_control, account_standing TO {app}; GRANT UPDATE (last_login_at) ON sysadmins TO {app};
+         GRANT SELECT, INSERT ON account_audit, email_topics, email_subscriptions, email_dispatch_control,
+             email_releases, email_recipients, email_attempts, email_deleted_counts TO {app};
+         GRANT SELECT, INSERT, UPDATE ON worker_jobs, mail_budget TO {app};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ankh_settings, users, namespaces,
+             password_credentials, external_identities, sessions, tokens, device_sessions,
+             device_auth_grants, pending_actions, signup_answers, invites, sysadmin_tokens,
+             organizations, org_members, org_invites TO {app};",db=quote_ident(&database))).await?;
+    if reports {
+        tx.batch_execute(&format!(
+            "GRANT SELECT,INSERT,DELETE ON bug_reports,bug_report_parts TO {app};
+            GRANT UPDATE(triage_changed_at,triage_state,triage_note) ON bug_reports TO {app}"
+        ))
+        .await?;
+    }
     restrict_app_privileges(tx, role).await
+}
+
+/// Refuse to start a production process with the migration user's credentials.
+pub async fn check_runtime(client: &Client) -> Result<()> {
+    Migration::standalone(&[]).check_runtime(client).await
 }
 
 /// Protect versions, subscription history and frozen messages. Account
 /// deletion removes dependent records through foreign keys.
-pub async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> Result<()> {
+async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> Result<()> {
     let app = quote_ident(role);
     tx.batch_execute(&format!(
-        "REVOKE INSERT, UPDATE, DELETE ON schema_version, ankh_schema_version,
-            pinpoint_schema_version FROM {app};
-         REVOKE UPDATE, DELETE ON email_subscriptions, email_topics, email_dispatch_control,
+        "REVOKE UPDATE, DELETE ON email_subscriptions, email_topics, email_dispatch_control,
             email_releases, email_recipients, email_attempts, email_deleted_counts FROM {app};
          GRANT UPDATE (label, changed_at, changed_by, retired_at) ON email_topics TO {app};
          GRANT UPDATE (ended_at, ended_via, ended_by) ON email_subscriptions TO {app};
@@ -306,15 +652,6 @@ pub async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> Result
          GRANT UPDATE (total) ON email_deleted_counts TO {app};"
     ))
     .await?;
-    let restricted: bool = tx
-        .query_one(include_str!("../sql/verify_email_privileges.sql"), &[&role])
-        .await?
-        .get(0);
-    if !restricted {
-        return Err(Error::Migration(
-            "unexpected runtime email privileges".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -329,7 +666,7 @@ mod tests {
 
     use tokio::runtime::Builder;
 
-    use super::{TopicSeed, finish_identity, migrate_standalone};
+    use super::{Migration, TopicSeed};
     use crate::{Result, schema_sql, test_support::with_fresh_db};
 
     /// A product without any optional topics must not acquire one on retry.
@@ -347,10 +684,7 @@ mod tests {
                     default: false,
                 }];
                 for seed in [&topics[..0], &topics[..]] {
-                    let tx = client.transaction().await?;
-                    migrate_standalone(&tx, seed).await?;
-                    finish_identity(&tx).await?;
-                    tx.commit().await?;
+                    Migration::standalone(seed).run(client).await?;
                 }
                 assert_eq!(client.query_one("SELECT key FROM email_topics", &[]).await?.get::<_,String>(0), "users");
                 let (identity, _) = schema_sql().split_once("-- Catalog installation.").expect("identity DDL");
@@ -362,24 +696,16 @@ mod tests {
                      INSERT INTO ankh_settings(id) VALUES(1);
                      INSERT INTO email_dispatch_control(mode,revision,actor_id) VALUES('test',1,gen_random_uuid())"
                 ).await?;
-                let tx = client.transaction().await?;
-                assert!(migrate_standalone(&tx, &topics).await.is_err());
-                tx.rollback().await?;
+                assert!(Migration::standalone(&topics).run(client).await.is_err());
                 client.batch_execute("UPDATE email_dispatch_control SET mode='off'").await?;
-                let tx = client.transaction().await?;
-                migrate_standalone(&tx, &topics).await?;
-                finish_identity(&tx).await?;
-                tx.commit().await?;
+                Migration::standalone(&topics).run(client).await?;
                 client.batch_execute(
                     "UPDATE email_topics SET label='Custom', retired_at=now() WHERE key='demo-news'"
                 ).await?;
                 assert!(client.batch_execute(
                     "UPDATE email_topics SET retired_at=NULL WHERE key='demo-news'"
                 ).await.is_err());
-                let tx = client.transaction().await?;
-                migrate_standalone(&tx, &topics).await?;
-                finish_identity(&tx).await?;
-                tx.commit().await?;
+                Migration::standalone(&topics).run(client).await?;
                 let row = client.query_one(
                     "SELECT label,retired_at IS NOT NULL FROM email_topics WHERE key='demo-news'", &[]
                 ).await?;

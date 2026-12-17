@@ -10,6 +10,8 @@ use crate::admin::{AdminAudit, AdminAuditEvent};
 /// Hook payload for removing a user from an organization namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrgMemberRemoved {
+    /// Stable organization namespace identifier.
+    pub namespace_id: NamespaceId,
     /// Organization namespace name.
     pub namespace: String,
     /// Removed user ID.
@@ -25,8 +27,6 @@ pub struct NamespaceStatusChanged {
     pub namespace: String,
     /// Whether the namespace is now suspended.
     pub suspended: bool,
-    /// Edge-visible generation after the update.
-    pub r#gen: i64,
 }
 
 /// Hook payload for namespace deletion.
@@ -41,6 +41,8 @@ pub struct NamespaceDeleted {
 /// Hook payload for one or more device-session revocations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceSessionsRevoked {
+    /// Namespaces captured before revocation.
+    pub namespaces: Vec<ankh_core::Namespace>,
     /// User that owned the revoked sessions.
     pub user_id: UserId,
     /// Revoked device session IDs.
@@ -195,18 +197,12 @@ impl ProductHooks for FakeHookRecorder {
     }
 
     async fn on_namespace_suspended(&self, payload: NamespaceStatusChanged) -> Result<(), String> {
-        self.record(format!(
-            "namespace_suspended:{}:{}",
-            payload.namespace, payload.r#gen
-        ));
+        self.record(format!("namespace_suspended:{}", payload.namespace));
         Ok(())
     }
 
     async fn on_namespace_reinstated(&self, payload: NamespaceStatusChanged) -> Result<(), String> {
-        self.record(format!(
-            "namespace_reinstated:{}:{}",
-            payload.namespace, payload.r#gen
-        ));
+        self.record(format!("namespace_reinstated:{}", payload.namespace));
         Ok(())
     }
 

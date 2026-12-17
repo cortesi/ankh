@@ -26,9 +26,9 @@ async fn member(db: &Client, name: &str) -> Uuid {
     db.query_one(
         "WITH n AS (INSERT INTO namespaces(name, kind) VALUES ($1,'user') RETURNING
          id),
-         u AS (INSERT INTO users(email, namespace_id, password_hash, account_state,
+         u AS (INSERT INTO users(email, namespace_id, kind,
          verified_at)
-         SELECT $1||'@example.com', id,'locked','active', now() FROM n RETURNING
+         SELECT $1||'@example.com', id,'operator_test', now() FROM n RETURNING
          id, email)
          INSERT INTO email_subscriptions(user_id, topic, address,started_via) SELECT id,'news',
          email,'user' FROM u RETURNING user_id",
@@ -727,10 +727,13 @@ fn notices_freeze_verified_addresses_even_when_suspended_or_waitlisted() {
         let s = setup(db).await;
         let actor = s.test_user.unwrap();
         member(db, "unknown").await;
-        db.batch_execute("UPDATE users SET account_state='suspended',suspended_from='active',
-            suspended_at=now() WHERE email='reader@example.com';
-            UPDATE users SET account_state='verified_waitlisted' WHERE email='operator@example.com';
-            UPDATE users SET account_state='unverified',verified_at=NULL WHERE email='unknown@example.com'").await.unwrap();
+        db.batch_execute(
+            "UPDATE users SET suspended_at=now() WHERE email='reader@example.com';
+            UPDATE users SET waitlisted=true WHERE email='operator@example.com';
+            UPDATE users SET verified_at=NULL WHERE email='unknown@example.com'",
+        )
+        .await
+        .unwrap();
         let id = preview(
             db,
             actor,
@@ -814,12 +817,9 @@ fn owner_review_refuses_extra_unverified_members_and_cannot_drop_its_scope() {
         ));
         confirm(db, actor, id, "one", &s, review).await.unwrap();
         let other = member(db, "late").await;
-        db.execute(
-            "UPDATE users SET account_state='unverified',verified_at=NULL WHERE id=$1",
-            &[&other],
-        )
-        .await
-        .unwrap();
+        db.execute("UPDATE users SET verified_at=NULL WHERE id=$1", &[&other])
+            .await
+            .unwrap();
         assert!(matches!(
             dry_run(db, actor, id, scope).await,
             Err(Error::Conflict)

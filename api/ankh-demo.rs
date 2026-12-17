@@ -38,7 +38,7 @@ pub const MAIL_OUT_DIR: &str = "tmp/mail";
 /// artifacts. Requests that match no API or admin route fall through to the SPA
 /// at [`frontend_dist_dir`]; when that bundle has not been built (e.g.
 /// `--no-frontend`), those requests simply 404.
-pub fn build_app(
+pub async fn build_app(
     pool: AnkhDbPool,
     base_url: &str,
     mail_dir: impl Into<PathBuf>,

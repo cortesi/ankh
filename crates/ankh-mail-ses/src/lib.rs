@@ -43,10 +43,8 @@ impl SesConfig {
 /// Mail backend that sends through Amazon SES.
 #[derive(Clone, Debug)]
 pub struct SesMailer {
-    /// SES v2 client.
+    /// The worker owns retries and the attempt deadline.
     client: Client,
-    /// The release service owns retries and the attempt deadline.
-    topic_client: Client,
 }
 
 impl SesMailer {
@@ -66,8 +64,7 @@ impl SesMailer {
     /// Build a mailer from a loaded AWS configuration.
     fn from_sdk_config(config: &SdkConfig) -> Self {
         Self {
-            client: Client::new(config),
-            topic_client: Client::from_conf(
+            client: Client::from_conf(
                 aws_sdk_sesv2::Config::from(config)
                     .to_builder()
                     .retry_config(RetryConfig::disabled())
@@ -80,36 +77,19 @@ impl SesMailer {
             ),
         }
     }
-}
 
-impl Mailer for SesMailer {
-    async fn send(&self, email: &Email) -> Result<()> {
-        let message = simple_message(email, vec![])?;
-        self.client
-            .send_email()
-            .from_email_address(&email.from)
-            .destination(Destination::builder().to_addresses(&email.to).build())
-            .content(EmailContent::builder().simple(message).build())
-            .send()
-            .await
-            .map_err(|err| Error::Delivery(DisplayErrorContext(&err).to_string()))?;
-        Ok(())
-    }
-
-    fn topic_transport(&self) -> Option<&'static str> {
-        Some("ses")
-    }
-
-    async fn send_topic(&self, topic: &TopicEmail) -> TopicOutcome {
-        let email = topic.email();
-        let Ok(message) = topic_message(topic) else {
-            return TopicOutcome::Permanent("InvalidTopicMessage".into());
-        };
+    /// Share typed rejections and the one-attempt client across mail classes.
+    async fn submit_message(
+        &self,
+        email: &Email,
+        message: Message,
+        feedback: Option<&str>,
+    ) -> TopicOutcome {
         let result = self
-            .topic_client
+            .client
             .send_email()
             .from_email_address(&email.from)
-            .feedback_forwarding_email_address(topic.feedback_address())
+            .set_feedback_forwarding_email_address(feedback.map(str::to_owned))
             .destination(Destination::builder().to_addresses(&email.to).build())
             .content(EmailContent::builder().simple(message).build())
             .send()
@@ -128,6 +108,41 @@ impl Mailer for SesMailer {
             }
             Err(_) => TopicOutcome::Uncertain,
         }
+    }
+}
+
+impl Mailer for SesMailer {
+    async fn send(&self, email: &Email) -> Result<()> {
+        let message = simple_message(email, vec![])?;
+        self.client
+            .send_email()
+            .from_email_address(&email.from)
+            .destination(Destination::builder().to_addresses(&email.to).build())
+            .content(EmailContent::builder().simple(message).build())
+            .send()
+            .await
+            .map_err(|err| Error::Delivery(DisplayErrorContext(&err).to_string()))?;
+        Ok(())
+    }
+
+    async fn submit(&self, email: &Email) -> TopicOutcome {
+        let Ok(message) = simple_message(email, vec![]) else {
+            return TopicOutcome::Permanent("InvalidMessage".into());
+        };
+        self.submit_message(email, message, None).await
+    }
+
+    fn topic_transport(&self) -> Option<&'static str> {
+        Some("ses")
+    }
+
+    async fn send_topic(&self, topic: &TopicEmail) -> TopicOutcome {
+        let email = topic.email();
+        let Ok(message) = topic_message(topic) else {
+            return TopicOutcome::Permanent("InvalidTopicMessage".into());
+        };
+        self.submit_message(email, message, Some(topic.feedback_address()))
+            .await
     }
 }
 
@@ -473,6 +488,8 @@ mod tests {
                 "{rejection:?}"
             );
             assert_eq!(fake.received.lock().expect("fake lock").len(), 1);
+            assert_eq!(mailer.submit(&email()).await, expected);
+            assert_eq!(fake.received.lock().expect("fake lock").len(), 2);
         }
     }
 

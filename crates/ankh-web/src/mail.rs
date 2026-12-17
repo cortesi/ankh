@@ -10,6 +10,13 @@ use crate::api::{ApiError, ApiResult};
 /// Object-safe mail transport used by web state.
 #[async_trait]
 pub trait MailTransport: Send + Sync {
+    /// Classify one account submission. An untyped failure may hide acceptance.
+    async fn submit(&self, email: &Email) -> TopicOutcome {
+        match self.send(email).await {
+            Ok(()) => TopicOutcome::Accepted(String::new()),
+            Err(_) => TopicOutcome::Uncertain,
+        }
+    }
     /// Submit a single topic message.
     async fn send_topic(&self, _email: &TopicEmail) -> TopicOutcome {
         TopicOutcome::Permanent("disabled".into())
@@ -27,6 +34,9 @@ impl<T> MailTransport for T
 where
     T: Mailer + Send + Sync,
 {
+    async fn submit(&self, email: &Email) -> TopicOutcome {
+        Mailer::submit(self, email).await
+    }
     async fn send(&self, email: &Email) -> ankh_mail::Result<()> {
         Mailer::send(self, email).await
     }
@@ -105,6 +115,10 @@ impl MailState {
     #[must_use]
     pub fn branding(&self) -> &MailBranding {
         &self.branding
+    }
+    /// Submit an account message with a classified outcome.
+    pub(crate) async fn submit(&self, email: &Email) -> TopicOutcome {
+        self.transport.submit(email).await
     }
     /// Submit one reviewed message.
     pub async fn send_topic(&self, email: &TopicEmail) -> TopicOutcome {

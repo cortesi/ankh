@@ -24,7 +24,7 @@ const COUNTS: &str = "t.*,t.retired_at IS NOT NULL AS retired,
  END AS active_count,
  CASE WHEN t.retired_at IS NOT NULL THEN 0
  WHEN t.key='users' THEN (SELECT count(*) FROM users WHERE verified_at IS NOT NULL)
- ELSE (SELECT count(*) FROM email_subscriptions s JOIN users u ON s.user_id=u.id
+ ELSE (SELECT count(*) FROM email_subscriptions s JOIN account_standing u ON s.user_id=u.id
  WHERE s.topic=t.key AND s.ended_at IS NULL AND u.account_state='active'
  AND u.verified_at IS NOT NULL AND lower(btrim(u.email))=lower(btrim(s.address)))
  END AS eligible_count,

@@ -1,7 +1,9 @@
 //! Shared Ankh web application state.
 
 use std::{
+    collections::VecDeque,
     future::Future,
+    iter,
     num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,15 +14,22 @@ use ankh_constants::{
     PASSWORD_RESET_GLOBAL_PER_HOUR, PASSWORD_RESET_RATE_PER_HOUR, SIGNUP_GLOBAL_PER_HOUR,
     SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE,
 };
-use ankh_db::AnkhDbPool;
+use ankh_core::{Accounts, DefaultAdapter, ProductAdapter};
+use ankh_db::{
+    AnkhDbPool,
+    jobs::{Kind, Progress, progress},
+};
+use ankh_types::{SignupQuestion, jobs::FailureCounts};
 use tokio::{task::JoinHandle, time::timeout};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::updates::UpdatesConfig;
 use crate::{
     admin::{AdminAudit, TracingAdminAudit},
     auth::RateLimiters,
+    builder::Organizations,
     hooks::{NoopProductHooks, ProductHooks},
+    jobs::{self, Handler},
     mail::MailState,
 };
 
@@ -45,21 +54,14 @@ impl Default for CookieConfig {
 /// Device authorization route configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceAuthConfig {
-    /// Browser login path used when a device authorize request has no web
-    /// session.
-    pub login_path: String,
-    /// Maximum active device sessions for each user, or `None` for no limit.
-    ///
-    /// Every device sign-in applies it: the code exchange, the password
-    /// login, and the browser device session. The default is
-    /// [`DEVICE_SESSION_LIMIT`].
+    /// Maximum active device sessions per account. The default is
+    /// [`DEVICE_SESSION_LIMIT`]. Use `None` for no limit.
     pub session_limit: Option<u32>,
 }
 
 impl Default for DeviceAuthConfig {
     fn default() -> Self {
         Self {
-            login_path: "/login".to_owned(),
             session_limit: Some(DEVICE_SESSION_LIMIT),
         }
     }
@@ -72,8 +74,7 @@ impl Default for DeviceAuthConfig {
 /// per hour) and defaults to the corresponding constant in `ankh-constants`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimitConfig {
-    /// Per-identifier login attempts allowed each minute (shared by web and
-    /// device login).
+    /// Per-identifier website login attempts allowed each minute.
     pub user_login_per_minute: NonZeroU32,
     /// Total login attempts allowed each minute across all identifiers.
     pub user_login_global_per_minute: NonZeroU32,
@@ -125,6 +126,14 @@ impl Default for RateLimitConfig {
 /// Shared Ankh web configuration.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnkhWebConfig {
+    /// Public organization and invitation availability.
+    pub organizations: Organizations,
+    /// Use a product-specific admission operation in place of shared release.
+    pub product_release: bool,
+    /// Waitlist question offered at registration.
+    pub signup_question: Option<SignupQuestion>,
+    /// Disclosure to show before account closure. Absence disables closure.
+    pub closure_retention: Option<String>,
     /// Email dispatch settings.
     pub updates: UpdatesConfig,
     /// Cookie behavior.
@@ -135,6 +144,55 @@ pub struct AnkhWebConfig {
     pub rate_limits: RateLimitConfig,
 }
 
+/// Retain only static diagnostic categories. A sink may return arbitrary
+/// payloads, credentials or very large error messages.
+const HISTORY: usize = 32;
+
+/// The process total survives inspection and eviction of old entries.
+#[derive(Default)]
+struct Failures {
+    /// Number observed since process start.
+    total: u64,
+    /// Ordered, fixed-size samples without error text.
+    recent: VecDeque<&'static str>,
+}
+
+impl Failures {
+    /// Preserve the newest labels and saturate the counter on overflow.
+    fn record(&mut self, label: &'static str) {
+        self.total = self.total.saturating_add(1);
+        if self.recent.len() == HISTORY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(label);
+    }
+
+    /// Drain the samples, preserving totals and allocated capacity.
+    fn take(&mut self) -> Vec<String> {
+        self.recent.drain(..).map(str::to_owned).collect()
+    }
+}
+
+/// Diagnostics shared by all clones of this process's web state.
+struct Diagnostics {
+    /// Optional product callbacks.
+    hooks: Failures,
+    /// Best-effort audit sink.
+    audit: Failures,
+    /// A failed database probe has no observed scheduler state.
+    progress: Option<Progress>,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            hooks: Failures::default(),
+            audit: Failures::default(),
+            progress: Some(Progress::Healthy),
+        }
+    }
+}
+
 /// Shared state required by the mountable Ankh public and admin routers.
 ///
 /// Cloning shares the same underlying rate-limiter buckets, pools, and sinks
@@ -142,6 +200,16 @@ pub struct AnkhWebConfig {
 /// independent rate limiters.
 #[derive(Clone)]
 pub struct AnkhWebState {
+    /// Registered product workers.
+    pub(crate) handlers: Vec<Arc<dyn Handler>>,
+    /// Signal worker loops before closing the task tracker.
+    pub(crate) shutdown: CancellationToken,
+    /// Prevent duplicate scheduler loops across clones.
+    started: Arc<Mutex<bool>>,
+    /// Shared account operations and product policy.
+    accounts: Arc<Accounts>,
+    /// Trusted origin for browser requests and pending actions.
+    origin: Arc<str>,
     /// Serialize task registration with shutdown. Network I/O runs outside the
     /// lock.
     submissions: Arc<Mutex<TaskTracker>>,
@@ -157,10 +225,8 @@ pub struct AnkhWebState {
     hooks: Arc<dyn ProductHooks>,
     /// Admin audit event sink.
     admin_audit: Arc<dyn AdminAudit>,
-    /// Best-effort hook failure messages recorded for inspection.
-    hook_failures: Arc<Mutex<Vec<String>>>,
-    /// Best-effort admin audit failure messages recorded for inspection.
-    audit_failures: Arc<Mutex<Vec<String>>>,
+    /// Bound diagnostics independently of the lifetime of this process.
+    diagnostics: Arc<Mutex<Diagnostics>>,
 }
 
 impl AnkhWebState {
@@ -173,8 +239,37 @@ impl AnkhWebState {
     /// Build shared web state with explicit config and no-op hooks.
     #[must_use]
     pub fn with_config(db_pool: AnkhDbPool, mail: MailState, config: AnkhWebConfig) -> Self {
+        Self::configured(db_pool, mail, config, Arc::new(DefaultAdapter))
+    }
+
+    /// Shared account operations for this product.
+    #[must_use]
+    pub fn accounts(&self) -> Accounts {
+        self.accounts.for_request(crate::request_id())
+    }
+
+    /// Trusted browser origin, from the configured public URL.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Bind the adapter and mail origin to this instance.
+    pub(super) fn configured(
+        db_pool: AnkhDbPool,
+        mail: MailState,
+        config: AnkhWebConfig,
+        adapter: Arc<dyn ProductAdapter>,
+    ) -> Self {
+        let accounts = Accounts::new(db_pool.clone(), adapter, config.signup_question.clone())
+            .with_organization_invites(config.organizations.accepts_invites());
         let rate_limiters = Arc::new(RateLimiters::new(&config.rate_limits));
         Self {
+            handlers: Vec::new(),
+            shutdown: CancellationToken::new(),
+            started: Arc::default(),
+            origin: Arc::from(mail.link_url("/").trim_end_matches('/')),
+            accounts: Arc::new(accounts),
             submissions: Arc::new(Mutex::new(TaskTracker::new())),
             db_pool,
             mail,
@@ -182,9 +277,38 @@ impl AnkhWebState {
             rate_limiters,
             hooks: Arc::new(NoopProductHooks),
             admin_audit: Arc::new(TracingAdminAudit),
-            hook_failures: Arc::new(Mutex::new(Vec::new())),
-            audit_failures: Arc::new(Mutex::new(Vec::new())),
+            diagnostics: Arc::default(),
         }
+    }
+
+    /// Install a product handler before starting workers.
+    #[must_use]
+    pub fn with_job_handler(mut self, handler: Arc<dyn Handler>) -> Self {
+        self.handlers.push(handler);
+        self
+    }
+
+    /// The builder requires exactly one handler for each enabled kind.
+    #[must_use]
+    pub fn has_job_handler(&self, kind: Kind) -> bool {
+        self.handlers.iter().filter(|h| h.kind() == kind).count() == 1
+    }
+
+    /// Start bounded polling after migration and configuration checks.
+    pub fn start_workers(&self) {
+        let mut started = self.started.lock().expect("worker registration lock");
+        if *started {
+            return;
+        }
+        *started = true;
+        for handler in iter::once(None).chain(self.handlers.iter().cloned().map(Some)) {
+            drop(self.track(jobs::run(self.clone(), handler)));
+        }
+    }
+
+    /// Process one pending notification synchronously for a test or local run.
+    pub async fn run_mail_once(&self) -> ankh_db::Result<bool> {
+        jobs::account(self).await
     }
 
     /// Registration and shutdown share a lock so no task can start after a
@@ -201,16 +325,17 @@ impl AnkhWebState {
     /// Stop accepting submissions and let committed attempts finish before
     /// shutdown.
     pub async fn drain_updates(&self) {
+        self.shutdown.cancel();
         let tasks = {
             let tasks = self.submissions.lock().expect("submission tracker lock");
             tasks.close();
             tasks.clone()
         };
-        if timeout(Duration::from_secs(25), tasks.wait())
+        if timeout(Duration::from_secs(120), tasks.wait())
             .await
             .is_err()
         {
-            tracing::warn!("shutdown left unresolved email attempts");
+            tracing::warn!("shutdown left unresolved worker attempts");
         }
     }
 
@@ -264,41 +389,94 @@ impl AnkhWebState {
         self.admin_audit.clone()
     }
 
-    /// Record a best-effort hook failure.
-    pub fn record_hook_failure(&self, label: impl Into<String>, error: impl Into<String>) {
-        let mut failures = self
-            .hook_failures
+    /// Record a best-effort hook failure without retaining caller data.
+    pub fn record_hook_failure(&self, label: impl Into<String>, _error: impl Into<String>) {
+        let category = match label.into().as_str() {
+            "on_device_sessions_revoked" => "on_device_sessions_revoked: hook failed",
+            "on_namespaces_deleted" => "on_namespaces_deleted: hook failed",
+            "on_namespace_suspended" => "on_namespace_suspended: hook failed",
+            "on_namespace_reinstated" => "on_namespace_reinstated: hook failed",
+            "on_org_member_removed" => "on_org_member_removed: hook failed",
+            _ => "other: hook failed",
+        };
+        self.diagnostics
             .lock()
-            .expect("hook failure mutex poisoned");
-        failures.push(format!("{}: {}", label.into(), error.into()));
+            .expect("diagnostic lock")
+            .hooks
+            .record(category);
     }
 
-    /// Record a best-effort admin audit failure.
-    pub fn record_audit_failure(&self, label: impl Into<String>, error: impl Into<String>) {
-        let mut failures = self
-            .audit_failures
+    /// Count audit sink failures without storing the sink's message.
+    pub fn record_audit_failure(&self, _label: impl Into<String>, _error: impl Into<String>) {
+        self.diagnostics
             .lock()
-            .expect("audit failure mutex poisoned");
-        failures.push(format!("{}: {}", label.into(), error.into()));
+            .expect("diagnostic lock")
+            .audit
+            .record("admin_audit: audit failed");
     }
 
-    /// Return and clear recorded hook failures.
+    /// Return and clear the latest hook failure labels.
     #[must_use]
     pub fn take_hook_failures(&self) -> Vec<String> {
-        let mut failures = self
-            .hook_failures
+        self.diagnostics
             .lock()
-            .expect("hook failure mutex poisoned");
-        failures.drain(..).collect()
+            .expect("diagnostic lock")
+            .hooks
+            .take()
     }
 
-    /// Return and clear recorded admin audit failures.
+    /// Return and clear the latest audit failure labels.
     #[must_use]
     pub fn take_audit_failures(&self) -> Vec<String> {
-        let mut failures = self
-            .audit_failures
+        self.diagnostics
             .lock()
-            .expect("audit failure mutex poisoned");
-        failures.drain(..).collect()
+            .expect("diagnostic lock")
+            .audit
+            .take()
+    }
+
+    /// Return process totals even if earlier samples were drained.
+    pub(crate) fn failure_counts(&self) -> FailureCounts {
+        let diagnostics = self.diagnostics.lock().expect("diagnostic lock");
+        FailureCounts {
+            hooks: diagnostics.hooks.total,
+            audit: diagnostics.audit.total,
+        }
+    }
+
+    /// Check scheduler progress on the maintenance cadence. Report a state
+    /// change once, even if a database outage persists across many ticks.
+    pub(crate) async fn monitor_jobs(&self) {
+        let current = match self.db_pool.get().await {
+            Ok(db) => progress(db.client()).await.ok(),
+            Err(_) => None,
+        };
+        {
+            let mut diagnostics = self.diagnostics.lock().expect("diagnostic lock");
+            if diagnostics.progress == current {
+                return;
+            }
+            diagnostics.progress = current;
+        }
+        self.report_progress(current);
+    }
+
+    /// Record the change without queue payloads or database errors.
+    fn report_progress(&self, current: Option<Progress>) {
+        let product = self.mail.branding().app_name.as_str();
+        match current {
+            Some(Progress::Healthy | Progress::Paused) => {
+                tracing::info!(product, ?current, "worker status changed")
+            }
+            Some(Progress::Overdue) => tracing::warn!(
+                product,
+                "work has awaited a claim for over one minute. Run jobs doctor"
+            ),
+            _ => tracing::error!(
+                product,
+                ?current,
+                "worker health check failed. Run jobs doctor"
+            ),
+        }
     }
 }

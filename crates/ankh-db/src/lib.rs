@@ -2,11 +2,18 @@
 
 //! Canonical Ankh identity database schema and query layer.
 
+#[cfg(feature = "reports")]
+pub mod reports;
+
 mod account;
+pub mod actions;
 pub mod delivery;
 mod error;
+pub mod jobs;
 mod migration;
 mod models;
+pub mod operations;
+pub mod password;
 mod pg;
 mod pool;
 mod schema;
@@ -30,8 +37,7 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 pub use error::{AccountError, Error, Result};
 pub use migration::{
-    TopicSeed, finish_identity, grant_app_privileges, migrate_identity, migrate_standalone,
-    restrict_app_privileges,
+    Migration, ProductSchema, TopicSeed, check_identity, check_runtime, component_version,
 };
 pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
@@ -39,15 +45,21 @@ pub use models::{
     NamespaceStatusUpdate, OrgDetail, OrgInvite, OrgMember, OrgSummary, Session, SessionStatus,
     SessionSummary, SysadminInfo, TokenKind, UserDetail, UserOrgSummary, UserSummary,
 };
-pub use pg::account::{AccountChange, Suspension, UserRef};
+pub use pg::{
+    account::{AccountChange, Suspension, UserRef},
+    device::revoke_device_session_in,
+    identity::{MethodChange, ProviderKey, change_method_in, issue_provider_session_in},
+    namespace::set_namespace_suspended_in,
+    org::{delete_org_in, lock_organization, queue_org_invite_in, remove_org_member_in},
+};
 pub use pool::{
     AnkhDbPool, create_pg_pool, create_pg_pool_with_max_size,
     create_pg_pool_with_max_size_and_config,
 };
 pub use schema::{ANKH_SCHEMA_VERSION, schema_sql};
+pub(crate) use support::fill_random;
 pub use support::{LOCKED_PASSWORD_HASH, ParsedCursor, PasswordHashing, hash_secret, make_cursor};
-pub(crate) use support::{fill_random, verify_password};
-use tokio_postgres::{Client, Row};
+use tokio_postgres::Client;
 
 /// Configuration attached to an Ankh database handle.
 #[derive(Clone)]
@@ -121,124 +133,19 @@ impl AnkhDb {
         ankh_names::validate_name_format(name)
     }
 
-    /// Hash a password using the configured hashing parameters.
-    fn hash_password(&self, password: &str) -> Result<String> {
-        self.config.password_hashing.hash_password(password)
+    /// Install or verify the standalone account schema and topic catalog.
+    pub async fn bootstrap_with_topics(&mut self, topics: &[TopicSeed]) -> Result<()> {
+        Migration::standalone(topics).run(self.client_mut()).await
     }
 
-    /// Inserts a session row for an existing user using a caller-supplied
-    /// identifier.
-    async fn insert_session_for_user(
-        &self,
-        session_id: &str,
-        email: &str,
-        ttl: Duration,
-    ) -> Result<()> {
-        let user_exists = self
-            .client
-            .query_opt("SELECT 1 FROM users WHERE email = $1", &[&email])
-            .await?
-            .is_some();
-
-        if !user_exists {
-            return Err(Error::UserMissing(email.to_owned()));
-        }
-
-        let session_hash = hash_secret(session_id);
-        let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
-        let inserted = self
-            .client
-            .execute(
-                "INSERT INTO sessions (token_hash, email, expires_at)
-                 VALUES ($1, $2, CURRENT_TIMESTAMP + ($3::BIGINT * INTERVAL '1 second'))
-                 ON CONFLICT (token_hash) DO NOTHING",
-                &[&session_hash, &email, &ttl_seconds],
-            )
-            .await?;
-
-        if inserted == 0 {
-            return Err(Error::SessionExists(session_hash));
-        }
-
-        Ok(())
+    /// Install or verify standalone identity storage.
+    pub async fn bootstrap(&mut self) -> Result<()> {
+        self.bootstrap_with_topics(&[]).await
     }
 
-    /// Converts a session query row into a `Session`.
-    fn session_from_row(row: &Row) -> Session {
-        Session {
-            email: row.get(0),
-            created_at: row.get(1),
-            touched_at: row.get(2),
-            expires_at: row.get(3),
-        }
-    }
-
-    /// Apply the canonical Ankh identity schema to this database.
-    pub async fn apply_schema(&self) -> Result<()> {
-        self.client.batch_execute(schema_sql()).await?;
-        Ok(())
-    }
-
-    /// Apply the canonical Ankh identity schema to a raw Postgres client.
-    pub async fn apply_schema_to_client(client: &Client) -> Result<()> {
-        client.batch_execute(schema_sql()).await?;
-        Ok(())
-    }
-
-    /// Initialize Ankh identity metadata on a raw Postgres client.
-    pub async fn initialize_client(client: &Client) -> Result<()> {
-        migration::initialize(client, &[]).await
-    }
-
-    /// Initialize the product catalog on first installation.
-    pub async fn initialize_with_topics(&self, topics: &[TopicSeed]) -> Result<()> {
-        migration::initialize(&self.client, topics).await
-    }
-
-    /// Bootstrap a development database with its initial product catalog.
-    pub async fn bootstrap_with_topics(&self, topics: &[TopicSeed]) -> Result<()> {
-        self.apply_schema().await?;
-        self.initialize_with_topics(topics).await
-    }
-
-    /// Ensure the singleton Ankh settings row exists on a raw Postgres client.
-    pub async fn ensure_settings_row_on_client(client: &Client) -> Result<()> {
-        client
-            .execute(
-                "INSERT INTO ankh_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
-                &[],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Apply schema and initialize the database for Ankh identity operations.
-    pub async fn bootstrap(&self) -> Result<()> {
-        self.apply_schema().await?;
-        self.initialize().await?;
-        Ok(())
-    }
-
-    /// Record the current schema version and ensure singleton settings exist.
-    pub async fn initialize(&self) -> Result<()> {
-        Self::initialize_client(&self.client).await
-    }
-
-    /// Read the newest applied Ankh schema version.
+    /// Read the installed identity version.
     pub async fn version(&self) -> Result<Option<i32>> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT version FROM ankh_schema_version ORDER BY version DESC LIMIT 1",
-                &[],
-            )
-            .await?;
-        Ok(row.map(|row| row.get(0)))
-    }
-
-    /// Ensure the singleton Ankh settings row exists.
-    pub async fn ensure_settings_row(&self) -> Result<()> {
-        Self::ensure_settings_row_on_client(&self.client).await
+        component_version(self.client(), "ankh").await
     }
 
     /// Return the global identity settings.
@@ -256,7 +163,7 @@ impl AnkhDb {
         pg::user::add_user(self, username, email, password).await
     }
 
-    /// Add a user without a password, with [`LOCKED_PASSWORD_HASH`].
+    /// Add an operator test account without a password.
     ///
     /// The user cannot sign in with a password. An administrator creates the
     /// account and issues its device sessions.
@@ -264,8 +171,8 @@ impl AnkhDb {
         pg::user::add_user_without_password(self, username, email).await
     }
 
-    /// Return whether a user has no password, as an account made with
-    /// [`Self::add_user_without_password`] has.
+    /// Return whether a user is an operator test account made with
+    /// [`Self::add_user_without_password`].
     ///
     /// An unknown user is [`Error::UserMissing`].
     pub async fn password_locked(&self, user_id: UserId) -> Result<bool> {
@@ -288,7 +195,7 @@ impl AnkhDb {
     }
 
     /// Set a user's password. A user without a password gets one.
-    pub async fn set_password(&self, email: &str, password: &str) -> Result<()> {
+    pub async fn set_password(&mut self, email: &str, password: &str) -> Result<()> {
         pg::user::set_password(self, email, password).await
     }
 
@@ -409,7 +316,7 @@ impl AnkhDb {
     }
 
     /// Delete all web sessions for a user email.
-    pub async fn delete_sessions_for_email(&self, email: &str) -> Result<u64> {
+    pub async fn delete_sessions_for_email(&mut self, email: &str) -> Result<u64> {
         pg::session::delete_sessions_for_email(self, email).await
     }
 
@@ -521,6 +428,18 @@ impl AnkhDb {
     /// Revoke a sysadmin bearer token.
     pub async fn revoke_sysadmin_token(&self, token: &str) -> Result<()> {
         pg::sysadmin::revoke_sysadmin_token(self, token).await
+    }
+
+    /// Revoke the other sessions of this authenticated operator.
+    pub async fn revoke_other_sysadmin_tokens(&self, id: SysadminId, current: &str) -> Result<()> {
+        self.client
+            .execute(
+                "UPDATE sysadmin_tokens SET revoked_at = CURRENT_TIMESTAMP
+             WHERE sysadmin_id = $1 AND token_hash <> $2 AND revoked_at IS NULL",
+                &[&id.0, &hash_secret(current)],
+            )
+            .await?;
+        Ok(())
     }
 
     /// List sysadmins for admin views.
@@ -718,6 +637,42 @@ impl AnkhDb {
         pg::device::create_device_auth_grant(self, request).await
     }
 
+    /// Authorize a device from a current cookie, under the account lock.
+    pub async fn authorize_device(
+        &mut self,
+        session_id: SessionId,
+        request: DeviceAuthGrantRequest<'_>,
+    ) -> Result<CreatedDeviceAuthGrant> {
+        let tx = self.client.transaction().await?;
+        let grant = pg::device::authorize_device_in(&tx, session_id, request).await?;
+        tx.commit().await?;
+        Ok(grant)
+    }
+
+    /// Consume the grant and create one session in a single transaction.
+    pub async fn exchange_device_auth_grant(
+        &mut self,
+        code: &str,
+        code_verifier: &str,
+        ttl: Duration,
+        limit: Option<u32>,
+    ) -> Result<(CreatedDeviceSession, UserDetail)> {
+        pg::device::exchange_device_auth_grant(self, code, code_verifier, ttl, limit).await
+    }
+
+    /// Issue a session only for an active operator test account.
+    pub async fn create_operator_device_session(
+        &mut self,
+        user_id: UserId,
+        device_name: &str,
+        platform: &DevicePlatform,
+        ttl: Duration,
+        limit: Option<u32>,
+    ) -> Result<CreatedDeviceSession> {
+        pg::device::create_device_session(self, user_id, device_name, platform, ttl, limit, true)
+            .await
+    }
+
     /// Consume a device authorization grant.
     pub async fn consume_device_auth_grant(
         &mut self,
@@ -758,7 +713,8 @@ impl AnkhDb {
         ttl: Duration,
         limit: Option<u32>,
     ) -> Result<CreatedDeviceSession> {
-        pg::device::create_device_session(self, user_id, device_name, platform, ttl, limit).await
+        pg::device::create_device_session(self, user_id, device_name, platform, ttl, limit, false)
+            .await
     }
 
     /// Validate a device session bearer token, and extend its life.
@@ -789,7 +745,7 @@ impl AnkhDb {
     }
 
     /// Revoke all device sessions for a user.
-    pub async fn revoke_all_device_sessions(&self, user_id: UserId) -> Result<u64> {
+    pub async fn revoke_all_device_sessions(&mut self, user_id: UserId) -> Result<u64> {
         pg::device::revoke_all_device_sessions(self, user_id).await
     }
 
@@ -857,6 +813,6 @@ mod tests {
     /// Proves the version constant names the email subscription schema.
     #[test]
     fn schema_version_is_four() {
-        assert_eq!(ANKH_SCHEMA_VERSION, 4);
+        assert_eq!(ANKH_SCHEMA_VERSION, 5);
     }
 }

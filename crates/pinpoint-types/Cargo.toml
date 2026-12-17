@@ -1,0 +1,21 @@
+[package]
+name = "pinpoint-types"
+description = "The bug report bundle format of pinpoint."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chrono = {workspace = true, features = ["serde"]}
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+# Web clients provide the report ID and need no RNG.
+uuid = { version = "1", features = ["serde"] }
+
+[lints]
+workspace = true

@@ -10,7 +10,7 @@ function isReserved(name: string, productReserved: readonly string[]) {
   );
 }
 
-export const PASSWORD_MIN_LENGTH = 8;
+export const PASSWORD_MIN_LENGTH = 15;
 export const ORG_DISPLAY_NAME_MAX_LENGTH = 100;
 
 export function normalizeName(value: string) {
@@ -51,9 +51,10 @@ export function validateLoginIdentifier(value: string) {
 }
 
 export function validatePassword(value: string) {
-  if (value.length < PASSWORD_MIN_LENGTH) {
+  if (Array.from(value).length < PASSWORD_MIN_LENGTH) {
     return "Password too short";
   }
+  if (!value.trim()) return "Choose a less common password";
   return null;
 }
 

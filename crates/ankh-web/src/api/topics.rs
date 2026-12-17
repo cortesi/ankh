@@ -12,12 +12,13 @@ use axum::{
         StatusCode,
         header::{CACHE_CONTROL, CONTENT_TYPE, REFERRER_POLICY},
     },
+    middleware,
     response::{Html, IntoResponse, Response},
     routing,
 };
 use sha2::{Digest, Sha256};
 
-use crate::{AnkhWebState, ApiError, ApiResult, RequireSession};
+use crate::{AnkhWebState, ApiError, ApiResult, RequireSession, browser_protection};
 
 /// The unsubscribe endpoints never resolve the browser session.
 pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
@@ -53,6 +54,7 @@ pub fn email_settings_router_for_topics<S: Clone + Send + Sync + 'static>(
         .route("/api/v1/me/email-topics", routing::get(list))
         .route("/api/v1/me/email-topics/{key}", routing::put(save))
         .layer(Extension(offered))
+        .route_layer(middleware::from_fn(browser_protection))
 }
 
 /// Map storage errors to non-identifying messages.
@@ -88,7 +90,7 @@ async fn list(
         ));
     }
     let settings: EmailTopicsResponse =
-        topics::preferences(&connect(&state).await?, &session.email, &offered.0)
+        topics::preferences(&connect(&state).await?, session.user_id, &offered.0)
             .await
             .map_err(|e| refusal(&e))?;
     Ok(([(CACHE_CONTROL, "no-store")], Json(settings)))
@@ -105,7 +107,7 @@ async fn save(
     if !offered.0.contains(&key) {
         return Err(ApiError::not_found("Unknown email topic"));
     }
-    topics::save(&mut connect(&state).await?, &session.email, &key, &input)
+    topics::save(&mut connect(&state).await?, session.user_id, &key, &input)
         .await
         .map(Json)
         .map_err(|e| refusal(&e))

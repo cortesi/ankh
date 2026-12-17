@@ -4,7 +4,6 @@ use crate::{AnkhDb, AppSettings, Result};
 
 /// Returns the global application settings.
 pub async fn get_app_settings(db: &AnkhDb) -> Result<AppSettings> {
-    db.ensure_settings_row().await?;
     let row = db
         .client
         .query_one(
@@ -19,7 +18,6 @@ pub async fn get_app_settings(db: &AnkhDb) -> Result<AppSettings> {
 
 /// Updates the waitlist-enabled setting and returns the updated settings.
 pub async fn set_waitlist_enabled(db: &AnkhDb, enabled: bool) -> Result<AppSettings> {
-    db.ensure_settings_row().await?;
     let row = db
         .client
         .query_one(

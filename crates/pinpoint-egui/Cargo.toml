@@ -1,0 +1,32 @@
+[package]
+name = "pinpoint-egui"
+description = "The bug report sheet of pinpoint, drawn with egui."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chrono = {workspace = true, features = ["alloc"]}
+egui.workspace = true
+pinpoint-picker.workspace = true
+pinpoint-redact.workspace = true
+pinpoint-types.workspace = true
+png.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+egui = {workspace = true, features = ["default_fonts"]}
+egui_kittest.workspace = true
+tempfile.workspace = true
+uuid = "1"
+
+[lints]
+workspace = true

@@ -47,7 +47,7 @@ pub const DEVICE_NAME_MAX_LEN: usize = 64;
 pub const ORG_DISPLAY_NAME_MAX_LEN: usize = 100;
 
 /// Minimum accepted password length.
-pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_PASSWORD_LEN: usize = 15;
 
 /// Per-email login attempts allowed each minute.
 pub const USER_LOGIN_RATE_PER_MINUTE: u32 = 20;

@@ -2,7 +2,8 @@
 //
 // Package: ankh-cli
 // Publish: crates.io
-// Workspace dependencies: ankh-types
+// Declared features: reports
+// Workspace dependencies: ankh-types, pinpoint-types (optional)
 // Workspace dependents: none
 // Unnameable: crate::output::RenderTable
 
@@ -16,14 +17,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ankh_types::admin::{
-    AccountStateResponse, AddMemberRequest, CreateDeviceSessionRequest,
-    CreateDeviceSessionResponse, CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest,
-    CreateUserRequest, InviteUserResponse, ListDeviceSessionsResponse, ListMembersResponse,
-    ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse, ListSysadminsResponse,
-    ListUsersResponse, LoginResponse, OrgDetail, ReleaseUserRequest, ReleaseUserResponse,
-    SetRoleRequest, SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail,
-    UserTargetRequest, WhoamiResponse,
+pub use ankh_types::admin::ListUsersParams;
+use ankh_types::{
+    AccountStateKind, AdminCapabilities,
+    admin::{
+        AccountStateResponse, AddMemberRequest, CreateDeviceSessionRequest,
+        CreateDeviceSessionResponse, CreateOrgInviteRequest, CreateOrgInviteResponse,
+        CreateOrgRequest, CreateUserRequest, InviteUserResponse, ListDeviceSessionsResponse,
+        ListMembersResponse, ListOrgInvitesResponse, ListOrgsResponse, ListSessionsResponse,
+        ListSysadminsResponse, ListUsersResponse, LoginResponse, OrgDetail, ReleaseUserRequest,
+        ReleaseUserResponse, SetRoleRequest, SettingsResponse, TransferOwnershipRequest,
+        UpdateOrgRequest, UserDetail, UserInspection, UserTargetRequest, WhoamiResponse,
+    },
 };
 use chrono::{DateTime, Utc};
 use clap_builder::derive::{Args, FromArgMatches, Subcommand, ValueEnum};
@@ -35,7 +40,6 @@ use serde_core::{
     ser::Serialize,
 };
 use uuid::Uuid;
-
 /// Trait for types that can be rendered.
 pub trait Render {
     /// Render the value in the specified format.
@@ -44,6 +48,10 @@ pub trait Render {
     /// Render the value to a string in the specified format.
     fn render_to_string(&self, format: Format) -> String;
 }
+
+impl Render for CreateDeviceSessionResponse {}
+
+impl Render for CreateOrgInviteResponse {}
 
 impl<T: crate::output::RenderTable + Serialize> Render for T {}
 
@@ -55,8 +63,18 @@ impl AdminClient {
     /// POST /admin/v1/orgs/:id/members
     pub async fn add_org_member(&self, id: &str, request: &AddMemberRequest) -> crate::Result<()>;
 
+    /// Return the validated destination for diagnostics.
+    pub fn base_url(&self) -> &str;
+
     /// DELETE /admin/v1/orgs/:org_id/invites/:invite_id
     pub async fn cancel_org_invite(&self, org_id: &str, invite_id: &str) -> crate::Result<()>;
+
+    /// Query capabilities for the authenticated operator.
+    pub async fn capabilities(&self) -> crate::Result<AdminCapabilities>;
+
+    /// Show the operation and destination even in quiet mode. A generic yes
+    /// cannot authorize a different host.
+    pub fn confirm(&self, runtime: &CommonRuntime, effect: &str) -> crate::Result<()>;
 
     /// POST /admin/v1/device-sessions
     pub async fn create_device_session(
@@ -98,6 +116,9 @@ impl AdminClient {
     /// GET /admin/v1/users/:id
     pub async fn get_user(&self, id: &str) -> crate::Result<UserDetail>;
 
+    /// Inspect one exact address or UUID.
+    pub async fn inspect_user(&self, target: &str) -> crate::Result<UserInspection>;
+
     /// POST /admin/v1/users/invite
     pub async fn invite_user(&self, email: &str) -> crate::Result<InviteUserResponse>;
 
@@ -128,14 +149,14 @@ impl AdminClient {
         params: &ListSysadminsParams,
     ) -> crate::Result<ListSysadminsResponse>;
 
-    /// GET /admin/v1/users
+    /// POST private filters in the body.
     pub async fn list_users(&self, params: &ListUsersParams) -> crate::Result<ListUsersResponse>;
 
     /// POST /admin/v1/auth/login
     pub async fn login(&self, email: &str, password: &str) -> crate::Result<LoginResponse>;
 
-    /// Create a new admin client.
-    pub fn new(base_url: impl Into<String>) -> Self;
+    /// Validate the product origin and path before accepting credentials.
+    pub fn new(base_url: impl AsRef<str>) -> crate::Result<Self>;
 
     /// POST /admin/v1/users/reinstate
     pub async fn reinstate_user(
@@ -203,16 +224,17 @@ impl AdminClient {
 pub enum AuthCommand {
     /// Log in to the admin API.
     Login {
-        /// Base URL for the admin API.
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Email address for authentication (optional; prompts if omitted).
+        /// Email address. Prompts when omitted.
         #[arg(long)]
         email: Option<String>,
-        /// Password for authentication (optional; prompts if omitted).
-        #[arg(long)]
-        password: Option<String>,
+        /// Read one password line from a protected stream.
+        #[arg(long, requires = "email")]
+        password_stdin: bool,
     },
+    /// Revoke this session and clear its local credential.
+    Logout,
+    /// Revoke all other sessions of this operator.
+    RevokeOthers,
     /// Display the authenticated sysadmin identity.
     Whoami,
 }
@@ -224,6 +246,12 @@ impl Subcommand for AuthCommand {}
 /// Common top-level commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub enum CommonCommand {
+    /// Inspect background workers and request safe retries.
+    Jobs {
+        /// Job command.
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
     /// Manage email topics and releases.
     Updates {
         /// Operation to perform.
@@ -303,7 +331,7 @@ impl Deref for CommonRuntime {
 }
 
 /// Configuration file structure.
-#[derive(Debug, Default, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[derive(Default, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct Config {
     /// Default profile name to use.
     #[serde(default)]
@@ -357,7 +385,8 @@ pub enum DeviceSessionsCommand {
         /// Device session ID.
         id: String,
     },
-    /// Issue a device session to a test user, and print its bearer token.
+    /// Issue a device session to a test user, and save its token to
+    /// --token-out.
     ///
     /// Only a user made with `users create`, which has no password, can get
     /// one.
@@ -474,7 +503,13 @@ impl ValueEnum for Format {}
 /// Global options shared across Ankh-consuming admin CLIs.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct GlobalArgs {
-    /// Base URL for the admin API (overrides config).
+    /// Expected host including a non-default port for a privileged operation.
+    #[arg(long, global = true)]
+    pub expect_host: Option<String>,
+    /// New private file for a device or API token.
+    #[arg(long, global = true)]
+    pub token_out: Option<PathBuf>,
+    /// Product URL for login. On later requests it must match the saved URL.
     #[arg(long, global = true)]
     pub base_url: Option<String>,
     /// Output format.
@@ -506,6 +541,30 @@ impl GlobalArgs {
 impl Args for GlobalArgs {}
 
 impl FromArgMatches for GlobalArgs {}
+
+/// Inspect background work and request safe retries.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum JobsCommand {
+    /// List recent and unresolved jobs.
+    List,
+    /// Show one job.
+    Inspect {
+        /// Job UUID.
+        id: Uuid,
+    },
+    /// Retry eligible product work. Mail needs a fresh request.
+    Retry {
+        /// Job UUID.
+        id: Uuid,
+    },
+    /// Show account schema, live sessions, worker health and failures by
+    /// action.
+    Doctor,
+}
+
+impl FromArgMatches for JobsCommand {}
+
+impl Subcommand for JobsCommand {}
 
 /// Shared arguments for list commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -564,17 +623,6 @@ pub struct ListSysadminsParams {
     pub limit: Option<i64>,
     /// Pagination cursor.
     pub cursor: Option<String>,
-}
-
-/// Parameters for listing users.
-#[derive(Debug, Default, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct ListUsersParams {
-    /// Maximum number of users to return.
-    pub limit: Option<i64>,
-    /// Pagination cursor.
-    pub cursor: Option<String>,
-    /// Email filter.
-    pub email: Option<String>,
 }
 
 /// Control the update service.
@@ -784,10 +832,16 @@ impl ProductInfo {
 }
 
 /// A named profile with connection settings.
-#[derive(Clone, Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[derive(Clone, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct Profile {
     /// Base URL for the admin API (e.g., "http://localhost:8080").
     pub base_url: String,
+    /// Product that issued this credential.
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Destination at login, independent of editable connection settings.
+    #[serde(default)]
+    pub token_destination: Option<String>,
     /// Bearer token for authentication.
     #[serde(default)]
     pub token: Option<String>,
@@ -800,6 +854,34 @@ impl Profile {
     /// Get the token, returning an error if expired or missing.
     pub fn get_token(&self) -> crate::Result<&str>;
 }
+
+/// Preview and confirm a single release.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ReleaseArgs {
+    /// Exact email address or user UUID.
+    pub target: String,
+    /// Preview only. Never grant access or queue mail.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// UUID from a previous preview. Required for unattended release by email.
+    #[arg(long)]
+    pub expect_id: Option<Uuid>,
+}
+
+impl ReleaseArgs {
+    /// Bind this decision to the selected account. A changed address owner
+    /// must never inherit a previous approval.
+    pub async fn preview(
+        &self,
+        client: &AdminClient,
+        runtime: &CommonRuntime,
+        effect: &str,
+    ) -> crate::Result<UserInspection>;
+}
+
+impl Args for ReleaseArgs {}
+
+impl FromArgMatches for ReleaseArgs {}
 
 /// CLI result type.
 pub type Result<T> = Result<T, Error>;
@@ -859,6 +941,19 @@ pub enum SysadminsCommand {
 impl FromArgMatches for SysadminsCommand {}
 
 impl Subcommand for SysadminsCommand {}
+
+/// Reserve a private destination before minting an irretrievable credential.
+/// Never follow a symlink or overwrite previous credentials.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct TokenFile<'a> {/* private fields */}
+
+impl<'a> TokenFile<'a> {
+    /// Check the destination before requesting a token.
+    pub fn prepare(runtime: &'a CommonRuntime) -> crate::Result<Self>;
+
+    /// Persist a token in a new, owner-only file.
+    pub fn save(self, token: &str) -> crate::Result<()>;
+}
 
 /// Manage permanent topic keys within one product.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
@@ -1139,6 +1234,17 @@ pub enum UsersCommand {
         /// Filter by email.
         #[arg(long)]
         email: Option<String>,
+        /// Effective state, such as verified_waitlisted.
+        #[arg(long,value_parser=parse_state)]
+        state: Option<AccountStateKind>,
+        /// Start with the earliest account.
+        #[arg(long)]
+        oldest_first: bool,
+    },
+    /// Inspect one account by UUID or exact email address.
+    Inspect {
+        /// User email or ID.
+        target: String,
     },
     /// Get user details.
     Get {
@@ -1166,10 +1272,7 @@ pub enum UsersCommand {
         yes: bool,
     },
     /// Release a waitlisted user whose email address is verified.
-    Release {
-        /// User email or ID.
-        target: String,
-    },
+    Release(ReleaseArgs),
     /// Invite a user and bypass the waitlist.
     Invite {
         /// User email.
@@ -1206,11 +1309,18 @@ impl FromArgMatches for WaitlistCommand {}
 
 impl Subcommand for WaitlistCommand {}
 
-/// Build an authenticated admin client based on runtime configuration.
+/// Build a client for the selected operator profile.
 pub fn get_client(runtime: &CommonRuntime) -> crate::Result<AdminClient>;
 
 /// Print a message if not in quiet mode.
 pub fn info(quiet: bool, msg: &str);
+
+/// Confirm the selected destination before requesting the operator's password.
+pub async fn login(
+    runtime: &CommonRuntime,
+    email: Option<String>,
+    password: impl FnOnce() -> crate::Result<String>,
+) -> crate::Result<()>;
 
 /// Print pagination info in table mode when not quiet.
 ///
@@ -1220,3 +1330,6 @@ pub fn print_cursor(cursor: Option<&str>, format: Format, quiet: bool);
 
 /// Execute a common command with the provided runtime configuration.
 pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> crate::Result<()>;
+
+/// Build a user target from an email address or a user ID.
+pub fn user_target(target: &str) -> UserTargetRequest;

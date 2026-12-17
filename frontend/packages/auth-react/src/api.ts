@@ -1,5 +1,20 @@
 import type {
   AuthMeResponse,
+  ChangeEmailRequest,
+  ChangePasswordRequest,
+  ClosurePreview,
+  DeviceAuthorizationDetails,
+  DeviceAuthorizationResponse,
+  DeviceConfirmationRequest,
+  PublicCapabilities,
+  PendingInvitation,
+  ReauthenticateRequest,
+  SignupAnswer,
+  VerificationRequest,
+  VerifyEmailRequest,
+  VerifyEmailResponse,
+  VerificationStatus,
+  WebSessionsResponse,
   CreateOrgInput,
   DeviceSessionInfo,
   EmailTopicPreference,
@@ -41,11 +56,12 @@ export type JsonRequest = <T>(path: string, init?: RequestInit) => Promise<T>;
 export interface AnkhAuthApi {
   signup(request: SignupRequest): Promise<UserInfo>;
   login(request: LoginRequest): Promise<UserInfo>;
-  logout(): Promise<void>;
+  logout(userId?: string): Promise<void>;
   getCurrentUser(): Promise<AuthMeResponse>;
-  getWaitlistStatus(): Promise<boolean>;
-  verifyEmail(token: string): Promise<void>;
-  resendVerification(): Promise<void>;
+  getWaitlistStatus(): Promise<WaitlistStatusResponse>;
+  verifyEmail(input: VerifyEmailRequest): Promise<VerifyEmailResponse>;
+  verificationStatus(userId?: string): Promise<VerificationStatus>;
+  resendVerification(userId?: string): Promise<void>;
   requestPasswordReset(email: string): Promise<void>;
   validateResetToken(token: string): Promise<boolean>;
   resetPassword(token: string, newPassword: string): Promise<void>;
@@ -62,16 +78,19 @@ export interface AnkhOrgApi {
   listOrgInvites(id: string): Promise<InviteInfo[]>;
   inviteToOrg(id: string, inviteEmail: string): Promise<InviteInfo>;
   cancelInvite(orgId: string, inviteId: string): Promise<void>;
+  beginOrgInvite(token: string): Promise<PendingInvitation>;
   getOrgInviteDetails(token: string): Promise<OrgInviteDetails>;
-  acceptOrgInvite(token: string): Promise<OrgInfo>;
+  acceptOrgInvite(token: string, id?: string): Promise<OrgInfo>;
 }
 
 export interface AnkhDeviceSessionApi {
-  listDeviceSessions(): Promise<DeviceSessionInfo[]>;
-  revokeDeviceSession(id: string): Promise<void>;
+  listDeviceSessions(userId?: string): Promise<DeviceSessionInfo[]>;
+  revokeDeviceSession(id: string, userId?: string): Promise<void>;
 }
 
 export interface AnkhApi {
+  account: ReturnType<typeof accountApi>;
+  authorization: ReturnType<typeof authorizationApi>;
   auth: AnkhAuthApi;
   emailTopics: {
     list(): Promise<EmailTopicsResponse>;
@@ -85,6 +104,8 @@ export function createJsonRequest(fetchImpl: typeof fetch = fetch): JsonRequest 
   return async function jsonRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetchImpl(path, {
       credentials: "same-origin",
+      referrerPolicy: "no-referrer",
+      cache: "no-store",
       ...init,
       headers: {
         "Content-Type": "application/json",
@@ -93,6 +114,9 @@ export function createJsonRequest(fetchImpl: typeof fetch = fetch): JsonRequest 
     });
 
     if (!response.ok) {
+      if (response.status === 503) {
+        throw new ApiError(503, "Service temporarily unavailable. Please try again shortly.");
+      }
       const payload = await parseErrorPayload(response);
       throw new ApiError(
         response.status,
@@ -111,15 +135,19 @@ export function createJsonRequest(fetchImpl: typeof fetch = fetch): JsonRequest 
 
 export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhApi {
   return {
+    account: accountApi(request),
+    authorization: authorizationApi(request),
     auth: {
       signup: (body) => post<UserInfo>(request, "/api/v1/auth/signup", body),
       login: (body) => post<UserInfo>(request, "/api/v1/auth/login", body),
-      logout: () => post<void>(request, "/api/v1/auth/logout", {}),
+      logout: (id) => post<void>(request, "/api/v1/auth/logout", {}, id),
       getCurrentUser: () => request<AuthMeResponse>("/api/v1/auth/me"),
-      getWaitlistStatus: async () =>
-        (await request<WaitlistStatusResponse>("/api/v1/auth/waitlist-status")).waitlist_enabled,
-      verifyEmail: (token) => post<void>(request, "/api/v1/auth/verify-email", { token }),
-      resendVerification: () => post<void>(request, "/api/v1/auth/resend-verification", {}),
+      getWaitlistStatus: () => request<WaitlistStatusResponse>("/api/v1/auth/waitlist-status"),
+      verifyEmail: (input) =>
+        post<VerifyEmailResponse>(request, "/api/v1/auth/verify-email", input),
+      verificationStatus: (id) =>
+        request<VerificationStatus>("/api/v1/auth/verification-status", accountScope(id)),
+      resendVerification: (id) => post<void>(request, "/api/v1/auth/resend-verification", {}, id),
       requestPasswordReset: (email) =>
         post<void>(request, "/api/v1/auth/forgot-password", { email }),
       validateResetToken: async (token) =>
@@ -167,15 +195,21 @@ export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhA
           `/api/v1/orgs/${encodeURIComponent(orgId)}/invites/${encodeURIComponent(inviteId)}`,
           { method: "DELETE" },
         ),
+      beginOrgInvite: (token) =>
+        post<PendingInvitation>(request, "/api/v1/org-invites", {
+          token,
+        } satisfies VerificationRequest),
       getOrgInviteDetails: (token) =>
         request<OrgInviteDetails>(`/api/v1/org-invites/${encodeURIComponent(token)}`),
-      acceptOrgInvite: (token) =>
-        post<OrgInfo>(request, `/api/v1/org-invites/${encodeURIComponent(token)}/accept`, {}),
+      acceptOrgInvite: (token, id) =>
+        post<OrgInfo>(request, `/api/v1/org-invites/${encodeURIComponent(token)}/accept`, {}, id),
     },
     deviceSessions: {
-      listDeviceSessions: () => request<DeviceSessionInfo[]>("/api/v1/device-sessions"),
-      revokeDeviceSession: (id) =>
+      listDeviceSessions: (id) =>
+        request<DeviceSessionInfo[]>("/api/v1/device-sessions", accountScope(id)),
+      revokeDeviceSession: (id, userId) =>
         request<void>(`/api/v1/device-sessions/${encodeURIComponent(id)}`, {
+          ...accountScope(userId),
           method: "DELETE",
         }),
     },
@@ -189,8 +223,13 @@ export function asMessage(caught: unknown) {
   return "Something went wrong";
 }
 
-function post<T>(request: JsonRequest, path: string, body: unknown) {
+function accountScope(id?: string) {
+  return id ? { headers: { "X-Ankh-User": id } } : {};
+}
+
+function post<T>(request: JsonRequest, path: string, body: unknown, id?: string) {
   return request<T>(path, {
+    ...accountScope(id),
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -211,4 +250,53 @@ async function safeJson<T>(response: Response): Promise<T | null> {
     return null;
   }
   return JSON.parse(text) as T;
+}
+
+function authorizationApi(request: JsonRequest) {
+  const url = "/api/v1/device/authorize";
+  return {
+    read: (id: string) => request<DeviceAuthorizationDetails>(`${url}/${encodeURIComponent(id)}`),
+    confirm: (body: DeviceConfirmationRequest) =>
+      post<DeviceAuthorizationResponse>(request, url, body),
+    cancel: (id: string) =>
+      request<DeviceAuthorizationResponse>(`${url}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+  };
+}
+
+function accountApi(request: JsonRequest) {
+  return {
+    capabilities: () => request<PublicCapabilities>("/api/v1/auth/capabilities"),
+    confirmEmail: (body: VerificationRequest) =>
+      post<void>(request, "/api/v1/auth/confirm-email-change", body),
+    sessions: (id: string, cursor?: string) =>
+      request<WebSessionsResponse>(
+        "/api/v1/sessions" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""),
+        accountScope(id),
+      ),
+    revoke: (id: string, session: string) =>
+      request<void>(`/api/v1/sessions/${encodeURIComponent(session)}`, {
+        method: "DELETE",
+        ...accountScope(id),
+      }),
+    logoutEverywhere: (id: string) => post<void>(request, "/api/v1/auth/logout-everywhere", {}, id),
+    authenticate: (id: string, body: ReauthenticateRequest) =>
+      post<void>(request, "/api/v1/auth/reauthenticate", body, id),
+    changePassword: (id: string, body: ChangePasswordRequest) =>
+      post<void>(request, "/api/v1/auth/change-password", body, id),
+    changeEmail: (id: string, body: ChangeEmailRequest) =>
+      post<void>(request, "/api/v1/auth/change-email", body, id),
+    answer: (id: string) =>
+      request<SignupAnswer | null>("/api/v1/auth/signup-answer", accountScope(id)),
+    updateAnswer: (id: string, body: SignupAnswer) =>
+      request<void>("/api/v1/auth/signup-answer", {
+        method: "PUT",
+        body: JSON.stringify(body),
+        ...accountScope(id),
+      }),
+    preview: (id: string) => request<ClosurePreview>("/api/v1/account/closure", accountScope(id)),
+    close: (id: string) =>
+      request<void>("/api/v1/account/closure", { method: "DELETE", ...accountScope(id) }),
+  };
 }

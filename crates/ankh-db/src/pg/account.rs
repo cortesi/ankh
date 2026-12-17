@@ -1,7 +1,7 @@
 //! Account state operations.
 //!
 //! Each operation folds the stored columns into an [`AccountState`] with
-//! [`AccountState::from_columns`], applies one event with [`transition`], and
+//! [`AccountState::from_facts`], applies one event with [`transition`], and
 //! writes the result. [`apply_account_event`] writes with a compare-and-set
 //! on the columns that it read, so a concurrent change makes it read again.
 //! [`suspend_user`] locks the user row in a transaction, because it also
@@ -9,13 +9,12 @@
 
 use std::result;
 
-use ankh_types::AccountStateKind;
 use chrono::{DateTime, Utc};
 use tokio_postgres::{GenericClient, Row};
 
 use crate::{
     AccountError, AccountEvent, AccountState, AnkhDb, DeviceSessionId, Error, Result, UserId,
-    account::transition,
+    account::transition, operations,
 };
 
 /// Result of one applied account event.
@@ -48,19 +47,15 @@ pub struct Suspension {
 }
 
 /// Column list that [`account_from_row`] reads, starting at `offset`.
-pub const ACCOUNT_COLUMNS: &str =
-    "u.account_state, u.verified_at, u.suspended_at, u.suspended_from";
+pub const ACCOUNT_COLUMNS: &str = "u.verified_at, u.waitlisted, u.suspended_at";
 
-/// Fold the four account columns of a row, starting at `offset`.
+/// Read the three stored facts from the query row.
 pub fn account_from_row(row: &Row, offset: usize) -> Result<AccountState> {
-    let state: String = row.get(offset);
-    let suspended_from: Option<String> = row.get(offset + 3);
-    AccountState::from_columns(
-        state.as_str(),
-        row.get(offset + 1),
-        row.get(offset + 2),
-        suspended_from.as_deref(),
-    )
+    Ok(AccountState::from_facts(
+        row.try_get(offset)?,
+        row.try_get(offset + 1)?,
+        row.try_get(offset + 2)?,
+    ))
 }
 
 /// Selector for the user that an account operation changes.
@@ -74,7 +69,7 @@ pub enum UserRef<'a> {
 
 impl UserRef<'_> {
     /// Return the name used in a missing-user error.
-    fn missing(self) -> Error {
+    pub(super) fn missing(self) -> Error {
         match self {
             Self::Email(email) => Error::UserMissing(email.to_owned()),
             Self::Id(id) => Error::UserMissing(id.to_string()),
@@ -133,22 +128,19 @@ async fn write_state<C: GenericClient>(
     let updated = client
         .execute(
             "UPDATE users
-             SET account_state = $2, verified_at = $3, suspended_at = $4, suspended_from = $5
+             SET verified_at = $2, waitlisted = $3, suspended_at = $4
              WHERE id = $1
-               AND account_state = $6
-               AND verified_at IS NOT DISTINCT FROM $7
-               AND suspended_at IS NOT DISTINCT FROM $8
-               AND suspended_from IS NOT DISTINCT FROM $9",
+               AND verified_at IS NOT DISTINCT FROM $5
+               AND waitlisted = $6
+               AND suspended_at IS NOT DISTINCT FROM $7",
             &[
                 &user_id.0,
-                &new.state.as_str(),
                 &new.verified_at,
+                &new.waitlisted,
                 &new.suspended_at,
-                &new.suspended_from.map(AccountStateKind::as_str),
-                &old.state.as_str(),
                 &old.verified_at,
+                &old.waitlisted,
                 &old.suspended_at,
-                &old.suspended_from.map(AccountStateKind::as_str),
             ],
         )
         .await?;
@@ -165,6 +157,12 @@ pub async fn apply_account_event(
     user: UserRef<'_>,
     event: AccountEvent,
 ) -> result::Result<AccountChange, AccountError> {
+    if matches!(event, AccountEvent::Suspend { .. }) {
+        return Err(Error::PermissionDenied(
+            "suspend through suspend_user to revoke credentials".into(),
+        )
+        .into());
+    }
     loop {
         let (user_id, email, before) = load(&**db.client, user, false).await?;
         let after = transition(before, event)?;
@@ -193,23 +191,7 @@ pub async fn suspend_user(
     let (user_id, email, before) = load(&*tx, user, true).await?;
     let after = transition(before, AccountEvent::Suspend { at })?;
     write_state(&*tx, user_id, before, after).await?;
-    let web_sessions_revoked = tx
-        .execute("DELETE FROM sessions WHERE email = $1", &[&email])
-        .await
-        .map_err(Error::from)?;
-    let device_session_ids = tx
-        .query(
-            "UPDATE device_sessions
-             SET revoked_at = CURRENT_TIMESTAMP
-             WHERE user_id = $1 AND revoked_at IS NULL
-             RETURNING id",
-            &[&user_id.0],
-        )
-        .await
-        .map_err(Error::from)?
-        .iter()
-        .map(|row| DeviceSessionId(row.get(0)))
-        .collect();
+    let (web_sessions_revoked, device_session_ids) = operations::revoke(&tx, user_id).await?;
     tx.commit().await.map_err(Error::from)?;
     Ok(Suspension {
         user_id,

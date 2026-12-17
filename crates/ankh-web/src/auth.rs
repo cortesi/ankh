@@ -2,20 +2,26 @@
 
 use std::{
     hash::Hash,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use ankh_constants::SESSION_TOUCH_STALE_AFTER;
-use ankh_db::{DeviceSession, Error as DbError, Session, UserRef};
+use ankh_db::{DeviceSession, Error as DbError, Session};
+use ankh_types::{InactiveState, UserId};
 use axum::{
-    extract::FromRequestParts,
+    Extension,
+    extract::{ConnectInfo, FromRequestParts, Request},
     http::{
-        HeaderMap, HeaderValue,
-        header::{AUTHORIZATION, COOKIE, HeaderName, SET_COOKIE},
+        Extensions, HeaderMap, HeaderValue, Method,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, COOKIE, HeaderName, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+        },
         request::Parts,
     },
+    middleware::Next,
+    response::{IntoResponse, Response},
 };
 use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
 
@@ -47,6 +53,16 @@ pub struct RateLimiters {
     /// Per-IP device authorization exchange limiter (`None` for absent or
     /// unparseable client IP headers).
     device_exchange_by_ip: DefaultKeyedRateLimiter<Option<IpAddr>>,
+    /// Global limit on new pending actions.
+    device_start_global: DefaultDirectRateLimiter,
+    /// Global limit on exchanges of device authorization codes.
+    device_exchange_global: DefaultDirectRateLimiter,
+    /// Login limit for each operator email address.
+    admin_login_by_email: DefaultKeyedRateLimiter<String>,
+    /// Update submission limit for each operator.
+    admin_update_by_id: DefaultKeyedRateLimiter<String>,
+    /// Update submission limit across all operators.
+    admin_update_global: DefaultDirectRateLimiter,
     /// Global sysadmin login limiter.
     admin_login_global: DefaultDirectRateLimiter,
     /// Counter driving periodic idle-key cleanup without background tasks.
@@ -69,6 +85,19 @@ impl RateLimiters {
             )),
             device_exchange_by_ip: RateLimiter::keyed(Quota::per_minute(
                 config.device_auth_exchange_per_minute,
+            )),
+            device_start_global: RateLimiter::direct(Quota::per_minute(
+                config.user_login_global_per_minute,
+            )),
+            device_exchange_global: RateLimiter::direct(Quota::per_minute(
+                config.user_login_global_per_minute,
+            )),
+            admin_login_by_email: RateLimiter::keyed(Quota::per_minute(
+                config.user_login_per_minute,
+            )),
+            admin_update_by_id: RateLimiter::keyed(Quota::per_minute(config.user_login_per_minute)),
+            admin_update_global: RateLimiter::direct(Quota::per_minute(
+                config.admin_login_global_per_minute,
             )),
             admin_login_global: RateLimiter::direct(Quota::per_minute(
                 config.admin_login_global_per_minute,
@@ -98,6 +127,9 @@ impl RateLimiters {
         global: &DefaultDirectRateLimiter,
         key: &str,
     ) -> Result<(), ApiError> {
+        if key.len() > 320 {
+            return Err(ApiError::bad_request("Identifier too long"));
+        }
         self.maybe_prune_keyed(by_key);
         if by_key.check_key(&key.to_owned()).is_err() {
             return Err(rate_limited());
@@ -126,28 +158,84 @@ impl RateLimiters {
     /// Apply the per-IP device token exchange rate limit.
     pub fn check_device_exchange(&self, ip: Option<IpAddr>) -> Result<(), ApiError> {
         self.maybe_prune_keyed(&self.device_exchange_by_ip);
-        if self.device_exchange_by_ip.check_key(&ip).is_err() {
+        if self.device_exchange_by_ip.check_key(&ip).is_err()
+            || self.device_exchange_global.check().is_err()
+        {
             return Err(too_many_requests("too many auth attempts"));
         }
         Ok(())
     }
 
-    /// Apply the global sysadmin login rate limit.
-    pub fn check_admin_login(&self) -> Result<(), AdminError> {
-        if self.admin_login_global.check().is_err() {
-            return Err(AdminError::rate_limited("too many login attempts"));
-        }
-        Ok(())
+    /// Limit pending action creation independently of token exchange.
+    pub fn check_action_start(&self) -> Result<(), ApiError> {
+        self.device_start_global.check().map_err(|_| rate_limited())
+    }
+
+    /// Limit admin login by identifier and instance.
+    pub fn check_admin_login(&self, email: &str) -> Result<(), AdminError> {
+        self.check_keyed_and_global(&self.admin_login_by_email, &self.admin_login_global, email)
+            .map_err(|_| AdminError::rate_limited("too many login attempts"))
+    }
+
+    /// Limit submissions by operator and instance.
+    pub fn check_admin_update(&self, operator: &str) -> Result<(), AdminError> {
+        self.check_keyed_and_global(
+            &self.admin_update_by_id,
+            &self.admin_update_global,
+            operator,
+        )
+        .map_err(|_| AdminError::rate_limited("too many update requests"))
     }
 }
 
-/// Current unix epoch timestamp in seconds.
-#[must_use]
-pub fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::from_secs(0))
-        .as_secs()
+/// Only trust the peer supplied by the server. Forwarded headers can come
+/// from clients. Without transport metadata, share the unknown-peer bucket.
+pub fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.0.ip())
+}
+
+/// Protect browser routes, including HTML forms and multipart mutations.
+/// Mount bearer-only product APIs separately from this middleware.
+pub async fn browser_protection(
+    Extension(state): Extension<AnkhWebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = if allowed_origin(&request, state.origin()) {
+        next.run(request).await
+    } else {
+        ApiError::forbidden("Request origin does not match this site").into_response()
+    };
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+/// Require one matching Origin for writes that accept browser credentials.
+fn allowed_origin(request: &Request, origin: &str) -> bool {
+    let method = request.method();
+    let path = request.uri().path();
+    if method.is_safe()
+        || (*method == Method::POST
+            && (path == "/api/v1/device/token"
+                || path
+                    .strip_prefix("/api/v1/email/unsubscribe/")
+                    .is_some_and(|token| !token.is_empty() && !token.contains('/'))))
+        || (*method == Method::DELETE && path == "/api/v1/device/session")
+    {
+        return true;
+    }
+    let mut origins = request.headers().get_all(ORIGIN).iter();
+    origins
+        .next()
+        .is_some_and(|value| value.as_bytes() == origin.as_bytes())
+        && origins.next().is_none()
 }
 
 /// Create a bad-request error with a message.
@@ -217,7 +305,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
 }
 
 /// Build the raw `Set-Cookie` header value for a session token.
-fn session_cookie_header(
+pub fn session_cookie_header(
     session_token: &str,
     config: &CookieConfig,
     max_age: Duration,
@@ -272,7 +360,7 @@ where
             .touch_session_if_stale(session_id.as_str(), SESSION_TOUCH_STALE_AFTER)
             .await
         {
-            Ok(session) => Some(session),
+            Ok(session) => (!session.state.is_suspended()).then_some(session),
             Err(DbError::SessionMissing(_)) => None,
             Err(err) => return Err(ApiError::internal(err.to_string())),
         };
@@ -300,48 +388,73 @@ where
     }
 }
 
-/// Extractor that requires a valid web session for a user who is neither
-/// waitlisted nor suspended.
-///
-/// Resolves the session like [`RequireSession`], then rejects with 403 when the
-/// account is waitlisted or suspended. An unverified account passes. Use this
-/// on product routes that a waitlisted user must not reach; use
-/// [`RequireSession`] for routes a waitlisted user still needs (e.g. `me`,
-/// `logout`, waitlist status).
-pub struct RequireActiveUser(
-    /// Session data for the authenticated, non-waitlisted, non-suspended user.
-    pub Session,
-);
+/// A signed-in account that has left the waitlist. Verification can be pending.
+pub struct RequireReleasedUser(pub Session);
 
-impl<S> FromRequestParts<S> for RequireActiveUser
-where
-    S: Send + Sync,
-{
+impl<S: Send + Sync> FromRequestParts<S> for RequireReleasedUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Some(web_state) = parts.extensions.get::<AnkhWebState>().cloned() else {
-            return Err(ApiError::internal("missing Ankh web state"));
-        };
         let RequireSession(session) = RequireSession::from_request_parts(parts, state).await?;
-
-        let db = web_state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let account = db
-            .account_state(UserRef::Email(session.email.as_str()))
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        if account.is_suspended() {
-            return Err(ApiError::forbidden(errors::SUSPENDED));
+        if session.state.is_waitlisted() {
+            return Err(ApiError::inactive(InactiveState::Waitlisted));
         }
-        if account.is_waitlisted() {
-            return Err(ApiError::forbidden(errors::WAITLISTED));
-        }
-
         Ok(Self(session))
+    }
+}
+
+/// A verified, released account with a valid browser session.
+pub struct RequireActiveUser(pub Session);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequireActiveUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let RequireSession(session) = RequireSession::from_request_parts(parts, state).await?;
+        if let Some(reason) = session.state.inactive_state() {
+            return Err(ApiError::inactive(reason));
+        }
+        Ok(Self(session))
+    }
+}
+
+/// The credential Ankh accepted for a mixed read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialKind {
+    /// A web session cookie.
+    Browser,
+    /// A device bearer token.
+    Device,
+}
+
+/// Identify the account on a read that explicitly accepts either credential.
+/// A valid browser session wins even if a different device owner is present.
+pub struct BrowserOrDevice {
+    /// Immutable identifier of the authenticated account.
+    pub user_id: UserId,
+    /// Credential to which product permissions apply.
+    pub kind: CredentialKind,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for BrowserOrDevice {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if !matches!(parts.method, Method::GET | Method::HEAD) {
+            return Err(ApiError::forbidden("Mixed credentials are for reads only"));
+        }
+        if let AuthSession(Some(session)) = AuthSession::from_request_parts(parts, state).await? {
+            return Ok(Self {
+                user_id: session.user_id,
+                kind: CredentialKind::Browser,
+            });
+        }
+        let DeviceBearerSession(session) =
+            DeviceBearerSession::from_request_parts(parts, state).await?;
+        Ok(Self {
+            user_id: session.user_id,
+            kind: CredentialKind::Device,
+        })
     }
 }
 
@@ -494,19 +607,71 @@ mod tests {
             assert!(first.check_signup("alice@example.com").is_ok());
             assert!(first.check_password_reset("alice@example.com").is_ok());
             assert!(first.check_device_exchange(ip).is_ok());
-            assert!(first.check_admin_login().is_ok());
+            assert!(first.check_admin_login("operator@example.com").is_ok());
         }
         assert!(first.check_login("alice@example.com").is_err());
         assert!(first.check_signup("alice@example.com").is_err());
         assert!(first.check_password_reset("alice@example.com").is_err());
         assert!(first.check_device_exchange(ip).is_err());
-        assert!(first.check_admin_login().is_err());
+        assert!(first.check_admin_login("operator@example.com").is_err());
 
         // Second instance starts fresh for every limiter.
         assert!(second.check_login("alice@example.com").is_ok());
         assert!(second.check_signup("alice@example.com").is_ok());
         assert!(second.check_password_reset("alice@example.com").is_ok());
         assert!(second.check_device_exchange(ip).is_ok());
-        assert!(second.check_admin_login().is_ok());
+        assert!(second.check_admin_login("operator@example.com").is_ok());
+    }
+
+    #[test]
+    fn mutation_origin_is_exact_for_forms_and_json() {
+        use axum::{
+            body::Body,
+            http::{Request, header::ORIGIN},
+        };
+        for path in [
+            "/api/v1/auth/login",
+            "/api/v1/auth/logout",
+            "/api/v1/device/authorize",
+            "/upload",
+        ] {
+            for content_type in [
+                "application/json",
+                "application/x-www-form-urlencoded",
+                "multipart/form-data; boundary=x",
+            ] {
+                let mut request = Request::post(path)
+                    .header("content-type", content_type)
+                    .body(Body::empty())
+                    .unwrap();
+                let origin = "http://127.0.0.1:52700";
+                assert!(!super::allowed_origin(&request, origin));
+                for bad in [
+                    "null",
+                    "http://127.0.0.1:52701",
+                    "http://127.0.0.1:52700.example.org",
+                ] {
+                    request
+                        .headers_mut()
+                        .insert(ORIGIN, HeaderValue::from_static(bad));
+                    assert!(!super::allowed_origin(&request, origin));
+                }
+                request
+                    .headers_mut()
+                    .insert(ORIGIN, HeaderValue::from_static(origin));
+                assert!(super::allowed_origin(&request, origin));
+                request
+                    .headers_mut()
+                    .append(ORIGIN, HeaderValue::from_static(origin));
+                assert!(!super::allowed_origin(&request, origin));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_identifiers_do_not_allocate_limiter_keys() {
+        let limits = RateLimiters::new(&RateLimitConfig::default());
+        assert!(limits.check_login(&"a".repeat(321)).is_err());
+        assert_eq!(limits.login_by_email.len(), 0);
     }
 }

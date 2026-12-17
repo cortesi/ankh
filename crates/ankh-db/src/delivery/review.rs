@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{
     Confirmation, Error, Settings, active_release, check_draft, control, drop_draft, enabled,
 };
+use crate::jobs;
 
 /// Scope of an inspection. A request ID selects a direct test.
 #[derive(Clone, Copy)]
@@ -59,7 +60,7 @@ async fn direct(
     lock: bool,
 ) -> Result<Vec<Target>, Error> {
     let suffix = if lock { "FOR NO KEY UPDATE" } else { "" };
-    let sql = format!("SELECT id,email,account_state FROM users WHERE id=$1 {suffix}");
+    let sql = format!("SELECT id,email,account_state FROM account_standing WHERE id=$1 {suffix}");
     let row = tx.query_opt(&sql, &[&user]).await?;
     Ok(row
         .into_iter()
@@ -121,7 +122,7 @@ async fn live(
              WHEN lower(btrim(u.email))<>lower(btrim(coalesce(r.account_address,s.address))) THEN 'address-mismatch' END,
         coalesce((SELECT max(attempt_no) FROM email_attempts WHERE recipient_id=r.id),0)
         FROM email_recipients r LEFT JOIN email_subscriptions s ON s.id=r.subscription_id
-        JOIN users u ON u.id=coalesce(r.account_id,s.user_id)
+        JOIN account_standing u ON u.id=coalesce(r.account_id,s.user_id)
         WHERE r.release_id=$1 AND r.test_id IS NULL AND
         (CASE WHEN $2::uuid IS NULL THEN r.state IN ('pending','frozen') ELSE r.id=$2 END)
         ORDER BY u.id,r.id",
@@ -299,6 +300,7 @@ pub async fn dry_run(
         "SELECT r.*, r.exclusions::text AS excluded,
         t.retired_at IS NULL AS active, coalesce(c.mode,'off') AS mode,
         c.next_claim_at>now() AS limited,
+        coalesce((SELECT paused FROM worker_control WHERE id=1),true) AS paused,
         EXISTS(SELECT FROM email_recipients WHERE release_id=r.id AND test_id IS NOT NULL AND state='in-flight') AS testing
         FROM email_releases r JOIN email_topics t ON t.key=r.topic
         LEFT JOIN email_dispatch_control c ON c.singleton WHERE r.id=$1",
@@ -335,6 +337,9 @@ pub async fn dry_run(
     }
     let mode: &str = row.get("mode");
     let mut blockers = Vec::new();
+    if row.get::<_, bool>("paused") {
+        blockers.push("maintenance")
+    }
     if mode == "off" || (!test && mode != "live") {
         blockers.push("mode")
     }
@@ -388,6 +393,9 @@ pub async fn confirm(
     guard(&tx, &row, &targets, review.only_user, false).await?;
     if hash(&row, actor, review.host, None, review.only_user, &targets) != review.hash {
         return Err(Error::Conflict);
+    }
+    if !jobs::budget(&tx, &format!("batch/{actor}"), 60).await? {
+        return Err(Error::Budget);
     }
     targets.sort_by_key(|t| t.recipient);
     let ids: Vec<_> = targets.iter().filter_map(|t| t.recipient).collect();

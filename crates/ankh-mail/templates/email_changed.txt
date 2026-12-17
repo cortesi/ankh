@@ -1,0 +1,5 @@
+Subject: Your {app_name} email address changed
+---
+Your account now uses a different email address.
+
+If you did not make this change, contact {support_address}.

@@ -5,7 +5,11 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+reports = ["dep:pinpoint-types"]
+
 [dependencies]
+pinpoint-types = { workspace = true, optional = true }
 ankh-constants = { version = "0.0.1", path = "../ankh-constants" }
 ankh-db = { version = "0.0.1", path = "../ankh-db" }
 ankh-types = { version = "0.0.1", path = "../ankh-types" }

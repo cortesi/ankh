@@ -1,7 +1,7 @@
 //! Shared device session administration handlers.
 
 use ankh_constants::DEVICE_SESSION_TTL;
-use ankh_db::{DevicePlatform, DeviceSessionStatus, Error as DbError, UserId, UserRef};
+use ankh_db::{DevicePlatform, DeviceSessionStatus, Error as DbError, UserId};
 use ankh_types::admin::{
     CreateDeviceSessionRequest, CreateDeviceSessionResponse, ListDeviceSessionsResponse,
 };
@@ -21,8 +21,12 @@ use super::{
     ids::{parse_device_session_id, parse_user_id},
     middleware::SysadminAuth,
     pagination::{clamp_limit, default_limit, validate_cursor},
+    users::operator,
 };
-use crate::{AnkhWebState, DeviceSessionsRevoked, services::device_sessions::validate_device_name};
+use crate::{
+    AnkhWebState,
+    services::{auth::dispatch_revocation, device_sessions::validate_device_name},
+};
 
 /// Query parameters for listing device sessions.
 #[derive(Debug, Deserialize)]
@@ -141,34 +145,8 @@ async fn create_device_session_inner(
         .get()
         .await
         .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-    let locked = db
-        .password_locked(user_id)
-        .await
-        .map_err(|error| match error {
-            DbError::UserMissing(_) => AdminError::not_found("user not found"),
-            _ => AdminError::internal(format!("get user error: {error}")),
-        })?;
-    if !locked {
-        return Err(AdminError::conflict(
-            "device sessions can be issued only for an account without a password, \
-             made with `users create`",
-        ));
-    }
-    let account = db
-        .account_state(UserRef::Id(user_id))
-        .await
-        .map_err(|error| match error {
-            DbError::UserMissing(_) => AdminError::not_found("user not found"),
-            _ => AdminError::internal(format!("account state error: {error}")),
-        })?;
-    if let Some(inactive) = account.inactive_state() {
-        return Err(AdminError::conflict(format!(
-            "account is {}",
-            inactive.as_str()
-        )));
-    }
     let created = db
-        .create_device_session_with_limit(
+        .create_operator_device_session(
             user_id,
             device_name,
             platform,
@@ -177,6 +155,11 @@ async fn create_device_session_inner(
         )
         .await
         .map_err(|error| match error {
+            DbError::UserMissing(_) => AdminError::not_found("user not found"),
+            DbError::AccountInactive(inactive) => {
+                AdminError::conflict(format!("account is {}", inactive.as_str()))
+            }
+            DbError::PermissionDenied(message) => AdminError::conflict(message),
             DbError::DeviceSessionLimitReached(_) => {
                 AdminError::conflict("device session limit reached")
             }
@@ -197,33 +180,14 @@ pub async fn revoke_device_session(
     Path(id): Path<String>,
 ) -> AdminResult<impl IntoResponse> {
     let session_id = parse_device_session_id(id.as_str())?;
-    let result: AdminResult<_> = async {
-        let db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-        let session = db
-            .get_device_session(session_id)
-            .await
-            .map_err(|error| match error {
-                DbError::DeviceSessionMissing(_) => {
-                    AdminError::not_found("device session not found")
-                }
-                _ => AdminError::internal(format!("get device session error: {error}")),
-            })?;
-        db.revoke_device_session_by_id(session_id)
-            .await
-            .map_err(|error| match error {
-                DbError::DeviceSessionMissing(_) => {
-                    AdminError::not_found("device session not found")
-                }
-                _ => AdminError::internal(format!("revoke device session error: {error}")),
-            })?;
-        Ok(session.user_id)
-    }
-    .await;
-
+    let result = state
+        .accounts()
+        .revoke_device(
+            ankh_core::DeviceActor::Admin(operator(admin.id, &ctx)),
+            session_id,
+        )
+        .await
+        .map_err(AdminError::from);
     let audit_result = AdminAuditResult::from(result.is_ok());
     emit_admin_audit(
         &state,
@@ -238,16 +202,6 @@ pub async fn revoke_device_session(
     )
     .await;
 
-    let user_id = result?;
-    if let Err(error) = state
-        .hooks()
-        .on_device_sessions_revoked(DeviceSessionsRevoked {
-            user_id,
-            session_ids: vec![session_id],
-        })
-        .await
-    {
-        state.record_hook_failure("on_device_sessions_revoked", error);
-    }
+    dispatch_revocation(&state, result?).await;
     Ok(StatusCode::NO_CONTENT)
 }

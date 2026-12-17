@@ -6,6 +6,8 @@ mod conversions;
 mod device_sessions;
 mod error;
 mod ids;
+mod inspection;
+mod jobs;
 mod middleware;
 mod namespaces;
 mod orgs;

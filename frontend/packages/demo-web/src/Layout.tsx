@@ -70,7 +70,11 @@ export function Layout({ children }: PropsWithChildren) {
                 <span className="demo-user">{user.username}</span>
                 <Button
                   onClick={async () => {
-                    await logout();
+                    try {
+                      await logout();
+                    } catch {
+                      return;
+                    }
                     navigate("/login");
                   }}
                   size="sm"

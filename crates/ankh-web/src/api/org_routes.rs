@@ -1,10 +1,10 @@
 //! Organization handlers for `/api/v1`.
 
-use axum::{Extension, Json, extract::Path};
+use axum::{Extension, Json, extract::Path, http::HeaderMap};
 use serde::Deserialize;
 
 use crate::{
-    AnkhWebState, RequireActiveUser, RequireSession,
+    AnkhWebState, RequireActiveUser, RequireReleasedUser, RequireSession,
     api::ApiResult,
     services::orgs::{self, CreateOrgInput},
 };
@@ -19,7 +19,7 @@ pub struct InviteRequest {
 /// List organizations visible to the current user.
 pub async fn list_orgs(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
 ) -> ApiResult<Json<Vec<orgs::OrgInfo>>> {
     Ok(Json(orgs::list_my_orgs(&state, &session).await?))
 }
@@ -27,7 +27,7 @@ pub async fn list_orgs(
 /// Create a new organization owned by the current user.
 pub async fn create_org(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Json(input): Json<CreateOrgInput>,
 ) -> ApiResult<Json<orgs::OrgInfo>> {
     Ok(Json(orgs::create_org(&state, &session, input).await?))
@@ -36,7 +36,7 @@ pub async fn create_org(
 /// Fetch an organization by ID.
 pub async fn get_org(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<orgs::OrgInfo>> {
     Ok(Json(orgs::get_org(&state, &session, id).await?))
@@ -45,7 +45,7 @@ pub async fn get_org(
 /// Fetch the current user's membership for an organization.
 pub async fn get_my_membership(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<orgs::OrgMemberInfo>> {
     Ok(Json(orgs::get_my_membership(&state, &session, id).await?))
@@ -54,7 +54,7 @@ pub async fn get_my_membership(
 /// Leave an organization as the current user.
 pub async fn leave_org(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<()>> {
     orgs::leave_org(&state, &session, id).await?;
@@ -64,7 +64,7 @@ pub async fn leave_org(
 /// List members for an organization.
 pub async fn list_members(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<orgs::MemberInfo>>> {
     Ok(Json(orgs::list_org_members(&state, &session, id).await?))
@@ -73,7 +73,7 @@ pub async fn list_members(
 /// Remove an organization member by membership ID.
 pub async fn remove_member(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path((org_id, member_id)): Path<(String, String)>,
 ) -> ApiResult<Json<()>> {
     orgs::remove_org_member(&state, &session, org_id, member_id).await?;
@@ -83,7 +83,7 @@ pub async fn remove_member(
 /// List pending invites for an organization.
 pub async fn list_invites(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<orgs::InviteInfo>>> {
     Ok(Json(orgs::list_org_invites(&state, &session, id).await?))
@@ -104,7 +104,7 @@ pub async fn invite_to_org(
 /// Cancel a pending organization invite.
 pub async fn cancel_invite(
     Extension(state): Extension<AnkhWebState>,
-    RequireActiveUser(session): RequireActiveUser,
+    RequireReleasedUser(session): RequireReleasedUser,
     Path((org_id, invite_id)): Path<(String, String)>,
 ) -> ApiResult<Json<()>> {
     orgs::cancel_org_invite(&state, &session, org_id, invite_id).await?;
@@ -114,21 +114,26 @@ pub async fn cancel_invite(
 /// Resolve invite metadata from a public token.
 pub async fn get_invite_details(
     Extension(state): Extension<AnkhWebState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> ApiResult<Json<orgs::OrgInviteDetails>> {
-    Ok(Json(orgs::get_org_invite_details(&state, token).await?))
+    let action = super::auth_routes::invitation(&state, &headers, token).await?;
+    Ok(Json(orgs::get_org_invite_details(&state, action).await?))
 }
 
 /// Accept an organization invite as the current user.
 ///
-/// Uses [`RequireSession`] (not [`RequireActiveUser`]): accepting an org invite
-/// is an onboarding path that a waitlisted user must be able to complete.
+/// Uses [`RequireSession`] (not [`RequireReleasedUser`]): accepting an org
+/// invite is an onboarding path that a waitlisted user must be able to
+/// complete.
 pub async fn accept_invite(
     Extension(state): Extension<AnkhWebState>,
     RequireSession(session): RequireSession,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> ApiResult<Json<orgs::OrgInfo>> {
+    let action = super::auth_routes::invitation(&state, &headers, token).await?;
     Ok(Json(
-        orgs::accept_org_invite(&state, &session, token).await?,
+        orgs::accept_org_invite(&state, &session, action).await?,
     ))
 }

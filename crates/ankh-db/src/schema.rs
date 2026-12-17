@@ -1,9 +1,9 @@
 //! Embedded canonical Ankh identity schema.
 
-/// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 4;
+/// Current Ankh schema version inserted by [`crate::AnkhDb::bootstrap`].
+pub const ANKH_SCHEMA_VERSION: i32 = 5;
 
-/// Canonical Ankh identity schema SQL.
+/// Frozen identity baseline for version 4 and historical rehearsals.
 ///
 /// Returned by function rather than exposed as a constant so the embedded SQL
 /// does not pollute the rendered documentation.

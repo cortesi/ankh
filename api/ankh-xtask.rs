@@ -22,7 +22,7 @@ pub mod admin {
     //! Shared helpers for dev admin CLI auto-authentication.
 
     /// Dev admin login settings.
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct AdminLogin {
         /// CLI config file that stores the dev profile credentials.
         pub config_path: PathBuf,
@@ -93,6 +93,15 @@ pub mod command {
     #[must_use]
     pub fn binary_available(name: &str) -> bool;
 
+    /// Exercise the private probe in a disposable deployment smoke test.
+    /// Seed a passwordless operator and pause workers only in the test database.
+    pub fn check_private_container(
+        docker: fn() -> Command,
+        pg: &str,
+        database: &str,
+        server: &str,
+    ) -> XtaskResult;
+
     /// Convert a non-successful exit status into a friendly error message.
     pub fn ensure_success(status: ExitStatus, label: &str) -> XtaskResult;
 
@@ -157,6 +166,10 @@ pub mod postgres {
 
     /// Binaries required for local Postgres orchestration.
     pub const REQUIRED_BINS: &[&str] = _;
+
+    /// Remove the migration ledger, product tables, views and triggers together.
+    /// Only the disposable databases registered by the workspace may use this.
+    pub const RESET_DEV_SCHEMA: &str = "DROP SCHEMA public CASCADE; CREATE SCHEMA public";
 
     /// User request for a local Postgres command.
     #[derive(Clone, Debug, Default)]

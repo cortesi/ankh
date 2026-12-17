@@ -1,10 +1,14 @@
 //! Shared helpers for dev admin CLI auto-authentication.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use crate::{
     cargo_env,
-    command::{XtaskResult, run_status},
+    command::{XtaskResult, ensure_success, run_status},
 };
 
 /// Cargo-run target for a leaf admin CLI binary.
@@ -28,7 +32,7 @@ impl CargoAdminCli {
 }
 
 /// Dev admin login settings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminLogin {
     /// CLI config file that stores the dev profile credentials.
     pub config_path: PathBuf,
@@ -64,7 +68,20 @@ impl AdminLogin {
 
 /// Authenticate the dev admin profile for a leaf CLI.
 pub fn ensure_admin_login(cli: &CargoAdminCli, login: &AdminLogin) -> XtaskResult {
-    run_cli(cli, &admin_login_args(login))
+    let mut child = cargo_env::command("cargo")
+        .current_dir(&cli.workspace_root)
+        .args(["run", "-q", "-p", &cli.package, "--"])
+        .args(admin_login_args(login))
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(login.password.as_bytes());
+    ensure_success(child.wait()?, &cli.package)?;
+    result?;
+    Ok(())
 }
 
 /// Run a leaf CLI package through Cargo with the supplied arguments.
@@ -91,8 +108,15 @@ pub fn admin_login_args(login: &AdminLogin) -> Vec<String> {
         login.base_url.clone(),
         "--email".to_owned(),
         login.email.clone(),
-        "--password".to_owned(),
-        login.password.clone(),
+        "--password-stdin".to_owned(),
+        "--expect-host".to_owned(),
+        login
+            .base_url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
     ]
 }
 
@@ -127,8 +151,9 @@ mod tests {
             "http://localhost:8080",
             "--email",
             "admin@example.com",
-            "--password",
-            "secret",
+            "--password-stdin",
+            "--expect-host",
+            "localhost:8080",
         ]
         .map(str::to_string)
         .to_vec();

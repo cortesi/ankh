@@ -5,7 +5,11 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+reports = ["dep:pinpoint-types", "ankh-testdata/reports"]
+
 [dependencies]
+pinpoint-types = { workspace = true, optional = true }
 ankh-constants = { version = "0.0.1", path = "../ankh-constants" }
 ankh-names = { version = "0.0.1", path = "../ankh-names" }
 ankh-types = { version = "0.0.1", path = "../ankh-types" }
@@ -17,12 +21,20 @@ getrandom = "0.4"
 serde_json.workspace = true
 sha2 = "0.11.1"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-uuid-1"] }
 uuid.workspace = true
+
+[dev-dependencies]
+ankh-testdata = { path = "../ankh-testdata" }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
 
 [lib]
 doctest = false
+
+[[test]]
+name = "reports"
+required-features = ["reports"]

@@ -9,7 +9,8 @@ use axum::{
     http::{header::USER_AGENT, request::Parts},
 };
 use chrono::{DateTime, Utc};
-use uuid::Uuid;
+
+use crate::auth::peer_ip;
 
 /// Result label recorded for an admin operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,27 +138,9 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let request_id = parts
-            .headers
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let request_id = crate::request_id().to_string();
 
-        let ip = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .and_then(|value| value.trim().parse().ok())
-            .or_else(|| {
-                parts
-                    .headers
-                    .get("x-real-ip")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse().ok())
-            });
-
+        let ip = peer_ip(&parts.extensions);
         let user_agent = parts
             .headers
             .get(USER_AGENT)

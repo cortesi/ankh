@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ankh_db::test_support::with_fresh_db;
+use ankh_db::{jobs, test_support::with_fresh_db};
 use ankh_mail::{
     Email, MailBranding, MailCatalog, Mailer, NoopMailer, PublicBaseUrl, RecordingMailer,
     TopicEmail, TopicOutcome,
@@ -607,6 +607,31 @@ async fn admin_updates_disconnect() {
         _ = paused.started.notified()=>{},
         result=request=>panic!("test finished before receipt: {result}")
         }
+        // Maintenance can commit during I/O. It blocks a different test ID
+        // while the original claimant drains and records its acceptance.
+        fresh
+            .get()
+            .await?
+            .client()
+            .execute("UPDATE worker_control SET paused=true", &[])
+            .await?;
+        client
+            .call(
+                &test,
+                json!({"request":Uuid::new_v4(),"review":dry["review"],"only_user":operator}),
+                503,
+            )
+            .await;
+        assert_eq!(
+            fresh
+                .get()
+                .await?
+                .client()
+                .query_one("SELECT count(*) FROM email_attempts", &[])
+                .await?
+                .get::<_, i64>(0),
+            1
+        );
         paused.resume.notify_one();
         state.drain_updates().await;
         let report = client.call(&path, Value::Null, 200).await;
@@ -616,8 +641,9 @@ async fn admin_updates_disconnect() {
             events
                 .iter()
                 .filter(|event| event.action == "updates.test" && draft["id"] == event.target_id)
-                .count(),
-            1
+                .map(|event| event.result.as_str())
+                .collect::<Vec<_>>(),
+            ["failure", "success"]
         );
         Ok(())
     })
@@ -632,4 +658,166 @@ fn configuration(operator: Uuid) -> AnkhWebConfig {
     config.updates.min_interval_ms = 1;
     config.updates.max_attempts = 2;
     config
+}
+
+/// Seed an independent optional audience so no fixture address can receive
+/// a subscriber message.
+async fn audience(db: &tokio_postgres::Client, count: i32) -> ankh_db::Result<()> {
+    db.execute(
+        "INSERT INTO email_topics(key,label) VALUES('batch','Batch')",
+        &[],
+    )
+    .await?;
+    db.execute("WITH names AS (
+        INSERT INTO namespaces(name,kind) SELECT 'reader'||i,'user' FROM generate_series(1,$1::int) i
+        RETURNING id,name), readers AS (
+        INSERT INTO users(namespace_id,email,verified_at) SELECT id,name||'@example.com',now() FROM names
+        RETURNING id,email)
+        INSERT INTO email_subscriptions(user_id,topic,address,started_via)
+        SELECT id,'batch',email,'user' FROM readers",&[&count]).await?;
+    Ok(())
+}
+
+/// Confirm exactly the latest remaining selection.
+async fn approve(client: &Client, path: &str, key: &str, count: usize) -> Value {
+    let dry = client
+        .call(&format!("{path}/dry-run"), json!({"operation":"send"}), 200)
+        .await;
+    assert_eq!(dry["count"], count);
+    let confirm = client
+        .call(
+            &format!("{path}/confirm"),
+            json!({"confirm":key,"review":dry["review"]}),
+            200,
+        )
+        .await;
+    json!({"confirm":key,"review":dry["review"],"revision":confirm["revision"]})
+}
+
+/// Advance the database pacing clock without sleeping.
+async fn ready(db: &tokio_postgres::Client) -> ankh_db::Result<()> {
+    db.execute(
+        "UPDATE email_dispatch_control SET next_claim_at=clock_timestamp()",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+/// A full batch consumes one confirmation. A second interrupted batch
+/// resumes only with a new review, excluding the committed acceptance.
+#[tokio::test]
+async fn paced_batch_reserves_recovery_and_resumes() {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let db = fresh.get().await?;
+        let operator = db.get_user_by_email(ALICE.email).await?.id.0;
+        let (token, _) = db
+            .sysadmin_login(ADMIN.email, ADMIN.password, SESSION_TTL)
+            .await?;
+        audience(db.client(), 500).await?;
+        drop(db);
+        let mailer = RecordingMailer::new();
+        let mail = MailState::new(
+            mailer.clone(),
+            MailCatalog::shared(),
+            MailBranding::new(
+                "Ankh",
+                PublicBaseUrl::new("https://example.com").unwrap(),
+                "no-reply@example.com",
+                "support@example.com",
+            ),
+        );
+        let mut config = configuration(operator);
+        config.updates.min_interval_ms = 60_000;
+        let state = AnkhWebState::with_config(fresh.pool().clone(), mail, config);
+        let client = Client {
+            app: TestAppHarness::new(state.clone()).router(),
+            token,
+        };
+        client.enable_live().await;
+        let first = client
+            .call(
+                "releases/preview",
+                json!({"topic":"batch","key":"first","subject":"Batch","body":"First"}),
+                200,
+            )
+            .await;
+        let path = format!("releases/{}", first["id"].as_str().unwrap());
+        let step = approve(&client, &path, "first", 500).await;
+        let endpoint = format!("{path}/step");
+        for index in 0..500 {
+            ready(fresh.get().await?.client()).await?;
+            let result = client.call(&endpoint, step.clone(), 200).await;
+            assert_eq!(result["submitted"], true);
+            assert_eq!(result["outcome"], "accepted");
+            assert_eq!(result["pending"], index < 499);
+            if index == 0 {
+                let wait = client.call(&endpoint, step.clone(), 200).await;
+                assert_eq!(wait["pending"], true);
+                assert_eq!(wait["submitted"], false);
+                assert!(wait["wait_ms"].as_u64().unwrap() > 0);
+                let mut db = fresh.get().await?;
+                let tx = db.client_mut().transaction().await?;
+                jobs::enqueue(&tx, jobs::Purpose::Reset, operator).await?;
+                tx.commit().await?;
+                drop(db);
+                assert!(state.run_mail_once().await?);
+            }
+        }
+        let delivery = mailer.take_sent();
+        assert_eq!(delivery.len(), 501);
+        assert_eq!(delivery.iter().filter(|m| m.to == ALICE.email).count(), 1);
+        assert_eq!(
+            fresh
+                .get()
+                .await?
+                .client()
+                .query_one(
+                    "SELECT used FROM mail_budget WHERE bucket LIKE 'batch/%'",
+                    &[]
+                )
+                .await?
+                .get::<_, i32>(0),
+            1
+        );
+        let second = client
+            .call(
+                "releases/preview",
+                json!({"topic":"batch","key":"second","subject":"Batch","body":"Second"}),
+                200,
+            )
+            .await;
+        let path = format!("releases/{}", second["id"].as_str().unwrap());
+        let endpoint = format!("{path}/step");
+        let old = approve(&client, &path, "second", 500).await;
+        ready(fresh.get().await?.client()).await?;
+        client.call(&endpoint, old.clone(), 200).await;
+        fresh
+            .get()
+            .await?
+            .client()
+            .execute("UPDATE worker_control SET paused=true", &[])
+            .await?;
+        client.call(&endpoint, old.clone(), 503).await;
+        let report = client.call(&path, Value::Null, 200).await;
+        assert_eq!(report["counts"]["accepted"], 1);
+        assert_eq!(report["counts"]["pending"], 499);
+        fresh
+            .get()
+            .await?
+            .client()
+            .execute("UPDATE worker_control SET paused=false", &[])
+            .await?;
+        ready(fresh.get().await?.client()).await?;
+        let next = approve(&client, &path, "second", 499).await;
+        assert_ne!(old["review"], next["review"]);
+        client.call(&endpoint, old, 409).await;
+        client.call(&endpoint, next, 200).await;
+        let sent = mailer.take_sent();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].to, sent[1].to);
+        Ok(())
+    })
+    .await
+    .unwrap()
 }

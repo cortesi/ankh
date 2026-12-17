@@ -1,254 +1,122 @@
-//! Authentication services.
+//! HTTP adapters for account operations. Set cookies only from committed
+//! results.
 
-use std::collections::HashMap;
-
-use ankh_constants::{
-    DEFAULT_SESSION_TTL, EMAIL_VERIFICATION_TTL, MIN_PASSWORD_LEN, PASSWORD_RESET_TTL,
-    VERIFICATION_RESEND_COOLDOWN,
-};
-use ankh_db::{Error as DbError, OrgInvite, Session, TokenKind, UserDetail, UserRef};
-use ankh_mail::template;
-use ankh_types::UserInfo;
+use ankh_core::{Deletion, Error, Registration, Revocation, SignIn};
+pub use ankh_core::{normalize_email, validate_email};
+use ankh_db::{Session, UserDetail, actions::OrgInvitation};
+use ankh_types::{InactiveState, SignupAnswer, SignupRequest, UserInfo, WaitlistStatusResponse};
 
 use crate::{
     api::{ApiError, ApiResult},
-    auth::{bad_request, now_epoch_secs, too_many_requests},
+    auth::bad_request,
     errors,
-    hooks::DeviceSessionsRevoked,
+    hooks::{DeviceSessionsRevoked, NamespaceDeleted},
     state::AnkhWebState,
 };
 
-/// Authentication result that also carries the session token to set as a
-/// cookie.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Database(ankh_db::Error::InvalidCredentials) => {
+                Self::unauthorized(errors::INVALID_CREDENTIALS)
+            }
+            Error::Database(ankh_db::Error::PasswordBusy | ankh_db::Error::Pool(_)) => {
+                Self::service_unavailable("Please try again shortly")
+            }
+            Error::Database(ankh_db::Error::UserExists(_)) => {
+                Self::conflict(errors::ACCOUNT_EXISTS)
+            }
+            Error::Database(ankh_db::Error::NamespaceExists(_)) => {
+                Self::conflict(errors::USERNAME_TAKEN)
+            }
+            Error::Database(ankh_db::Error::InvalidNamespaceName(msg)) | Error::Invalid(msg) => {
+                Self::bad_request(msg)
+            }
+            Error::Missing => Self::not_found("Resource not found"),
+            Error::Token => Self::bad_request(errors::INVALID_TOKEN),
+            Error::Invite => Self::bad_request(errors::INVALID_INVITE),
+            Error::OrgInvite => Self::bad_request(errors::INVALID_ORG_INVITE),
+            Error::Cooldown => Self::too_many_requests(errors::RESEND_TOO_SOON),
+            Error::ReauthRequired => Self::reauth_required("Confirm your password to continue"),
+            Error::Suspended => Self::inactive(InactiveState::Suspended),
+            Error::Unauthorized => Self::unauthorized(errors::UNAUTHORIZED),
+            Error::Owner | Error::Stale | Error::Refused(_) => Self::conflict(error.to_string()),
+            _ => Self::internal(error.to_string()),
+        }
+    }
+}
+
+/// An authenticated identity and the cookie to issue.
 pub struct AuthSuccess {
-    /// Authenticated user info.
+    /// Public account details.
     pub user: UserInfo,
-    /// Newly issued session ID.
+    /// New browser session token.
     pub session_id: String,
 }
 
-/// Normalize an email for case-insensitive comparisons.
-#[must_use]
-pub fn normalize_email(email: &str) -> String {
-    email.trim().to_lowercase()
+impl From<SignIn> for AuthSuccess {
+    fn from(result: SignIn) -> Self {
+        Self {
+            user: user_info(result.user),
+            session_id: result.token,
+        }
+    }
 }
 
-/// Create a new account, start a session, and emit a verification email.
+/// Validate transport limits and register the account.
 pub async fn signup(
     state: &AnkhWebState,
-    username: String,
-    email: String,
-    password: String,
-    invite_token: Option<String>,
-    org_invite_token: Option<String>,
+    mut request: SignupRequest,
+    invitation: Option<OrgInvitation>,
 ) -> ApiResult<AuthSuccess> {
-    validate_username(username.as_str(), state.db_pool().name_policy()).map_err(bad_request)?;
-    let username = ankh_names::normalize_name(username.as_str());
-    let email = normalize_email(email.as_str());
-    validate_email(email.as_str()).map_err(bad_request)?;
-    validate_password(password.as_str()).map_err(bad_request)?;
-    state.rate_limiters().check_signup(email.as_str())?;
-
-    let invite_token = invite_token
-        .and_then(|token| (!token.trim().is_empty()).then_some(token.trim().to_string()));
-    let org_invite_token = org_invite_token
-        .and_then(|token| (!token.trim().is_empty()).then_some(token.trim().to_string()));
-
-    let (session_id, verification_token, waitlisted) = {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let settings = db
-            .get_app_settings()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let mut waitlist_enabled = settings.waitlist_enabled;
-
-        let org_invite: Option<OrgInvite> = if let Some(ref token) = org_invite_token {
-            let invite = match db.get_org_invite(token).await {
-                Ok(invite) => invite,
-                Err(DbError::OrgInviteNotFound(_))
-                | Err(DbError::OrgInviteExpired(_))
-                | Err(DbError::OrgInviteRevoked)
-                | Err(DbError::OrgInviteAlreadyAccepted) => {
-                    return Err(bad_request(errors::INVALID_ORG_INVITE));
-                }
-                Err(err) => return Err(ApiError::internal(err.to_string())),
-            };
-            if invite.email != email {
-                return Err(bad_request(errors::INVALID_ORG_INVITE));
-            }
-            waitlist_enabled = false;
-            Some(invite)
-        } else {
-            None
-        };
-
-        if let Some(token) = invite_token.as_deref() {
-            let invited_email = match db.peek_invite(token).await {
-                Ok(email) => email,
-                Err(DbError::InviteNotFound(_)) | Err(DbError::InviteExpired(_)) => {
-                    return Err(bad_request(errors::INVALID_INVITE));
-                }
-                Err(err) => return Err(ApiError::internal(err.to_string())),
-            };
-            if invited_email != email {
-                return Err(bad_request(errors::INVALID_INVITE));
-            }
-
-            match db.is_user_waitlisted(email.as_str()).await {
-                Ok(_) => return Err(ApiError::conflict(errors::ACCOUNT_EXISTS)),
-                Err(DbError::UserMissing(_)) => {}
-                Err(err) => return Err(ApiError::internal(err.to_string())),
-            }
-
-            waitlist_enabled = false;
-        }
-
-        match db
-            .add_user(username.as_str(), email.as_str(), password.as_str())
-            .await
-        {
-            Ok(()) => {}
-            Err(DbError::UserExists(_)) => {
-                return Err(ApiError::conflict(errors::ACCOUNT_EXISTS));
-            }
-            Err(DbError::NamespaceExists(_)) => {
-                return Err(ApiError::conflict(errors::USERNAME_TAKEN));
-            }
-            Err(DbError::InvalidNamespaceName(msg)) => return Err(ApiError::bad_request(msg)),
-            Err(err) => return Err(ApiError::internal(err.to_string())),
-        }
-
-        if waitlist_enabled {
-            db.set_user_waitlisted(email.as_str(), true)
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?;
-        }
-
-        if let Some(token) = invite_token.as_deref() {
-            match db.consume_invite(token).await {
-                Ok(_) => {}
-                Err(DbError::InviteNotFound(_)) | Err(DbError::InviteExpired(_)) => {
-                    return Err(bad_request(errors::INVALID_INVITE));
-                }
-                Err(err) => return Err(ApiError::internal(err.to_string())),
-            }
-        }
-
-        if org_invite.is_some() {
-            let user = db
-                .get_user_by_name(username.as_str())
-                .await
-                .map_err(|err| ApiError::internal(err.to_string()))?;
-            if let Some(ref token) = org_invite_token {
-                match db.accept_org_invite(token, user.id).await {
-                    Ok(()) => {}
-                    Err(DbError::OrgInviteNotFound(_))
-                    | Err(DbError::OrgInviteExpired(_))
-                    | Err(DbError::OrgInviteRevoked)
-                    | Err(DbError::OrgInviteAlreadyAccepted) => {
-                        return Err(bad_request(errors::INVALID_ORG_INVITE));
-                    }
-                    Err(err) => return Err(ApiError::internal(err.to_string())),
-                }
-            }
-        }
-
-        let token = db
-            .create_token(
-                email.as_str(),
-                TokenKind::EmailVerification,
-                EMAIL_VERIFICATION_TTL,
-            )
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-
-        let session_id = db
-            .signin(email.as_str(), password.as_str(), DEFAULT_SESSION_TTL)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        (session_id, token, waitlist_enabled)
-    };
-
-    // A waitlisted signup confirms its address too: the release of a
-    // waitlisted account requires a verified address.
-    let verification_url = state
-        .mail()
-        .action_url("/verify-email", verification_token.as_str());
-    let vars = HashMap::from([("action_url".to_string(), verification_url)]);
-    let email_to_send =
-        state
-            .mail()
-            .render_email(template::EMAIL_VERIFICATION, email.as_str(), &vars)?;
-    state.mail().send(&email_to_send).await?;
-
-    Ok(AuthSuccess {
-        user: UserInfo {
-            username,
-            email,
-            email_verified: false,
-            waitlisted,
-        },
-        session_id,
-    })
+    validate_username(&request.username, state.db_pool().name_policy()).map_err(bad_request)?;
+    let email = normalize_email(&request.email);
+    validate_email(&email).map_err(bad_request)?;
+    state.rate_limiters().check_signup(&email)?;
+    // The HTTP field carries the browser action ID. Only the resolved action
+    // supplies the invitation digest to the registration transaction.
+    if invitation.is_some() {
+        request.org_invite_token = None;
+    }
+    Ok(state
+        .accounts()
+        .register(Registration {
+            request,
+            invitation,
+        })
+        .await?
+        .into())
 }
 
-/// Authenticate a user and return session-backed user info.
+/// Authenticate a bounded identifier and return the cookie after commit.
 pub async fn login(
     state: &AnkhWebState,
     email: String,
     password: String,
 ) -> ApiResult<AuthSuccess> {
-    // Normalize the identifier once so that rate limiting and sign-in key off
-    // the same value. An email is lowercased and validated; a username is
-    // lowercased to match the stored namespace name.
-    let identifier = email.trim().to_string();
-    let identifier = if identifier.contains('@') {
-        let normalized = normalize_email(identifier.as_str());
-        validate_email(normalized.as_str()).map_err(bad_request)?;
-        normalized
-    } else {
-        identifier.to_lowercase()
-    };
-    state.rate_limiters().check_login(identifier.as_str())?;
-
-    let db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let user = db
-        .verify_credentials(identifier.as_str(), password.as_str())
-        .await
-        .map_err(|err| match err {
-            DbError::InvalidCredentials => ApiError::unauthorized(errors::INVALID_CREDENTIALS),
-            _ => ApiError::internal(err.to_string()),
-        })?;
-    if user.state.is_suspended() {
-        return Err(ApiError::forbidden(errors::SUSPENDED));
+    if email.len() > 512 {
+        return Err(bad_request(errors::INVALID_EMAIL));
     }
-    let session_id = db
-        .create_session(user.email.as_str(), DEFAULT_SESSION_TTL)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-
-    Ok(AuthSuccess {
-        session_id,
-        user: user_info(user),
-    })
+    let identifier = normalize_email(&email);
+    if identifier.contains('@') {
+        validate_email(&identifier).map_err(bad_request)?;
+    }
+    state.rate_limiters().check_login(&identifier)?;
+    Ok(state
+        .accounts()
+        .authenticate(&identifier, &password)
+        .await?
+        .into())
 }
 
-/// Build the public user info of a user.
-fn user_info(user: UserDetail) -> UserInfo {
+/// Project the account consistently for signup, login and current-session
+/// queries.
+pub fn user_info(user: UserDetail) -> UserInfo {
     UserInfo {
+        id: user.id.to_string(),
         username: user.username,
         email: user.email,
-        email_verified: user.state.verified_at().is_some(),
-        waitlisted: user.state.is_waitlisted(),
+        state: user.state.kind(),
     }
 }
 
@@ -257,19 +125,14 @@ pub async fn logout(state: &AnkhWebState, session_id: Option<String>) -> ApiResu
     let Some(session_id) = session_id else {
         return Ok(());
     };
-
-    let db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    match db.delete_session(session_id.as_str()).await {
-        Ok(()) | Err(DbError::SessionMissing(_)) => Ok(()),
-        Err(err) => Err(ApiError::internal(err.to_string())),
+    let db = state.db_pool().get().await.map_err(Error::from)?;
+    match db.delete_session(&session_id).await {
+        Ok(()) | Err(ankh_db::Error::SessionMissing(_)) => Ok(()),
+        Err(err) => Err(Error::from(err).into()),
     }
 }
 
-/// Return the current session user, if one is present.
+/// Resolve the authenticated account by UUID.
 pub async fn get_current_user(
     state: &AnkhWebState,
     session: Option<Session>,
@@ -277,294 +140,115 @@ pub async fn get_current_user(
     let Some(session) = session else {
         return Ok(None);
     };
-
-    let db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let user = db
-        .get_user_by_email(session.email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-
-    Ok(Some(user_info(user)))
-}
-
-/// Return whether waitlist mode is enabled.
-pub async fn waitlist_status(state: &AnkhWebState) -> ApiResult<bool> {
-    let db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    db.get_app_settings()
-        .await
-        .map(|settings| settings.waitlist_enabled)
-        .map_err(|err| ApiError::internal(err.to_string()))
-}
-
-/// Verify an email token and mark the account as verified.
-pub async fn verify_email(state: &AnkhWebState, token: String) -> ApiResult<()> {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err(bad_request(errors::INVALID_TOKEN));
+    let db = state.db_pool().get().await.map_err(Error::from)?;
+    match db.get_user_by_id(session.user_id).await {
+        Ok(user) if !user.state.is_suspended() && user.email == session.email => {
+            Ok(Some(user_info(user)))
+        }
+        Ok(_) | Err(ankh_db::Error::UserMissing(_)) => Ok(None),
+        Err(err) => Err(Error::from(err).into()),
     }
-
-    let mut db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let email = match db
-        .consume_token(token.as_str(), TokenKind::EmailVerification)
-        .await
-    {
-        Ok(email) => email,
-        Err(DbError::TokenNotFound(_)) | Err(DbError::TokenExpired(_)) => {
-            return Err(bad_request(errors::INVALID_TOKEN));
-        }
-        Err(err) => return Err(ApiError::internal(err.to_string())),
-    };
-
-    db.mark_email_verified(email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    db.delete_tokens_for_email(email.as_str(), TokenKind::EmailVerification)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(())
 }
 
-/// Resend the verification email if cooldown and verification allow it.
-///
-/// A waitlisted account can resend, so that it can verify before its release.
-/// A suspended account cannot.
+/// Return the current signup policy.
+pub async fn waitlist_status(state: &AnkhWebState) -> ApiResult<WaitlistStatusResponse> {
+    Ok(state.accounts().waitlist_status().await?)
+}
+
+/// Return the authenticated owner's answer.
+pub async fn signup_answer(state: &AnkhWebState, session: &Session) -> ApiResult<SignupAnswer> {
+    Ok(state.accounts().signup_answer(session).await?)
+}
+
+/// Save or clear the authenticated owner's answer.
+pub async fn save_signup_answer(
+    state: &AnkhWebState,
+    session: &Session,
+    answer: SignupAnswer,
+) -> ApiResult<()> {
+    Ok(state
+        .accounts()
+        .save_signup_answer(session, &answer)
+        .await?)
+}
+
+/// Queue a replacement request when verification is still required.
 pub async fn resend_verification(state: &AnkhWebState, session: &Session) -> ApiResult<()> {
-    let email = session.email.clone();
-    let token = {
-        let db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let account = db
-            .account_state(UserRef::Email(email.as_str()))
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        if account.is_suspended() {
-            return Err(ApiError::forbidden(errors::SUSPENDED));
-        }
-        if account.verified_at().is_some() {
-            return Ok(());
-        }
-
-        if let Some(created_at) = db
-            .latest_token_created_at(email.as_str(), TokenKind::EmailVerification)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?
-        {
-            let created_at_secs: u64 = created_at.timestamp().try_into().unwrap_or(0);
-            if now_epoch_secs().saturating_sub(created_at_secs)
-                < VERIFICATION_RESEND_COOLDOWN.as_secs()
-            {
-                return Err(too_many_requests(errors::RESEND_TOO_SOON));
-            }
-        }
-
-        db.delete_tokens_for_email(email.as_str(), TokenKind::EmailVerification)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-
-        db.create_token(
-            email.as_str(),
-            TokenKind::EmailVerification,
-            EMAIL_VERIFICATION_TTL,
-        )
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?
-    };
-
-    let verification_url = state.mail().action_url("/verify-email", token.as_str());
-    let vars = HashMap::from([("action_url".to_string(), verification_url)]);
-    let email_to_send =
-        state
-            .mail()
-            .render_email(template::EMAIL_VERIFICATION, email.as_str(), &vars)?;
-    state.mail().send(&email_to_send).await?;
+    state.accounts().resend_verification(session).await?;
     Ok(())
 }
 
-/// Request a password reset email for the supplied address.
+/// Keep the public response independent of account existence and mail
+/// availability.
 pub async fn request_password_reset(state: &AnkhWebState, email: String) -> ApiResult<()> {
-    let email = normalize_email(email.as_str());
-    validate_email(email.as_str()).map_err(bad_request)?;
-    state.rate_limiters().check_password_reset(email.as_str())?;
-
-    let token = {
-        let db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        db.delete_tokens_for_email(email.as_str(), TokenKind::PasswordReset)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-
-        match db
-            .create_token(email.as_str(), TokenKind::PasswordReset, PASSWORD_RESET_TTL)
-            .await
-        {
-            Ok(token) => Some(token),
-            Err(DbError::UserMissing(_)) => None,
-            Err(err) => return Err(ApiError::internal(err.to_string())),
-        }
-    };
-
-    let Some(token) = token else {
-        return Ok(());
-    };
-
-    let reset_url = state.mail().action_url("/reset-password", token.as_str());
-    let vars = HashMap::from([("action_url".to_string(), reset_url)]);
-    let email_to_send =
-        state
-            .mail()
-            .render_email(template::PASSWORD_RESET, email.as_str(), &vars)?;
-    state.mail().send(&email_to_send).await?;
+    let email = normalize_email(&email);
+    validate_email(&email).map_err(bad_request)?;
+    state.rate_limiters().check_password_reset(&email)?;
+    if state
+        .accounts()
+        .request_password_reset(&email)
+        .await
+        .is_err()
+    {
+        tracing::warn!("failed to queue account recovery");
+    }
     Ok(())
 }
 
 /// Validate a password reset token without consuming it.
 pub async fn validate_reset_token(state: &AnkhWebState, token: String) -> ApiResult<bool> {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Ok(false);
-    }
-
-    let db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    match db
-        .peek_token(token.as_str(), TokenKind::PasswordReset)
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(DbError::TokenNotFound(_)) | Err(DbError::TokenExpired(_)) => Ok(false),
-        Err(err) => Err(ApiError::internal(err.to_string())),
-    }
+    Ok(state.accounts().validate_reset_token(&token).await?)
 }
 
-/// Reset a password using a valid reset token.
+/// Replace the password and notify optional listeners only after commit.
 pub async fn reset_password(
     state: &AnkhWebState,
     token: String,
     new_password: String,
 ) -> ApiResult<()> {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err(bad_request(errors::INVALID_TOKEN));
-    }
-    validate_password(new_password.as_str()).map_err(bad_request)?;
-
-    let revoked = {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let email = match db
-            .consume_token(token.as_str(), TokenKind::PasswordReset)
-            .await
-        {
-            Ok(email) => email,
-            Err(DbError::TokenNotFound(_)) | Err(DbError::TokenExpired(_)) => {
-                return Err(bad_request(errors::INVALID_TOKEN));
-            }
-            Err(err) => return Err(ApiError::internal(err.to_string())),
-        };
-
-        db.set_password(email.as_str(), new_password.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let user = db
-            .get_user_by_email(email.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let active_device_sessions = db
-            .list_device_sessions_for_user(user.id)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        db.revoke_all_device_sessions(user.id)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        db.delete_sessions_for_email(email.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        db.delete_tokens_for_email(email.as_str(), TokenKind::PasswordReset)
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-
-        DeviceSessionsRevoked {
-            user_id: user.id,
-            session_ids: active_device_sessions
-                .into_iter()
-                .map(|session| session.id)
-                .collect(),
-        }
-    };
-    dispatch_device_sessions_revoked(state, revoked).await;
+    let revoked = state
+        .accounts()
+        .reset_password(&token, &new_password)
+        .await?;
+    dispatch_revocation(state, revoked).await;
     Ok(())
 }
 
-/// Validate email format for server-side checks.
-pub fn validate_email(email: &str) -> Result<(), &'static str> {
-    let email = normalize_email(email);
-    let (local, domain) = email.split_once('@').ok_or(errors::INVALID_EMAIL)?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || local.chars().any(char::is_whitespace)
-        || domain.chars().any(char::is_whitespace)
-    {
-        return Err(errors::INVALID_EMAIL);
-    }
-    let mut labels = domain.split('.');
-    if labels.clone().count() < 2 || labels.any(str::is_empty) {
-        return Err(errors::INVALID_EMAIL);
-    }
-    Ok(())
-}
-
-/// Validate password policy for server-side checks.
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
-    if password.len() < MIN_PASSWORD_LEN {
-        return Err(errors::PASSWORD_TOO_SHORT);
-    }
-    Ok(())
-}
-
-/// Validate username format and reserved names against the configured namespace
-/// policy.
+/// Map username syntax and configured reservations to signup messages.
 pub fn validate_username(
     username: &str,
     policy: &ankh_names::NamePolicy,
 ) -> Result<(), &'static str> {
     ankh_names::validate_name_format(username).map_err(|_| errors::INVALID_USERNAME)?;
-    if policy.validate_namespace_name(username).is_err() {
-        return Err(errors::RESERVED_USERNAME);
-    }
-    Ok(())
+    policy
+        .validate_namespace_name(username)
+        .map_err(|_| errors::RESERVED_USERNAME)
 }
 
-/// Dispatch device-session revocation hooks best-effort.
-async fn dispatch_device_sessions_revoked(state: &AnkhWebState, payload: DeviceSessionsRevoked) {
-    if payload.session_ids.is_empty() {
+/// Dispatch optional device notifications with their original namespace
+/// targets.
+pub async fn dispatch_revocation(state: &AnkhWebState, revoked: Revocation) {
+    if revoked.session_ids.is_empty() {
         return;
     }
+    let payload = DeviceSessionsRevoked {
+        user_id: revoked.user_id,
+        session_ids: revoked.session_ids,
+        namespaces: revoked.namespaces,
+    };
     if let Err(error) = state.hooks().on_device_sessions_revoked(payload).await {
         state.record_hook_failure("on_device_sessions_revoked", error);
+    }
+}
+
+/// Notify optional listeners after either form of account deletion.
+pub async fn dispatch_deletion(state: &AnkhWebState, deleted: Deletion) {
+    dispatch_revocation(state, deleted.revocation).await;
+    let payload = NamespaceDeleted {
+        namespace_id: deleted.namespace.id,
+        namespace: deleted.namespace.name,
+    };
+    if let Err(error) = state.hooks().on_namespaces_deleted(vec![payload]).await {
+        state.record_hook_failure("on_namespaces_deleted", error);
     }
 }

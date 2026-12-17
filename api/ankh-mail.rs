@@ -25,6 +25,9 @@ pub trait Mailer: Send + Sync {
     /// Submit one topic message. Require explicit support from the backend.
     fn send_topic(&self, _message: &TopicEmail) -> impl Future<Output = TopicOutcome> + Send {}
 
+    /// Submit account mail once. Only a classified refusal permits retry.
+    fn submit(&self, email: &Email) -> impl Future<Output = TopicOutcome> + Send {}
+
     /// Identify a backend that can accept topic messages.
     fn topic_transport(&self) -> Option<&'static str> {}
 }
@@ -316,11 +319,20 @@ pub fn render_topic(
 pub mod template {
     //! Shared template names.
 
+    /// Confirm your new email address.
+    pub const CONFIRM_EMAIL: &str = "confirm_email";
+
+    /// Your email address changed.
+    pub const EMAIL_CHANGED: &str = "email_changed";
+
     /// Email verification template.
     pub const EMAIL_VERIFICATION: &str = "email_verification";
 
     /// Organization invite template.
     pub const ORG_INVITE: &str = "org_invite";
+
+    /// Your password changed.
+    pub const PASSWORD_CHANGED: &str = "password_changed";
 
     /// Password reset template.
     pub const PASSWORD_RESET: &str = "password_reset";

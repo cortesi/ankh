@@ -21,6 +21,15 @@ pub enum Error {
     /// A pooled Postgres client could not be checked out.
     #[error("postgres pool error: {0}")]
     Pool(#[from] deadpool_postgres::PoolError),
+    /// The bounded password worker pool is full.
+    #[error("password service busy")]
+    PasswordBusy,
+    /// Ownership must move before this user can be deleted.
+    #[error("transfer or delete the owned organizations first")]
+    OrgOwner,
+    /// The account is ineligible for a device session.
+    #[error("account is inactive")]
+    AccountInactive(ankh_types::InactiveState),
     /// Password hashing failed.
     #[error("password hashing failed: {0}")]
     PasswordHash(#[from] password_hash::Error),

@@ -1,6 +1,5 @@
 //! Shared admin namespace suspension handlers.
 
-use ankh_db::Error as DbError;
 use ankh_types::admin::NamespaceStatusResponse;
 use axum::{Extension, Json, extract::Path, http::StatusCode};
 
@@ -9,6 +8,7 @@ use super::{
     error::{AdminError, AdminResult},
     ids::parse_namespace_id,
     middleware::SysadminAuth,
+    users::operator,
 };
 use crate::{AnkhWebState, NamespaceStatusChanged};
 
@@ -41,21 +41,11 @@ async fn set_namespace_suspension(
     suspended: bool,
 ) -> AdminResult<(StatusCode, Json<NamespaceStatusResponse>)> {
     let namespace_id = parse_namespace_id(id.as_str())?;
-    let result = async {
-        let db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-        db.set_namespace_suspended(namespace_id, suspended)
-            .await
-            .map_err(|error| match error {
-                DbError::NamespaceMissing(_) => AdminError::not_found("namespace not found"),
-                _ => AdminError::internal(format!("namespace status error: {error}")),
-            })
-    }
-    .await;
-
+    let result = state
+        .accounts()
+        .namespace_status(operator(admin_id, ctx), namespace_id, suspended)
+        .await
+        .map_err(AdminError::from);
     let action = if suspended {
         "namespace.suspend"
     } else {
@@ -73,7 +63,6 @@ async fn set_namespace_suspension(
         namespace_id,
         namespace: update.name.clone(),
         suspended: update.suspended,
-        r#gen: update.r#gen,
     };
     let hook_result = if suspended {
         state.hooks().on_namespace_suspended(payload).await
@@ -98,7 +87,6 @@ async fn set_namespace_suspension(
             } else {
                 "active".to_owned()
             },
-            r#gen: update.r#gen,
         }),
     ))
 }

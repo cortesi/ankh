@@ -1,21 +1,31 @@
 //! Namespace state queries.
 
+use tokio_postgres::GenericClient;
+
 use crate::{AnkhDb, Error, NamespaceId, NamespaceStatusUpdate, Result};
 
-/// Set namespace suspension state and bump its edge-visible generation.
+/// Set namespace suspension state.
 pub async fn set_namespace_suspended(
     db: &AnkhDb,
     namespace_id: NamespaceId,
     suspended: bool,
 ) -> Result<NamespaceStatusUpdate> {
+    set_namespace_suspended_in(db.client(), namespace_id, suspended).await
+}
+
+/// Apply a namespace status change in the caller's transaction.
+pub async fn set_namespace_suspended_in<C: GenericClient>(
+    client: &C,
+    namespace_id: NamespaceId,
+    suspended: bool,
+) -> Result<NamespaceStatusUpdate> {
     let status = if suspended { "suspended" } else { "active" };
-    let row = db
-        .client()
+    let row = client
         .query_opt(
             "UPDATE namespaces
-             SET status = $2, gen = gen + 1
+             SET status = $2
              WHERE id = $1
-             RETURNING name, status, gen",
+             RETURNING name, status",
             &[&namespace_id.0, &status],
         )
         .await?
@@ -25,6 +35,6 @@ pub async fn set_namespace_suspended(
     Ok(NamespaceStatusUpdate {
         name: row.get(0),
         suspended: status == "suspended",
-        r#gen: row.get(2),
+        id: namespace_id,
     })
 }

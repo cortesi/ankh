@@ -82,6 +82,69 @@ pub struct UserSummary {
     /// When the owner suspended the account. The value is null unless
     /// `state` is `suspended`.
     pub suspended_at: Option<DateTime<Utc>>,
+    /// Current answer to the configured signup question, for the operator only.
+    pub signup_answer: Option<String>,
+}
+
+/// Only operator endpoints accept these private selectors.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListUsersParams {
+    /// Page size.
+    pub limit: Option<i64>,
+    /// Continuation bound to these filters.
+    pub cursor: Option<String>,
+    /// Literal substring, case insensitive.
+    pub email: Option<String>,
+    /// Match one effective account state.
+    pub state: Option<AccountStateKind>,
+    /// Start with the earliest signup.
+    #[serde(default)]
+    pub oldest_first: bool,
+}
+
+/// An organization affected by deletion.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OwnedOrganization {
+    /// Organization UUID.
+    pub id: String,
+    /// Namespace name.
+    pub name: String,
+}
+
+/// Delivery status without provider data or a recipient address.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Notification {
+    /// Job ID for operator diagnostics.
+    pub id: String,
+    /// Notification purpose.
+    pub kind: String,
+    /// Current worker result.
+    pub state: String,
+    /// When the operation queued the notice.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Account inspection as of a single database statement.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserInspection {
+    /// Identity, effective state, verification, suspension and signup answer.
+    #[serde(flatten)]
+    pub user: UserSummary,
+    /// Person or operator test account.
+    pub kind: String,
+    /// Underlying waitlist hold, even during suspension.
+    pub waitlisted: bool,
+    /// Configured credentials. No provider subject or password material.
+    pub sign_in_methods: Vec<String>,
+    /// Number of unexpired, unrevoked web sessions.
+    pub web_sessions: i64,
+    /// Number of unexpired, unrevoked device sessions.
+    pub device_sessions: i64,
+    /// Owned organizations.
+    pub owned_organizations: Vec<OwnedOrganization>,
+    /// Most recent account notices.
+    pub notifications: Vec<Notification>,
 }
 
 /// Response body for listing users.
@@ -136,10 +199,10 @@ pub struct CreateUserRequest {
 /// Request body for releasing a waitlisted user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ReleaseUserRequest {
-    /// User ID to release.
-    pub id: Option<String>,
-    /// User email to release.
-    pub email: Option<String>,
+    /// UUID resolved by the operator during preview.
+    pub id: String,
+    /// State observed before confirmation.
+    pub expected_state: AccountStateKind,
 }
 
 /// Response body for releasing a waitlisted user.
@@ -147,6 +210,12 @@ pub struct ReleaseUserRequest {
 pub struct ReleaseUserResponse {
     /// User email address.
     pub email: String,
+    /// Resolved account UUID.
+    pub id: String,
+    /// Resulting account state.
+    pub state: AccountStateKind,
+    /// Queued notice, if any.
+    pub notice_id: Option<String>,
 }
 
 /// Request body that names one user by ID or by email.
@@ -332,8 +401,6 @@ pub struct OrgDetail {
     pub namespace_id: String,
     /// Namespace status.
     pub namespace_status: String,
-    /// Namespace generation.
-    pub namespace_gen: i64,
     /// When the org was created.
     pub created_at: DateTime<Utc>,
     /// When the org was last updated.
@@ -442,8 +509,6 @@ pub struct CreateOrgInviteResponse {
     pub id: String,
     /// Invited email.
     pub email: String,
-    /// Raw token returned only on creation.
-    pub token: String,
 }
 
 /// Response body for settings queries.
@@ -467,10 +532,6 @@ pub struct NamespaceStatusResponse {
     pub id: String,
     /// Namespace status.
     pub status: String,
-    /// Namespace generation after the mutation.
-    #[serde(rename = "gen")]
-    #[ts(rename = "gen")]
-    pub r#gen: i64,
 }
 
 /// Default org member role for add-member requests.

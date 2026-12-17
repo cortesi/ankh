@@ -65,7 +65,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         &format!("http://{addr}"),
         MAIL_OUT_DIR,
         ankh_web::UpdatesConfig::from_env(),
-    )?;
+    )
+    .await?;
+    state.start_workers();
 
     println!("Ankh demo listening on http://{addr} (UI + API; mail artifacts in {MAIL_OUT_DIR}/)");
     println!("Press Ctrl-C to stop.");

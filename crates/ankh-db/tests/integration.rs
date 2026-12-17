@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn namespace_suspend_and_reinstate_bumps_generation() -> DbResult<()> {
+    fn namespace_suspend_and_reinstate_preserves_identity() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
             let mut db = fresh.get().await?;
             let alice = add_user(&mut db, "alice", "alice@example.com").await?;
@@ -592,19 +592,14 @@ mod tests {
                 .set_namespace_suspended(detail.namespace_id, true)
                 .await?;
             assert!(suspended.suspended);
-            assert!(
-                suspended.r#gen > detail.namespace_gen,
-                "suspending must bump the generation"
-            );
-
+            assert_eq!(suspended.id, detail.namespace_id);
+            assert_eq!(suspended.name, detail.name);
             let reinstated = db
                 .set_namespace_suspended(detail.namespace_id, false)
                 .await?;
             assert!(!reinstated.suspended);
-            assert!(
-                reinstated.r#gen > suspended.r#gen,
-                "reinstating must bump the generation again"
-            );
+            assert_eq!(reinstated.id, suspended.id);
+            assert_eq!(db.get_org_by_id(org).await?.namespace_status, "active");
             Ok(())
         }))
     }
@@ -989,13 +984,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_apply_and_initialize_are_idempotent() -> DbResult<()> {
+    fn bootstrap_is_idempotent() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
-            let db = fresh.get().await?;
-            // The fresh DB is already bootstrapped; re-applying must be safe.
-            db.apply_schema().await?;
-            db.initialize().await?;
-            db.initialize().await?;
+            let mut db = fresh.get().await?;
+            db.bootstrap().await?;
+            db.bootstrap().await?;
             assert_eq!(db.version().await?, Some(ANKH_SCHEMA_VERSION));
             Ok(())
         }))

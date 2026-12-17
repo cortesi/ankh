@@ -2,15 +2,17 @@
 //
 // Package: ankh-db
 // Publish: crates.io
-// Workspace dependencies: ankh-constants, ankh-names, ankh-types
-// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
+// Declared features: reports
+// Binaries: ankh-bootstrap
+// Workspace dependencies: ankh-constants, ankh-names, ankh-types, pinpoint-types (optional)
+// Workspace dependents: ankh-cli (dev), ankh-core, ankh-demo, ankh-testdata, ankh-web
 
 //! Canonical Ankh identity database schema and query layer.
 
 use std::{
     fmt::{Debug, Display},
     hash::Hash,
-    ops::AsyncFn,
+    ops::{AsyncFn, AsyncFnOnce},
     time::Duration,
 };
 
@@ -20,22 +22,19 @@ pub use ankh_types::{
     NamespaceKind, OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
 };
 use ankh_types::{
-    EmailTopicPreference, EmailTopicsResponse, InactiveState, UpdateEmailTopicRequest,
+    DeviceAuthorizationRequest, EmailTopicPreference, EmailTopicsResponse, InactiveState,
+    UpdateEmailTopicRequest, VerificationStatus,
+    jobs::{Doctor, Job},
 };
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 use serde_json::Value;
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, Transaction, generic_client::GenericClient};
 use uuid::Uuid;
-/// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 4;
+/// Current Ankh schema version inserted by [`crate::AnkhDb::bootstrap`].
+pub const ANKH_SCHEMA_VERSION: i32 = 5;
 
-/// Stored password hash of an account without a password.
-///
-/// An administrator creates such an account. It cannot sign in with a
-/// password, because no password verifies against this value, and an
-/// administrator issues its device sessions. Like a locked account in
-/// `/etc/shadow`, the value is not a PHC string.
+/// Marker used only by the legacy migration and its fixtures.
 pub const LOCKED_PASSWORD_HASH: &str = "!";
 
 /// Result of one applied account event.
@@ -65,14 +64,12 @@ pub struct AccountChange {
     swc_common::sync::single::Sync,
 )]
 pub struct AccountColumns {
-    /// `account_state`.
-    pub state: AccountStateKind,
+    /// Whether the account is on the waitlist.
+    pub waitlisted: bool,
     /// `verified_at`.
     pub verified_at: Option<DateTime<Utc>>,
     /// `suspended_at`.
     pub suspended_at: Option<DateTime<Utc>>,
-    /// `suspended_from`.
-    pub suspended_from: Option<AccountStateKind>,
 }
 
 /// Errors returned by the account state operations of [`crate::AnkhDb`].
@@ -200,17 +197,13 @@ impl AccountState {
     #[must_use]
     pub fn columns(self) -> AccountColumns;
 
-    /// Fold the stored `users` columns into a state.
-    ///
-    /// This is the only reader of the stored account columns. It refuses a
-    /// name that it does not know and a column set that no state produces,
-    /// with [`Error::InvalidWaitlistStatus`].
-    pub fn from_columns(
-        state: &str,
+    /// Combine the three independent facts into the current account state.
+    #[must_use]
+    pub fn from_facts(
         verified_at: Option<DateTime<Utc>>,
+        waitlisted: bool,
         suspended_at: Option<DateTime<Utc>>,
-        suspended_from: Option<&str>,
-    ) -> crate::Result<Self>;
+    ) -> Self;
 
     /// Return why the account cannot sign in to a device, or `None` when it
     /// is active.
@@ -312,7 +305,7 @@ impl AnkhDb {
         password: &str,
     ) -> crate::Result<()>;
 
-    /// Add a user without a password, with [`LOCKED_PASSWORD_HASH`].
+    /// Add an operator test account without a password.
     ///
     /// The user cannot sign in with a password. An administrator creates the
     /// account and issues its device sessions.
@@ -333,17 +326,18 @@ impl AnkhDb {
         event: AccountEvent,
     ) -> Result<AccountChange, AccountError>;
 
-    /// Apply the canonical Ankh identity schema to this database.
-    pub async fn apply_schema(&self) -> crate::Result<()>;
+    /// Authorize a device from a current cookie, under the account lock.
+    pub async fn authorize_device(
+        &mut self,
+        session_id: SessionId,
+        request: DeviceAuthGrantRequest<'_>,
+    ) -> crate::Result<CreatedDeviceAuthGrant>;
 
-    /// Apply the canonical Ankh identity schema to a raw Postgres client.
-    pub async fn apply_schema_to_client(client: &Client) -> crate::Result<()>;
+    /// Install or verify standalone identity storage.
+    pub async fn bootstrap(&mut self) -> crate::Result<()>;
 
-    /// Apply schema and initialize the database for Ankh identity operations.
-    pub async fn bootstrap(&self) -> crate::Result<()>;
-
-    /// Bootstrap a development database with its initial product catalog.
-    pub async fn bootstrap_with_topics(&self, topics: &[TopicSeed]) -> crate::Result<()>;
+    /// Install or verify the standalone account schema and topic catalog.
+    pub async fn bootstrap_with_topics(&mut self, topics: &[TopicSeed]) -> crate::Result<()>;
 
     /// Cancel an organization invite belonging to `org_id`.
     pub async fn cancel_org_invite(
@@ -405,6 +399,16 @@ impl AnkhDb {
 
     /// Create an account invite.
     pub async fn create_invite(&self, email: &str, ttl: Duration) -> crate::Result<String>;
+
+    /// Issue a session only for an active operator test account.
+    pub async fn create_operator_device_session(
+        &mut self,
+        user_id: UserId,
+        device_name: &str,
+        platform: &DevicePlatform,
+        ttl: Duration,
+        limit: Option<u32>,
+    ) -> crate::Result<CreatedDeviceSession>;
 
     /// Create an organization.
     pub async fn create_org(
@@ -476,7 +480,7 @@ impl AnkhDb {
     pub async fn delete_session(&self, session_id: &str) -> crate::Result<()>;
 
     /// Delete all web sessions for a user email.
-    pub async fn delete_sessions_for_email(&self, email: &str) -> crate::Result<u64>;
+    pub async fn delete_sessions_for_email(&mut self, email: &str) -> crate::Result<u64>;
 
     /// Delete tokens for a user email and kind.
     pub async fn delete_tokens_for_email(&self, email: &str, kind: TokenKind) -> crate::Result<()>;
@@ -487,11 +491,14 @@ impl AnkhDb {
     /// Delete a user by ID.
     pub async fn delete_user_by_id(&mut self, id: UserId) -> crate::Result<()>;
 
-    /// Ensure the singleton Ankh settings row exists.
-    pub async fn ensure_settings_row(&self) -> crate::Result<()>;
-
-    /// Ensure the singleton Ankh settings row exists on a raw Postgres client.
-    pub async fn ensure_settings_row_on_client(client: &Client) -> crate::Result<()>;
+    /// Consume the grant and create one session in a single transaction.
+    pub async fn exchange_device_auth_grant(
+        &mut self,
+        code: &str,
+        code_verifier: &str,
+        ttl: Duration,
+        limit: Option<u32>,
+    ) -> crate::Result<(CreatedDeviceSession, UserDetail)>;
 
     /// Return the global identity settings.
     pub async fn get_app_settings(&self) -> crate::Result<AppSettings>;
@@ -528,15 +535,6 @@ impl AnkhDb {
 
     /// Get a user by username.
     pub async fn get_user_by_name(&self, username: &str) -> crate::Result<UserDetail>;
-
-    /// Record the current schema version and ensure singleton settings exist.
-    pub async fn initialize(&self) -> crate::Result<()>;
-
-    /// Initialize Ankh identity metadata on a raw Postgres client.
-    pub async fn initialize_client(client: &Client) -> crate::Result<()>;
-
-    /// Initialize the product catalog on first installation.
-    pub async fn initialize_with_topics(&self, topics: &[TopicSeed]) -> crate::Result<()>;
 
     /// Return whether a user's email has been verified.
     pub async fn is_email_verified(&self, email: &str) -> crate::Result<bool>;
@@ -620,8 +618,8 @@ impl AnkhDb {
     #[must_use]
     pub fn new(client: Object) -> Self;
 
-    /// Return whether a user has no password, as an account made with
-    /// [`Self::add_user_without_password`] has.
+    /// Return whether a user is an operator test account made with
+    /// [`Self::add_user_without_password`].
     ///
     /// An unknown user is [`Error::UserMissing`].
     pub async fn password_locked(&self, user_id: UserId) -> crate::Result<bool>;
@@ -636,7 +634,7 @@ impl AnkhDb {
     pub async fn remove_org_member(&mut self, org_id: OrgId, user_id: UserId) -> crate::Result<()>;
 
     /// Revoke all device sessions for a user.
-    pub async fn revoke_all_device_sessions(&self, user_id: UserId) -> crate::Result<u64>;
+    pub async fn revoke_all_device_sessions(&mut self, user_id: UserId) -> crate::Result<u64>;
 
     /// Revoke a device session belonging to a user.
     pub async fn revoke_device_session(
@@ -647,6 +645,13 @@ impl AnkhDb {
 
     /// Revoke a device session by ID.
     pub async fn revoke_device_session_by_id(&self, id: DeviceSessionId) -> crate::Result<()>;
+
+    /// Revoke the other sessions of this authenticated operator.
+    pub async fn revoke_other_sysadmin_tokens(
+        &self,
+        id: SysadminId,
+        current: &str,
+    ) -> crate::Result<()>;
 
     /// Revoke a web session by ID.
     pub async fn revoke_session_by_id(&self, id: SessionId) -> crate::Result<()>;
@@ -670,7 +675,7 @@ impl AnkhDb {
     ) -> crate::Result<()>;
 
     /// Set a user's password. A user without a password gets one.
-    pub async fn set_password(&self, email: &str, password: &str) -> crate::Result<()>;
+    pub async fn set_password(&mut self, email: &str, password: &str) -> crate::Result<()>;
 
     /// Set the password of a sysadmin by email, and revoke each of its tokens.
     pub async fn set_sysadmin_password(&mut self, email: &str, password: &str)
@@ -747,7 +752,7 @@ impl AnkhDb {
         password: &str,
     ) -> crate::Result<UserDetail>;
 
-    /// Read the newest applied Ankh schema version.
+    /// Read the installed identity version.
     pub async fn version(&self) -> crate::Result<Option<i32>>;
 
     /// Build an Ankh DB handle from a checked-out pool object and explicit
@@ -772,12 +777,25 @@ pub struct AnkhDbConfig {
 pub struct AnkhDbPool {/* private fields */}
 
 impl AnkhDbPool {
+    /// Return account settings without checking out a database connection.
+    #[must_use]
+    pub fn config(&self) -> &AnkhDbConfig;
+
     /// Fetch a pooled Ankh database connection.
     pub async fn get(&self) -> crate::Result<AnkhDb>;
 
     /// Return the configured namespace validation policy for this pool.
     #[must_use]
     pub fn name_policy(&self) -> &NamePolicy;
+
+    /// Release the connection during Argon2 and atomically recheck the
+    /// same operator and hash when issuing the token.
+    pub async fn sysadmin_login(
+        &self,
+        email: &str,
+        password: &str,
+        ttl: Duration,
+    ) -> crate::Result<(String, SysadminInfo)>;
 }
 
 /// Global identity settings stored in the database.
@@ -950,6 +968,15 @@ pub enum Error {
     /// A pooled Postgres client could not be checked out.
     #[error("postgres pool error: {0}")]
     Pool(deadpool_postgres::PoolError),
+    /// The bounded password worker pool is full.
+    #[error("password service busy")]
+    PasswordBusy,
+    /// Ownership must move before this user can be deleted.
+    #[error("transfer or delete the owned organizations first")]
+    OrgOwner,
+    /// The account is ineligible for a device session.
+    #[error("account is inactive")]
+    AccountInactive(InactiveState),
     /// Password hashing failed.
     #[error("password hashing failed: {0}")]
     PasswordHash(password_hash::error::Error),
@@ -1101,6 +1128,53 @@ impl From<password_hash::error::Error> for crate::Error {}
 
 impl From<tokio_postgres::Error> for crate::Error {}
 
+/// A change to methods that can supply fresh proof.
+#[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum MethodChange<'a> {
+    /// Enroll a freshly verified external identity.
+    Link(ProviderKey<'a>),
+    /// Remove a linked identity.
+    Unlink(ProviderKey<'a>),
+    /// Remove the password from an account with a linked identity.
+    RemovePassword,
+}
+
+/// The exact module set expected by this binary.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct Migration<'a> {/* private fields */}
+
+impl<'a> Migration<'a> {
+    /// Check the connected role against the same policy used after grants.
+    pub async fn check_runtime(&self, client: &Client) -> crate::Result<()>;
+
+    /// Require the exact modules, versions and checksums without installing
+    /// missing components. A database error is distinct from a stale schema.
+    pub async fn is_current(&self, client: &Client) -> crate::Result<bool>;
+
+    /// Include the product component.
+    #[must_use]
+    pub fn product(self, product: ProductSchema) -> Self;
+
+    /// Use one lock from discovery through the final comparison.
+    pub async fn run(self, client: &mut Client) -> crate::Result<()>;
+
+    /// Seed product lookup data before taking the migration snapshots.
+    pub async fn run_with(
+        self,
+        client: &mut Client,
+        prepare: impl AsyncFnOnce(&Client) -> crate::Result<()>,
+    ) -> crate::Result<()>;
+
+    /// Apply the runtime grants and optionally pause on first installation or
+    /// upgrade.
+    #[must_use]
+    pub fn runtime(self, role: &'a str, pause: bool) -> Self;
+
+    /// Select only identity and the initial catalog.
+    #[must_use]
+    pub fn standalone(topics: &'a [TopicSeed]) -> Self;
+}
+
 /// Namespace status change returned after updating edge-visible namespace
 /// state.
 #[derive(
@@ -1111,8 +1185,8 @@ pub struct NamespaceStatusUpdate {
     pub name: String,
     /// Whether the namespace is suspended after the update.
     pub suspended: bool,
-    /// Namespace generation after the update.
-    pub r#gen: i64,
+    /// Stable namespace ID.
+    pub id: NamespaceId,
 }
 
 /// Detailed organization information.
@@ -1132,8 +1206,6 @@ pub struct OrgDetail {
     pub created_by: Option<UserId>,
     /// Namespace status for edge and admin views.
     pub namespace_status: String,
-    /// Edge-visible namespace generation.
-    pub namespace_gen: i64,
     /// When the organization was created.
     pub created_at: DateTime<Utc>,
     /// When the organization was last updated.
@@ -1223,8 +1295,15 @@ impl ParsedCursor {
 pub struct PasswordHashing {/* private fields */}
 
 impl PasswordHashing {
+    /// Hash on a bounded worker without blocking the async runtime.
+    pub async fn hash(&self, password: &str) -> crate::Result<String>;
+
     /// Hash a password using the configured parameters and a random salt.
     pub fn hash_password(&self, password: &str) -> crate::Result<String>;
+
+    /// Whether new hashes use the deployment parameters.
+    #[must_use]
+    pub fn is_production(&self) -> bool;
 
     /// Use production-strength Argon2 parameters.
     #[must_use]
@@ -1233,6 +1312,39 @@ impl PasswordHashing {
     /// Use minimal Argon2 parameters suitable for unit tests.
     #[must_use]
     pub fn testing() -> Self;
+
+    /// Perform one Argon2 operation even if the account has no password.
+    pub async fn verify(&self, password: &str, hash: Option<&str>) -> crate::Result<()>;
+}
+
+/// SQL owned by a product. All steps run on the runner's transaction.
+#[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ProductSchema {
+    /// Stable ledger key.
+    pub name: &'static str,
+    /// Version in the last release before the ledger.
+    pub baseline: i32,
+    /// Frozen DDL for an empty installation.
+    pub install: &'static str,
+    /// Capture comparisons and detach dependent objects.
+    pub prepare: &'static str,
+    /// Install new objects and check the converted data.
+    pub upgrade: &'static str,
+    /// Check product-specific invariants on every run.
+    pub verify: &'static str,
+    /// SQL grants. The runner replaces @runtime with a quoted role identifier.
+    pub grants: &'static str,
+    /// Predicate on the effective runtime privileges of the role in $1.
+    pub verify_runtime: &'static str,
+}
+
+/// Opaque external key after the provider adapter verifies the assertion.
+#[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ProviderKey<'a> {
+    /// Configured issuer identity, stable across secret rotations.
+    pub authority: &'a str,
+    /// Case-sensitive identifier at that issuer.
+    pub subject: &'a str,
 }
 
 /// Result type for Ankh database operations.
@@ -1243,6 +1355,12 @@ pub type Result<T> = Result<T, crate::Error>;
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
 )]
 pub struct Session {
+    /// Stable identifier of this session.
+    pub id: SessionId,
+    /// Stable identifier of the account.
+    pub user_id: UserId,
+    /// Account state at lookup.
+    pub state: AccountState,
     /// Owning user email.
     pub email: String,
     /// Creation timestamp.
@@ -1481,6 +1599,26 @@ pub struct UserSummary {
     pub state: AccountState,
 }
 
+/// Change one method under the account and browser locks. Only a current
+/// proof can authorize a change. The caller owns audit and notifications.
+/// A refusal leaves the methods intact.
+pub async fn change_method_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    session: SessionId,
+    revision: i64,
+    change: MethodChange<'_>,
+) -> crate::Result<()>;
+
+/// Check the identity schema before accepting traffic.
+pub async fn check_identity(client: &Client) -> crate::Result<()>;
+
+/// Refuse to start a production process with the migration user's credentials.
+pub async fn check_runtime(client: &Client) -> crate::Result<()>;
+
+/// Return the recorded version for readiness checks and operator tools.
+pub async fn component_version(client: &Client, name: &str) -> crate::Result<Option<i32>>;
+
 /// Create a database pool for the provided connection string.
 pub fn create_pg_pool(params: impl Into<String>) -> crate::Result<AnkhDbPool>;
 
@@ -1497,12 +1635,9 @@ pub fn create_pg_pool_with_max_size_and_config(
     config: AnkhDbConfig,
 ) -> crate::Result<AnkhDbPool>;
 
-/// Record version 4 last. A retry leaves the existing version record intact.
-pub async fn finish_identity(tx: &Transaction<'_>) -> crate::Result<()>;
-
-/// Grant runtime access to the current and future tables of a product.
-/// Apply the shared restrictions before the caller adds product restrictions.
-pub async fn grant_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Result<()>;
+/// Delete an empty organization in the caller's transaction.
+/// Delete the empty organization after the caller captures product cleanup.
+pub async fn delete_org_in(tx: &Transaction<'_>, id: OrgId) -> crate::Result<()>;
 
 /// Hash a raw secret for database storage.
 ///
@@ -1511,32 +1646,65 @@ pub async fn grant_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Re
 #[must_use]
 pub fn hash_secret(secret: &str) -> String;
 
+/// Issue a browser session from a trusted provider proof. Bind the callback to
+/// the original account and revision before looking up the external key again.
+pub async fn issue_provider_session_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    revision: i64,
+    key: ProviderKey<'_>,
+    ttl: Duration,
+) -> crate::Result<String>;
+
+/// Capture and lock the organization and its namespace for product cleanup.
+pub async fn lock_organization(
+    tx: &Transaction<'_>,
+    id: OrgId,
+) -> crate::Result<(NamespaceId, String)>;
+
 /// Generate a cursor string from timestamp and ID.
 #[must_use]
 pub fn make_cursor(time: &DateTime<Utc>, id: &Uuid) -> String;
 
-/// Check all three versions before writing. On true install Pinpoint and the
-/// product schema. Always call [finish_identity] after applying grants.
-pub async fn migrate_identity(
+/// Issue an invitation and commit its delivery job together. An operator
+/// invitation records the current owner as the inviter.
+pub async fn queue_org_invite_in(
     tx: &Transaction<'_>,
-    pinpoint: i32,
-    product: i32,
-    topics: &[TopicSeed],
-) -> crate::Result<bool>;
+    org_id: OrgId,
+    email: &str,
+    member: Option<UserId>,
+    ttl: Duration,
+) -> crate::Result<OrgInvite>;
 
-/// Upgrade an Ankh-only installation. Call [finish_identity] before commit.
-pub async fn migrate_standalone(tx: &Transaction<'_>, topics: &[TopicSeed]) -> crate::Result<()>;
+/// Lock and recheck the target and requesting roles. An operator has no
+/// organization role. No caller can remove the owner.
+pub async fn remove_org_member_in(
+    tx: &Transaction<'_>,
+    org_id: OrgId,
+    user_id: UserId,
+    requester: Option<UserId>,
+) -> crate::Result<()>;
 
-/// Protect versions, subscription history and frozen messages. Account
-/// deletion removes dependent records through foreign keys.
-pub async fn restrict_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Result<()>;
+/// Revoke a device in the same transaction as product cleanup.
+pub async fn revoke_device_session_in<C: GenericClient>(
+    client: &C,
+    id: DeviceSessionId,
+    user_id: UserId,
+) -> crate::Result<()>;
 
-/// Canonical Ankh identity schema SQL.
+/// Frozen identity baseline for version 4 and historical rehearsals.
 ///
 /// Returned by function rather than exposed as a constant so the embedded SQL
 /// does not pollute the rendered documentation.
 #[must_use]
 pub fn schema_sql() -> &'static str;
+
+/// Apply a namespace status change in the caller's transaction.
+pub async fn set_namespace_suspended_in<C: GenericClient>(
+    client: &C,
+    namespace_id: NamespaceId,
+    suspended: bool,
+) -> crate::Result<NamespaceStatusUpdate>;
 
 /// Apply one event to an account state.
 ///
@@ -1548,6 +1716,109 @@ pub fn transition(
     state: AccountState,
     event: AccountEvent,
 ) -> Result<AccountState, AccountTransitionError>;
+
+pub mod actions {
+    //! Browser-bound actions. The request ID is public. A different, HttpOnly
+    //! secret binds each tab's request to the browser that opened it.
+
+    /// A request ID scoped to the configured product origin and binding secret.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Action {/* private fields */}
+
+    impl Action {
+        /// Start one attempt or reopen it without changing the original binding
+        /// or deadline. Only the first browser receives the binding cookie.
+        pub async fn begin_device(
+            &self,
+            db: &AnkhDb,
+            input: &DeviceAuthorizationRequest,
+            deadline: Option<DateTime<Utc>>,
+        ) -> crate::Result<Uuid>;
+
+        /// Trade the original invitation token for a browser-bound reference.
+        pub async fn begin_invitation(&self, db: &AnkhDb, token: &str) -> crate::Result<()>;
+
+        /// Cancel only a live device request. Retain it until expiry so another
+        /// tab cannot restart the same attempt with the original entry URL.
+        pub async fn cancel_device(&self, db: &AnkhDb) -> crate::Result<Callback>;
+
+        /// Consume the action and issue its grant together. A stale proof rolls
+        /// the transaction back so the browser can show the current account.
+        pub async fn confirm(
+            &self,
+            db: &mut AnkhDb,
+            session: &Session,
+            confirmation: &str,
+            limit: Option<u32>,
+        ) -> crate::Result<Callback>;
+
+        /// Return the current device details. Do not change the request on GET.
+        pub async fn display(
+            &self,
+            db: &AnkhDb,
+            session: Option<&Session>,
+            limit: Option<u32>,
+        ) -> crate::Result<DeviceDisplay>;
+
+        /// Resolve an invitation in the initiating browser.
+        pub async fn invitation(self, db: &AnkhDb) -> crate::Result<OrgInvitation>;
+
+        /// Combine a request ID with the binding presented by the browser.
+        pub fn new(request: Uuid, origin: &str, binding: &str) -> Self;
+
+        /// Return a live local confirmation page. The session must still belong
+        /// to the verified account. An invitation must still match its address.
+        pub async fn verification_step(
+            &self,
+            db: &AnkhDb,
+            session: &Session,
+            allow_invites: bool,
+        ) -> crate::Result<Option<String>>;
+    }
+
+    /// Parameters for the fixed loopback callback after approval or cancellation.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Callback {
+        /// Port from the original application request.
+        pub port: i32,
+        /// One-time grant. Cancellation returns no grant.
+        pub code: Option<String>,
+        /// State from the application.
+        pub state: String,
+    }
+
+    /// Public device metadata and a proof of the displayed account, when eligible.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct DeviceDisplay {
+        /// Name supplied by the application.
+        pub device_name: String,
+        /// Platform supplied by the application.
+        pub platform: DevicePlatform,
+        /// Current device limit status.
+        pub at_limit: bool,
+        /// Opaque proof for the confirmation POST.
+        pub confirmation: Option<String>,
+    }
+
+    /// A browser-bound invitation. Recheck it in the membership transaction.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct OrgInvitation {
+        /// Digest used to look up the original invitation.
+        pub token_digest: String,
+        /* private fields */
+    }
+
+    impl OrgInvitation {
+        /// Accept with a valid session of the invited account.
+        pub async fn accept(&self, db: &mut AnkhDb, session: &Session) -> crate::Result<()>;
+
+        /// Consume the browser action with registration or membership creation.
+        pub async fn consume(&self, tx: &Transaction<'_>) -> crate::Result<()>;
+
+        /// Fetch the invitation for display.
+        pub async fn details(&self, db: &AnkhDb) -> crate::Result<OrgInvite>;
+    }
+}
 
 pub mod delivery {
     //! Transactional dispatch of frozen releases.
@@ -1566,7 +1837,7 @@ pub mod delivery {
     #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub enum Claim {
         /// Submit once.
-        Send(Mail),
+        Send(crate::delivery::Mail),
         /// Rate limit applies.
         Wait,
         /// No pending recipient.
@@ -1660,6 +1931,12 @@ pub mod delivery {
         /// Control revision changed.
         #[error("stale control revision")]
         Revision,
+        /// Maintenance stops both test and subscriber claims.
+        #[error("workers paused")]
+        Paused,
+        /// Hard volume ceiling. Pacing limits use a waiting step instead.
+        #[error("mail budget exhausted")]
+        Budget,
         /// No further attempt is allowed.
         #[error("attempt limit reached")]
         Exhausted,
@@ -1808,7 +2085,7 @@ pub mod delivery {
     pub async fn finish(
         db: &mut Client,
         attempt: Uuid,
-        outcome: Outcome<'_>,
+        outcome: crate::delivery::Outcome<'_>,
     ) -> Result<(), crate::delivery::Error>;
 
     /// Freeze a single statement snapshot, including exclusion counts.
@@ -1835,6 +2112,438 @@ pub mod delivery {
         mode: &str,
         revision: i64,
     ) -> Result<i64, crate::delivery::Error>;
+}
+
+pub mod jobs {
+    //! Shared leased work. Claims commit before I/O. Completion requires the lease.
+
+    /// Product handlers own their payload and deduplication identity.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        PartialEq,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum Kind {
+        /// Restless edge update.
+        Edge,
+        /// Restless sample cleanup.
+        Sample,
+    }
+
+    impl Kind {
+        /// Persistent scheduler key.
+        #[must_use]
+        pub fn key(self) -> &'static str;
+    }
+
+    /// One attempt. Only its claimant may complete it.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Lease {
+        /// Opaque job identifier.
+        pub id: Uuid,
+        /// Product outbox key or account reference.
+        pub target: Uuid,
+        /* private fields */
+    }
+
+    /// Dispatch material held only in memory. Never log this value.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Mail {
+        /// Claim to complete after the provider responds.
+        pub lease: Lease,
+        /// Template and action.
+        pub purpose: Purpose,
+        /// Recipient address.
+        pub address: String,
+        /// Fresh link secret for actions.
+        pub token: String,
+        /// Organization name for an invitation.
+        pub organization: Option<String>,
+    }
+
+    /// Classification of a single committed attempt.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        PartialEq,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum Outcome {
+        /// Accepted by the provider or completed locally.
+        Accepted,
+        /// An explicit temporary failure permits another attempt.
+        Retry,
+        /// A permanent failure requires operator attention.
+        Failed,
+        /// The target no longer qualifies.
+        Cancelled,
+        /// Submission may have succeeded. Never automatically retry.
+        Uncertain,
+    }
+
+    /// Result of a periodic scheduler check. No payload leaves Postgres.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        PartialEq,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum Progress {
+        /// No outstanding scheduler problem.
+        Healthy,
+        /// Maintenance is blocking new claims.
+        Paused,
+        /// An account or worker control setting is missing.
+        MissingSettings,
+        /// One or more workers failed to finish a lease on time.
+        ExpiredLease,
+        /// A ready job has waited more than one minute.
+        Overdue,
+    }
+
+    /// Account notifications use separate generations per target and purpose.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        PartialEq,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum Purpose {
+        /// Verify the current address.
+        Verify,
+        /// Reset a password.
+        Reset,
+        /// Notify a newly released user.
+        Release,
+        /// Join an organization.
+        Invite,
+        /// Register off the waitlist.
+        WaitlistInvite,
+        /// Confirm a new address.
+        ConfirmEmail,
+        /// Alert the previous address.
+        EmailChanged,
+        /// Alert the current address.
+        PasswordChanged,
+    }
+
+    /// Select and lease one product job. Recheck handler eligibility before commit.
+    /// The caller chooses whether an expired lease can safely run again.
+    pub async fn claim(
+        tx: &Transaction<'_>,
+        kind: Kind,
+        replay: bool,
+    ) -> crate::Result<Option<Lease>>;
+
+    /// Prepare a single account message. The caller must drop the connection
+    /// before submitting. A rejected budget reservation consumes no attempt.
+    pub async fn claim_mail(db: &mut Client) -> crate::Result<Option<crate::jobs::Mail>>;
+
+    /// Include topic claims in health without authorizing their replay.
+    pub async fn doctor(db: &Client) -> crate::Result<Doctor>;
+
+    /// Queue a notification against the user or invitation UUID.
+    pub async fn enqueue(
+        tx: &Transaction<'_>,
+        purpose: Purpose,
+        target: Uuid,
+    ) -> crate::Result<Uuid>;
+
+    /// Queue a confirmation or a notice to the old address.
+    pub async fn enqueue_address(
+        tx: &Transaction<'_>,
+        purpose: Purpose,
+        target: Uuid,
+        address: &str,
+    ) -> crate::Result<Uuid>;
+
+    /// Reclaim a bounded number of expired credentials per table. The worker
+    /// pause lock covers all deletes. A busy login or grant never waits for a
+    /// sweep.
+    pub async fn expire(client: &mut Client) -> crate::Result<u64>;
+
+    /// Ignore completion after expiration or reassignment.
+    pub async fn finish(
+        db: &Client,
+        lease: &Lease,
+        outcome: crate::jobs::Outcome,
+    ) -> crate::Result<bool>;
+
+    /// Inspect an opaque scheduling ID.
+    pub async fn inspect(db: &Client, id: Uuid) -> crate::Result<Option<Job>>;
+
+    /// Prioritize unresolved work and bound the response.
+    pub async fn list(db: &Client) -> crate::Result<Vec<Job>>;
+
+    /// Probe the partial queue and lease indexes independently of operator traffic.
+    /// Leave expensive session counts and historical summaries to the operator.
+    pub async fn progress(db: &Client) -> crate::Result<Progress>;
+
+    /// Persist the retry authorization and its audit record together.
+    pub async fn retry(
+        tx: &Transaction<'_>,
+        id: Uuid,
+        actor: Uuid,
+        eligible: bool,
+    ) -> crate::Result<bool>;
+
+    /// Lock a quarantined product job before the handler rechecks its target.
+    /// Reserve two of the eight possible attempts for explicit operator retries.
+    pub async fn retry_target(
+        tx: &Transaction<'_>,
+        kind: Kind,
+        id: Uuid,
+    ) -> crate::Result<Option<Uuid>>;
+
+    /// Add work atomically with the target revision.
+    pub async fn schedule(tx: &Transaction<'_>, kind: Kind, target: Uuid) -> crate::Result<()>;
+
+    /// Schedule the first check after a staging or reconciliation delay.
+    pub async fn schedule_at(
+        tx: &Transaction<'_>,
+        kind: Kind,
+        target: Uuid,
+        delay: Duration,
+    ) -> crate::Result<()>;
+}
+
+pub mod operations {
+    //! Account queries for callers that own the transaction and lock order.
+
+    /// A token valid for the locked account and current revisions.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Consumed {
+        /// New contact address for an address confirmation.
+        pub destination: Option<String>,
+    }
+
+    /// An opaque proof bound to the user and both revisions seen during
+    /// verification.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct PasswordProof {/* private fields */}
+
+    /// Lock the invite through membership creation and action consumption.
+    pub async fn accept_invite_in(
+        tx: &Transaction<'_>,
+        token_hash: String,
+        user_id: UserId,
+    ) -> crate::Result<()>;
+
+    /// Read the owner's answer for the current question.
+    pub async fn answer(
+        tx: &Transaction<'_>,
+        user: UserId,
+        key: &str,
+    ) -> crate::Result<Option<String>>;
+
+    /// Persist a structured action without secrets or mutable identifiers.
+    pub async fn audit(
+        tx: &Transaction<'_>,
+        request_id: Uuid,
+        actor: Option<Uuid>,
+        action: &str,
+        user: Option<UserId>,
+    ) -> crate::Result<()>;
+
+    /// Lock the namespace against concurrent product writes and recheck ownership.
+    pub async fn can_delete(tx: &Transaction<'_>, user: &UserDetail) -> crate::Result<bool>;
+
+    /// Authorize a read-only operator preview without taking row locks.
+    pub async fn can_inspect(tx: &Transaction<'_>, id: SysadminId) -> crate::Result<bool>;
+
+    /// Change the contact address. A concurrent claimant can still win the unique
+    /// constraint.
+    pub async fn change_address(
+        tx: &Transaction<'_>,
+        user: UserId,
+        email: &str,
+    ) -> crate::Result<()>;
+
+    /// Reject known duplicate addresses before dispatching a confirmation link.
+    pub async fn check_available(tx: &Transaction<'_>, email: &str) -> crate::Result<()>;
+
+    /// Consume a matching proof and its siblings after the user lock.
+    pub async fn consume(
+        tx: &Transaction<'_>,
+        user: UserId,
+        token: &str,
+        kind: &str,
+    ) -> crate::Result<Option<Consumed>>;
+
+    /// Consume only the invitation addressed to the registering user.
+    pub async fn consume_invite(
+        tx: &Transaction<'_>,
+        token: &str,
+        email: &str,
+    ) -> crate::Result<bool>;
+
+    /// Delete the locked user and namespace after required product work.
+    pub async fn delete(tx: &Transaction<'_>, user: &UserDetail) -> crate::Result<()>;
+
+    /// Include shared optional report records only if the product installed that
+    /// module.
+    pub async fn deletion_counts(
+        tx: &Transaction<'_>,
+        user: UserId,
+    ) -> crate::Result<Vec<(&'static str, i64)>>;
+
+    /// Enroll an account and open its initial subscription in the caller's
+    /// transaction.
+    pub async fn insert_user_in(
+        tx: &Transaction<'_>,
+        config: &AnkhDbConfig,
+        username: &str,
+        email: &str,
+        hash: Option<&str>,
+    ) -> crate::Result<UserId>;
+
+    /// Replace outstanding invitations. The worker installs the digest at dispatch.
+    pub async fn invite(tx: &Transaction<'_>, email: &str, ttl: Duration) -> crate::Result<Uuid>;
+
+    /// The caller has locked the account and checked the password revision.
+    pub async fn issue_password_session_in(
+        tx: &Transaction<'_>,
+        user_id: UserId,
+        ttl: Duration,
+    ) -> crate::Result<String>;
+
+    /// Lock the selected account by immutable ID, rechecking a supplied address.
+    pub async fn lock(
+        tx: &Transaction<'_>,
+        target: UserRef<'_>,
+    ) -> crate::Result<Option<UserDetail>>;
+
+    /// Recheck the verified identity and revisions under the user lock.
+    pub async fn lock_proof(
+        tx: &Transaction<'_>,
+        proof: PasswordProof,
+    ) -> crate::Result<UserDetail>;
+
+    /// Lock signup policy before claiming an address or username. Missing settings
+    /// fail closed.
+    pub async fn lock_signup(tx: &Transaction<'_>) -> crate::Result<bool>;
+
+    /// Enumerate memberships with a separate flag for ownership.
+    pub async fn memberships(
+        tx: &Transaction<'_>,
+        user: UserId,
+    ) -> crate::Result<Vec<(NamespaceId, String, bool)>>;
+
+    /// Snapshot the personal namespace and every organization the user can access.
+    pub async fn namespaces(
+        tx: &Transaction<'_>,
+        id: UserId,
+    ) -> crate::Result<Vec<(NamespaceId, String)>>;
+
+    /// Database time after any waits on earlier locks.
+    pub async fn now(tx: &Transaction<'_>) -> crate::Result<DateTime<Utc>>;
+
+    /// Check that the operator authenticated by the transport can still act.
+    pub async fn operator(tx: &Transaction<'_>, id: SysadminId) -> crate::Result<bool>;
+
+    /// Verify the account is still accessible at the start of a read-only preview.
+    pub async fn preview_target(
+        tx: &Transaction<'_>,
+        user: UserId,
+        session: Option<SessionId>,
+    ) -> crate::Result<Option<NamespaceId>>;
+
+    /// A password can be recovered only if it already exists or the account is a
+    /// test account.
+    pub async fn recoverable(tx: &Transaction<'_>, id: UserId) -> crate::Result<bool>;
+
+    /// Remove only a web session belonging to the specified user.
+    pub async fn remove_session(
+        tx: &Transaction<'_>,
+        user: UserId,
+        id: SessionId,
+    ) -> crate::Result<bool>;
+
+    /// Replace the password and promote an operator test account.
+    pub async fn replace_password(
+        tx: &Transaction<'_>,
+        id: UserId,
+        hash: &str,
+    ) -> crate::Result<()>;
+
+    /// Advance the credential revision and return the device IDs actually revoked.
+    pub async fn revoke(
+        tx: &Transaction<'_>,
+        user: UserId,
+    ) -> crate::Result<(u64, Vec<DeviceSessionId>)>;
+
+    /// Clear or replace one answer, preserving the original question on a
+    /// configuration conflict.
+    pub async fn save_answer(
+        tx: &Transaction<'_>,
+        user: UserId,
+        key: &str,
+        answer: &str,
+    ) -> crate::Result<bool>;
+
+    /// Lock the current cookie record and classify the freshness of its proof.
+    pub async fn session_proof(
+        tx: &Transaction<'_>,
+        user: UserId,
+        session: SessionId,
+    ) -> crate::Result<Option<bool>>;
+
+    /// Enumerate live session IDs without exposing credentials.
+    pub async fn sessions(
+        tx: &Transaction<'_>,
+        user: UserId,
+    ) -> crate::Result<(Vec<SessionId>, Vec<DeviceSessionId>)>;
+
+    /// Bind an action to the current identity and purpose before any expensive
+    /// work.
+    pub async fn token_owner(
+        client: &Client,
+        token: &str,
+        kind: &str,
+    ) -> crate::Result<Option<UserId>>;
+
+    /// Use the request time for the cooldown. Fall back to a migrated link if
+    /// this account predates the worker. Never expose the job or link ID.
+    pub async fn verification_status(
+        tx: &Transaction<'_>,
+        user: UserId,
+        interval: Duration,
+    ) -> crate::Result<VerificationStatus>;
+
+    /// Verify outside the connection pool, including the dummy work for an absent
+    /// password.
+    pub async fn verify(
+        pool: &AnkhDbPool,
+        identifier: &str,
+        password: &str,
+    ) -> crate::Result<PasswordProof>;
+
+    /// Persist the result of the account state machine under the user lock.
+    pub async fn write_state(
+        tx: &Transaction<'_>,
+        user: &UserDetail,
+        after: AccountState,
+    ) -> crate::Result<AccountChange>;
+}
+
+pub mod password {
+    //! New-password policy. Existing credentials remain valid at sign-in.
+
+    /// Validate a new password as Unicode code points, without rewriting it.
+    pub fn validate_password(password: &str) -> Result<(), &'static str>;
 }
 
 pub mod test_support {
@@ -1895,8 +2604,9 @@ pub mod test_support {
     #[must_use]
     pub fn default_postgres_port() -> u16;
 
-    /// Run the production migrator on a new database and on populated Ankh 2
-    /// and 3 installations with each waitlist setting. Use the product test server.
+    /// Run the production migrator on fresh and populated Ankh 2, 3 and 4
+    /// installations with each waitlist setting. Supply the frozen Pinpoint and
+    /// product schemas and a seed that populates both legacy version tables.
     pub async fn rehearse_upgrade<E: Display>(
         port: u16,
         pinpoint_schema: &str,
@@ -1905,6 +2615,19 @@ pub mod test_support {
         topics: &[TopicSeed],
         migrate: impl AsyncFn(&mut Client, &str) -> Result<(), E>,
     ) -> crate::Result<()>;
+
+    /// Start with no installed components so a product can supply its complete
+    /// migration.
+    pub async fn with_empty_db<T, Seed, SeedFuture, Run, RunFuture>(
+        config: FreshDbConfig,
+        seed: Seed,
+        run: Run,
+    ) -> crate::Result<T>
+    where
+        Run: FnOnce(FreshDb) -> RunFuture,
+        RunFuture: Future<Output = crate::Result<T>>,
+        Seed: FnOnce(AnkhDbPool) -> SeedFuture,
+        SeedFuture: Future<Output = crate::Result<()>>;
 
     /// Create a unique fresh database, seed it, run the callback, and drop it.
     pub async fn with_fresh_db<T, Seed, SeedFuture, Run, RunFuture>(
@@ -1960,11 +2683,19 @@ pub mod topics {
 
     impl From<tokio_postgres::Error> for TopicError {}
 
+    /// Recheck all periods under the user lock. Never redirect a subscription.
+    pub async fn end_subscriptions_in(tx: &Transaction<'_>, user_id: UserId) -> crate::Result<()>;
+
+    /// Lock optional topics before locking the user. This includes topics with
+    /// a first enrollment in progress, which has no committed period to inspect.
+    pub async fn lock_subscriptions_in(tx: &Transaction<'_>, _user_id: UserId)
+    -> crate::Result<()>;
+
     /// Read only the active keys the product offers. No account lock is needed for
     /// this single snapshot.
     pub async fn preferences(
         db: &AnkhDb,
-        email: &str,
+        user_id: UserId,
         keys: &[String],
     ) -> Result<EmailTopicsResponse, TopicError>;
 
@@ -1972,7 +2703,7 @@ pub mod topics {
     /// under lock.
     pub async fn save(
         db: &mut AnkhDb,
-        email: &str,
+        user_id: UserId,
         key: &str,
         input: &UpdateEmailTopicRequest,
     ) -> Result<EmailTopicPreference, TopicError>;

@@ -3,15 +3,12 @@
 //! Developer task runner for the Ankh workspace.
 
 mod cargo_env;
+mod siblings;
 
-use std::{
-    error::Error,
-    path::{Path, PathBuf},
-    process::{self, Command},
-};
+use std::{error::Error, path::PathBuf, process};
 
 use ankh_xtask::{
-    command::{exec_cargo, require_bins, run_status, workspace_root_from_manifest},
+    command::{exec_cargo, workspace_root_from_manifest},
     frontend::{ensure_pnpm_dependencies, run_pnpm, run_pnpm_script_with_install},
     postgres::{self, DbRequest, PostgresConfig, PostgresPaths, SeedMode},
 };
@@ -23,8 +20,6 @@ const DEFAULT_POSTGRES_PORT: u16 = 55_435;
 /// Environment variable overriding [`DEFAULT_POSTGRES_PORT`] (mirrors
 /// `ankh_db::test_support::POSTGRES_PORT_ENV_VAR`).
 const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
-/// Current Ankh schema version (mirrors `ankh_db::ANKH_SCHEMA_VERSION`).
-const ANKH_SCHEMA_VERSION: i32 = 4;
 /// Local Ankh test database name.
 const TEST_DATABASE_NAME: &str = "ankh-test";
 /// Relative path to local Postgres data.
@@ -33,11 +28,6 @@ const POSTGRES_DATA_RELATIVE_PATH: &str = "tmp/pgdata";
 const POSTGRES_SOCKET_RELATIVE_PATH: &str = "tmp/run";
 /// Relative path to local Postgres logs.
 const POSTGRES_LOG_RELATIVE_PATH: &str = "tmp/logs/postgres.log";
-/// SQL used to reset the local Ankh test database.
-const DROP_TABLES_SQL: &str = "DROP TABLE IF EXISTS email_deleted_counts, email_attempts, email_recipients, \
-     email_releases, email_dispatch_control, email_decisions, email_subscriptions, email_topics, org_invites, org_members, organizations, sysadmin_tokens, sysadmins, \
-     invites, tokens, sessions, device_sessions, device_auth_grants, users, namespaces, \
-     ankh_settings, ankh_schema_version CASCADE";
 
 /// CLI entrypoint powered by `clap` derive parsing.
 #[derive(Parser)]
@@ -71,7 +61,12 @@ enum TaskCommand {
     /// Run the gates of the leaves and the modules against this Ankh working
     /// tree.
     #[command(name = "check-siblings")]
-    CheckSiblings,
+    CheckSiblings {
+        /// Require all consumers, matching dependencies and the Verber CEF
+        /// installation.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Run the local demo server (the full Ankh stack) against the dev
     /// Postgres.
     #[command(name = "demo")]
@@ -149,7 +144,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         TaskCommand::FrontendTest => run_pnpm_script_with_install(&frontend_root(), "test"),
         TaskCommand::GeneratedTypes => check_generated_typescript(),
         TaskCommand::FrontendLint => run_frontend_lint(),
-        TaskCommand::CheckSiblings => run_check_siblings(),
+        TaskCommand::CheckSiblings { strict } => siblings::run(&workspace_root(), strict),
         TaskCommand::Demo(args) => run_demo(&args),
     }
 }
@@ -200,52 +195,6 @@ fn build_demo_frontend() -> Result<(), Box<dyn Error>> {
     let frontend = frontend_root();
     ensure_pnpm_dependencies(&frontend)?;
     run_pnpm(&frontend, &["--filter", "@ankh/demo-web", "run", "build"])
-}
-
-/// Consumer checkouts validated by `check-siblings`, relative to the Ankh
-/// root's parent: the leaves and the modules.
-const SIBLING_CONSUMERS: [&str; 3] = ["pinpoint", "restless", "verber-mono/site"];
-
-/// Run each present consumer's own `tidy` and `test` gates against this
-/// Ankh tree.
-///
-/// The leaves and the modules consume Ankh through sibling path or `file:`
-/// dependencies, so an Ankh change can break them. The `ncode tidy` and the
-/// `ncode test` of each consumer are its full gate, so this delegates rather
-/// than reimplementing them.
-fn run_check_siblings() -> Result<(), Box<dyn Error>> {
-    let Some(siblings_root) = workspace_root().parent().map(Path::to_path_buf) else {
-        return Err("cannot resolve the parent directory of the Ankh workspace".into());
-    };
-
-    let mut checked = 0_usize;
-    for consumer in SIBLING_CONSUMERS {
-        let dir = siblings_root.join(consumer);
-        if !dir.is_dir() {
-            println!("-- skipping `{consumer}`: not found at {}", dir.display());
-            continue;
-        }
-        println!("== checking sibling `{consumer}` at {}", dir.display());
-        exec_ncode(&dir, "tidy")?;
-        exec_ncode(&dir, "test")?;
-        checked += 1;
-    }
-
-    if checked == 0 {
-        println!("No sibling consumers found; nothing to check.");
-    } else {
-        println!("Checked {checked} sibling consumer(s) successfully.");
-    }
-    Ok(())
-}
-
-/// Run one standard Nanocode command in a sibling workspace.
-fn exec_ncode(workspace: &Path, command_name: &str) -> Result<(), Box<dyn Error>> {
-    let mut command = cargo_env::command("ncode");
-    command.current_dir(workspace).arg(command_name);
-    let label = format!("ncode {command_name}");
-    println!("-> {label}");
-    run_status(&mut command, &label)
 }
 
 /// Ensure the workspace Postgres used by DB integration tests is running.
@@ -318,47 +267,20 @@ fn run_db(command: &DbCommand) -> Result<(), Box<dyn Error>> {
     )
 }
 
-/// SQL statements that initialize Ankh schema version and singleton settings.
-fn bootstrap_init_sql() -> String {
-    format!(
-        "WITH first_install AS (
-            INSERT INTO ankh_schema_version (version) VALUES ({ANKH_SCHEMA_VERSION})
-            ON CONFLICT (version) DO NOTHING RETURNING version
-         )
-         INSERT INTO email_topics (key,label) SELECT key,label FROM first_install
-         CROSS JOIN (VALUES ('app-updates','App updates'),('demo-news','Demo news')) AS topics(key,label);
-         INSERT INTO ankh_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;"
-    )
-}
-
-/// Path to the canonical Ankh SQL schema file.
-fn schema_sql_path() -> PathBuf {
-    workspace_root().join("crates/ankh-db/sql/schema.sql")
-}
-
-/// Bootstrap the Ankh schema in `database` via `psql`.
+/// Use the same migration transaction as both products.
 fn bootstrap_database(port: u16, database: &str) -> Result<(), Box<dyn Error>> {
-    require_bins(&["psql"])?;
-    let port_arg = port.to_string();
-    let schema_arg = schema_sql_path().to_string_lossy().into_owned();
-    let init_sql = bootstrap_init_sql();
-    run_status(
-        Command::new("psql").args([
-            "-X",
-            "-h",
-            "localhost",
+    exec_cargo(
+        &workspace_root(),
+        &[
+            "run",
+            "--quiet",
             "-p",
-            &port_arg,
-            "-d",
-            database,
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-f",
-            &schema_arg,
-            "-c",
-            &init_sql,
-        ]),
-        "bootstrap Ankh schema",
+            "ankh-db",
+            "--bin",
+            "ankh-bootstrap",
+            "--",
+        ],
+        &[port.to_string(), database.to_owned()],
     )
 }
 
@@ -381,7 +303,7 @@ fn postgres_config(port: u16) -> PostgresConfig<'static> {
         ),
         &DATABASES,
         TEST_DATABASE_NAME,
-        DROP_TABLES_SQL,
+        postgres::RESET_DEV_SCHEMA,
     )
 }
 
@@ -405,20 +327,8 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        ANKH_SCHEMA_VERSION, Cli, DEFAULT_POSTGRES_PORT, DbCommand, POSTGRES_PORT_ENV_VAR,
-        TaskCommand, bootstrap_init_sql, schema_sql_path, workspace_root,
+        Cli, DEFAULT_POSTGRES_PORT, DbCommand, POSTGRES_PORT_ENV_VAR, TaskCommand, workspace_root,
     };
-
-    #[test]
-    fn schema_version_matches_ankh_db() {
-        let schema_rs = fs::read_to_string(workspace_root().join("crates/ankh-db/src/schema.rs"))
-            .expect("read ankh-db schema.rs");
-        let expected = format!("pub const ANKH_SCHEMA_VERSION: i32 = {ANKH_SCHEMA_VERSION};");
-        assert!(
-            schema_rs.contains(&expected),
-            "ankh-xtask ANKH_SCHEMA_VERSION ({ANKH_SCHEMA_VERSION}) drifted from ankh-db/src/schema.rs"
-        );
-    }
 
     #[test]
     fn default_postgres_port_matches_ankh_db() {
@@ -451,14 +361,6 @@ mod tests {
             test_support_rs.contains(&expected),
             "ankh-xtask POSTGRES_PORT_ENV_VAR ({POSTGRES_PORT_ENV_VAR}) drifted from ankh-db/src/test_support.rs"
         );
-    }
-
-    #[test]
-    fn bootstrap_schema_path_and_init_sql_are_valid() {
-        assert!(schema_sql_path().is_file(), "schema.sql must exist");
-        let sql = bootstrap_init_sql();
-        assert!(sql.contains(&format!("VALUES ({ANKH_SCHEMA_VERSION})")));
-        assert!(sql.contains("INSERT INTO ankh_settings (id) VALUES (1)"));
     }
 
     #[test]

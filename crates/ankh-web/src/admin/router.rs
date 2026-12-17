@@ -8,17 +8,31 @@ use axum::{
 use super::{auth, device_sessions, namespaces, orgs, sessions, settings, sysadmins, users};
 
 /// Build the mountable Ankh admin router under `/admin/v1`.
-pub fn admin_router() -> Router {
-    Router::new()
+pub fn admin_router(config: &crate::AnkhWebConfig) -> Router {
+    let mut router = Router::new();
+    if !config.product_release {
+        router = router.route("/admin/v1/users/release", post(users::release_user));
+    }
+    if config.organizations == crate::Organizations::Enabled {
+        router = router.route("/admin/v1/orgs/{id}/invites", post(orgs::create_invite));
+    }
+    router
+        .route("/admin/v1/jobs", get(super::jobs::list))
+        .route("/admin/v1/jobs/doctor", get(super::jobs::doctor))
+        .route("/admin/v1/jobs/{id}", get(super::jobs::inspect))
+        .route("/admin/v1/jobs/{id}/retry", post(super::jobs::retry))
         .nest("/admin/v1/updates", super::updates::router())
         .route("/admin/v1/auth/login", post(auth::login))
+        .route("/admin/v1/auth/logout", post(auth::logout))
+        .route("/admin/v1/auth/revoke-others", post(auth::revoke_others))
         .route("/admin/v1/sysadmins", get(sysadmins::list_sysadmins))
         .route("/admin/v1/sysadmins/me", get(sysadmins::whoami))
         .route(
             "/admin/v1/users",
             get(users::list_users).post(users::create_user),
         )
-        .route("/admin/v1/users/release", post(users::release_user))
+        .route("/admin/v1/users/list", post(super::inspection::list))
+        .route("/admin/v1/users/inspect", post(super::inspection::inspect))
         .route("/admin/v1/users/invite", post(users::invite_user))
         .route("/admin/v1/users/suspend", post(users::suspend_user))
         .route("/admin/v1/users/reinstate", post(users::reinstate_user))
@@ -63,10 +77,7 @@ pub fn admin_router() -> Router {
             "/admin/v1/orgs/{id}/transfer",
             post(orgs::transfer_ownership),
         )
-        .route(
-            "/admin/v1/orgs/{id}/invites",
-            get(orgs::list_invites).post(orgs::create_invite),
-        )
+        .route("/admin/v1/orgs/{id}/invites", get(orgs::list_invites))
         .route(
             "/admin/v1/orgs/{id}/invites/{invite_id}",
             delete(orgs::cancel_invite),

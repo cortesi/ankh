@@ -6,7 +6,7 @@ use ankh_names::NamePolicy;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::{Config, NoTls};
 
-use crate::{AnkhDb, AnkhDbConfig, Error, Result};
+use crate::{AnkhDb, AnkhDbConfig, Error, Result, SysadminInfo, pg::sysadmin};
 
 /// How long a caller waits for a free connection before the pool reports an
 /// error. Without it, a caller that holds every connection and asks for one
@@ -30,6 +30,19 @@ pub struct AnkhDbPool {
 }
 
 impl AnkhDbPool {
+    /// Release the connection during Argon2 and atomically recheck the
+    /// same operator and hash when issuing the token.
+    pub async fn sysadmin_login(
+        &self,
+        email: &str,
+        password: &str,
+        ttl: Duration,
+    ) -> Result<(String, SysadminInfo)> {
+        let row = sysadmin::credentials(&self.get().await?, email).await?;
+        let proof = sysadmin::verify(&self.config().password_hashing, row, email, password).await?;
+        sysadmin::issue(&self.get().await?, proof, ttl).await
+    }
+
     /// Build an Ankh pool from a raw Postgres pool and explicit Ankh
     /// configuration.
     #[must_use]
@@ -43,6 +56,12 @@ impl AnkhDbPool {
             self.pool.get().await?,
             self.config.clone(),
         ))
+    }
+
+    /// Return account settings without checking out a database connection.
+    #[must_use]
+    pub fn config(&self) -> &AnkhDbConfig {
+        &self.config
     }
 
     /// Return the configured namespace validation policy for this pool.

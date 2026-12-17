@@ -1,10 +1,8 @@
 //! Organization services.
 
-use std::collections::HashMap;
-
-use ankh_constants::{ORG_DISPLAY_NAME_MAX_LEN, ORG_INVITE_TTL};
-use ankh_db::{Error as DbError, OrgRole, Session};
-use ankh_mail::template;
+use ankh_constants::ORG_DISPLAY_NAME_MAX_LEN;
+use ankh_core::Error;
+use ankh_db::{Error as DbError, OrgRole, Session, actions::OrgInvitation};
 pub use ankh_types::{
     CreateOrgInput, InviteInfo, MemberInfo, OrgInfo, OrgInviteDetails, OrgMemberInfo,
 };
@@ -21,14 +19,13 @@ use crate::{
 
 /// List organizations the current user belongs to.
 pub async fn list_my_orgs(state: &AnkhWebState, session: &Session) -> ApiResult<Vec<OrgInfo>> {
-    let email = session.email.clone();
     let db = state
         .db_pool()
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
@@ -74,14 +71,13 @@ pub async fn create_org(
     input: CreateOrgInput,
 ) -> ApiResult<OrgInfo> {
     validate_org_display_name(input.display_name.as_deref()).map_err(bad_request)?;
-    let email = session.email.clone();
     let mut db = state
         .db_pool()
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
@@ -114,7 +110,6 @@ pub async fn get_org(
     session: &Session,
     org_id: String,
 ) -> ApiResult<OrgInfo> {
-    let email = session.email.clone();
     let id: Uuid = org_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
@@ -125,7 +120,7 @@ pub async fn get_org(
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
@@ -168,7 +163,6 @@ pub async fn get_my_membership(
     session: &Session,
     org_id: String,
 ) -> ApiResult<OrgMemberInfo> {
-    let email = session.email.clone();
     let org_id: ankh_types::OrgId = org_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
@@ -179,7 +173,7 @@ pub async fn get_my_membership(
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if user.namespace_id.0 == org_id.0 {
@@ -208,25 +202,11 @@ pub async fn get_my_membership(
 
 /// Leave an organization.
 pub async fn leave_org(state: &AnkhWebState, session: &Session, org_id: String) -> ApiResult<()> {
-    let email = session.email.clone();
     let org_id: ankh_types::OrgId = org_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
 
-    let removed = {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let user = db
-            .get_user_by_email(email.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        remove_member_unchecked(&mut db, org_id, user.id, user.id, false, true).await?
-    };
-    dispatch_org_member_removed(state, removed).await;
-    Ok(())
+    remove(state, session, org_id, session.user_id).await
 }
 
 /// List members of an organization.
@@ -235,7 +215,6 @@ pub async fn list_org_members(
     session: &Session,
     org_id: String,
 ) -> ApiResult<Vec<MemberInfo>> {
-    let email = session.email.clone();
     let id: Uuid = org_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
@@ -246,7 +225,7 @@ pub async fn list_org_members(
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if user.namespace_id.0 == id {
@@ -283,8 +262,7 @@ pub async fn list_org_invites(
     session: &Session,
     org_id: String,
 ) -> ApiResult<Vec<InviteInfo>> {
-    let email = session.email.clone();
-    let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
+    let (db, org_id) = load_org_for_privileged_member(state, session, org_id).await?;
     let invites = db
         .list_org_invites(org_id)
         .await
@@ -307,39 +285,29 @@ pub async fn invite_to_org(
     org_id: String,
     invite_email: String,
 ) -> ApiResult<InviteInfo> {
-    let email = session.email.clone();
     let invite_email = normalize_email(invite_email.as_str());
     validate_email(invite_email.as_str()).map_err(bad_request)?;
-    let (mut db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
-    let user = db
-        .get_user_by_email(session.email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let org = db
-        .get_org_by_id(org_id)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let org_name = org.display_name.unwrap_or(org.name);
-
-    let (token, invite) = db
-        .create_org_invite(org_id, invite_email.as_str(), user.id, ORG_INVITE_TTL)
+    let org_id = org_id
+        .parse()
+        .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
+    let invite = state
+        .accounts()
+        .invite_to_organization(session, org_id, &invite_email)
         .await
         .map_err(|err| match err {
-            DbError::OrgInviteAlreadyPending(_) => bad_request(errors::INVITE_ALREADY_PENDING),
-            DbError::AlreadyOrgMember(_, _) => bad_request(errors::ALREADY_ORG_MEMBER),
-            _ => ApiError::internal(err.to_string()),
+            Error::Database(DbError::OrgMissing(_)) => bad_request(errors::ORG_NOT_FOUND),
+            Error::Database(DbError::NotOrgMember(_, _)) => unauthorized(errors::NOT_ORG_MEMBER),
+            Error::Database(DbError::PermissionDenied(_)) => {
+                unauthorized(errors::PERMISSION_DENIED)
+            }
+            Error::Database(DbError::OrgInviteAlreadyPending(_)) => {
+                bad_request(errors::INVITE_ALREADY_PENDING)
+            }
+            Error::Database(DbError::AlreadyOrgMember(_, _)) => {
+                bad_request(errors::ALREADY_ORG_MEMBER)
+            }
+            other => ApiError::from(other),
         })?;
-
-    let invite_url = format!("{}?org_invite={token}", state.mail().link_url("/signup"));
-    let vars = HashMap::from([
-        ("org_name".to_string(), org_name),
-        ("invite_url".to_string(), invite_url),
-    ]);
-    let email_to_send =
-        state
-            .mail()
-            .render_email(template::ORG_INVITE, invite_email.as_str(), &vars)?;
-    state.mail().send(&email_to_send).await?;
 
     Ok(InviteInfo {
         id: invite.id.to_string(),
@@ -356,16 +324,17 @@ pub async fn cancel_org_invite(
     org_id: String,
     invite_id: String,
 ) -> ApiResult<()> {
-    let email = session.email.clone();
     let invite_id: ankh_types::OrgInviteId = invite_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_INVITE_ID))?;
-    let (db, org_id) = load_org_for_privileged_member(state, email, org_id).await?;
+    let (db, org_id) = load_org_for_privileged_member(state, session, org_id).await?;
 
     db.cancel_org_invite(org_id, invite_id)
         .await
         .map_err(|err| match err {
-            DbError::OrgInviteNotFound(_) => ApiError::not_found(errors::INVALID_ORG_INVITE),
+            DbError::InvalidCredentials | DbError::OrgInviteNotFound(_) => {
+                ApiError::not_found(errors::INVALID_ORG_INVITE)
+            }
             _ => ApiError::internal(err.to_string()),
         })
 }
@@ -377,7 +346,6 @@ pub async fn remove_org_member(
     org_id: String,
     member_id: String,
 ) -> ApiResult<()> {
-    let email = session.email.clone();
     let id: Uuid = org_id
         .parse()
         .map_err(|_| bad_request(errors::INVALID_ORG_ID))?;
@@ -385,112 +353,72 @@ pub async fn remove_org_member(
         .parse()
         .map_err(|_| bad_request(errors::INVALID_USER_ID))?;
 
-    let removed = {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let requester = db
-            .get_user_by_email(email.as_str())
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        if requester.namespace_id.0 == id {
-            return Err(bad_request(errors::PERSONAL_ORG_NO_MEMBERS));
-        }
-        remove_member_unchecked(
-            &mut db,
-            ankh_types::OrgId(id),
-            requester.id,
-            member_id,
-            false,
-            false,
-        )
-        .await?
-    };
-    dispatch_org_member_removed(state, removed).await;
-    Ok(())
+    remove(state, session, ankh_types::OrgId(id), member_id).await
 }
 
-/// Remove a member without parsing route inputs.
-pub async fn remove_member_unchecked(
-    db: &mut ankh_db::AnkhDb,
+/// Apply the shared membership checks for leaving and removing a member.
+async fn remove(
+    state: &AnkhWebState,
+    session: &Session,
     org_id: ankh_types::OrgId,
-    requester_id: ankh_types::UserId,
     member_id: ankh_types::UserId,
-    bypass_permission: bool,
-    allow_self_leave: bool,
-) -> ApiResult<OrgMemberRemoved> {
-    let requester = db
-        .get_org_member(org_id, requester_id)
+) -> ApiResult<()> {
+    let namespace = state
+        .accounts()
+        .remove_member(session, org_id, member_id)
         .await
-        .map_err(|err| match err {
-            DbError::OrgMissing(_) => bad_request(errors::ORG_NOT_FOUND),
-            DbError::NotOrgMember(_, _) => unauthorized(errors::NOT_ORG_MEMBER),
-            _ => ApiError::internal(err.to_string()),
-        })?;
-    let target = db
-        .get_org_member(org_id, member_id)
-        .await
-        .map_err(|err| match err {
-            DbError::NotOrgMember(_, _) => bad_request(errors::NOT_ORG_MEMBER),
-            _ => ApiError::internal(err.to_string()),
-        })?;
-
-    if !(bypass_permission || allow_self_leave && requester_id == member_id) {
-        match requester.role {
-            OrgRole::Owner => {
-                if target.user_id == requester_id {
-                    return Err(bad_request(errors::OWNER_CANNOT_LEAVE));
-                }
+        .map_err(|error| match error {
+            ankh_core::Error::Database(DbError::OrgMissing(_)) => {
+                bad_request(errors::ORG_NOT_FOUND)
             }
-            OrgRole::Admin => {
-                if target.role != OrgRole::Member {
-                    return Err(unauthorized(errors::PERMISSION_DENIED));
-                }
+            ankh_core::Error::Database(DbError::NotOrgMember(id, _))
+                if id == session.user_id.to_string() =>
+            {
+                unauthorized(errors::NOT_ORG_MEMBER)
             }
-            OrgRole::Member => return Err(unauthorized(errors::PERMISSION_DENIED)),
-        }
-    } else if allow_self_leave && target.role == OrgRole::Owner {
-        return Err(bad_request(errors::OWNER_CANNOT_LEAVE));
-    }
-
-    let org = db.get_org_by_id(org_id).await.map_err(|err| match err {
-        DbError::OrgMissing(_) => bad_request(errors::ORG_NOT_FOUND),
-        _ => ApiError::internal(err.to_string()),
-    })?;
-    db.remove_org_member(org_id, member_id)
-        .await
-        .map_err(|err| match err {
-            DbError::OrgMissing(_) => bad_request(errors::ORG_NOT_FOUND),
-            _ => ApiError::internal(err.to_string()),
+            ankh_core::Error::Database(DbError::NotOrgMember(_, _)) => {
+                bad_request(errors::NOT_ORG_MEMBER)
+            }
+            ankh_core::Error::Database(DbError::PermissionDenied(_))
+                if member_id == session.user_id =>
+            {
+                bad_request(errors::OWNER_CANNOT_LEAVE)
+            }
+            ankh_core::Error::Database(DbError::PermissionDenied(_)) => {
+                unauthorized(errors::PERMISSION_DENIED)
+            }
+            other => ApiError::from(other),
         })?;
-    Ok(OrgMemberRemoved {
-        namespace: org.name,
-        user_id: target.user_id,
-    })
+    dispatch_org_member_removed(
+        state,
+        OrgMemberRemoved {
+            namespace_id: namespace.id,
+            namespace: namespace.name,
+            user_id: member_id,
+        },
+    )
+    .await;
+    Ok(())
 }
 
 /// Get org invite details by token.
 pub async fn get_org_invite_details(
     state: &AnkhWebState,
-    token: String,
+    invitation: OrgInvitation,
 ) -> ApiResult<OrgInviteDetails> {
     let db = state
         .db_pool()
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let invite = db
-        .get_org_invite(token.as_str())
-        .await
-        .map_err(|err| match err {
-            DbError::OrgInviteNotFound(_)
-            | DbError::OrgInviteExpired(_)
-            | DbError::OrgInviteRevoked
-            | DbError::OrgInviteAlreadyAccepted => bad_request(errors::INVALID_ORG_INVITE),
-            _ => ApiError::internal(err.to_string()),
-        })?;
+    let invite = invitation.details(&db).await.map_err(|err| match err {
+        DbError::InvalidCredentials
+        | DbError::OrgInviteNotFound(_)
+        | DbError::OrgInviteExpired(_)
+        | DbError::OrgInviteRevoked
+        | DbError::OrgInviteAlreadyAccepted => bad_request(errors::INVALID_ORG_INVITE),
+        _ => ApiError::internal(err.to_string()),
+    })?;
     let org = db
         .get_org_by_id(invite.org_id)
         .await
@@ -507,37 +435,32 @@ pub async fn get_org_invite_details(
 pub async fn accept_org_invite(
     state: &AnkhWebState,
     session: &Session,
-    token: String,
+    invitation: OrgInvitation,
 ) -> ApiResult<OrgInfo> {
-    let email = session.email.clone();
     let mut db = state
         .db_pool()
         .get()
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let user = db
-        .get_user_by_email(email.as_str())
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let invite = db
-        .get_org_invite(token.as_str())
-        .await
-        .map_err(|err| match err {
-            DbError::OrgInviteNotFound(_)
-            | DbError::OrgInviteExpired(_)
-            | DbError::OrgInviteRevoked
-            | DbError::OrgInviteAlreadyAccepted => bad_request(errors::INVALID_ORG_INVITE),
-            _ => ApiError::internal(err.to_string()),
-        })?;
+    let invite = invitation.details(&db).await.map_err(|err| match err {
+        DbError::InvalidCredentials
+        | DbError::OrgInviteNotFound(_)
+        | DbError::OrgInviteExpired(_)
+        | DbError::OrgInviteRevoked
+        | DbError::OrgInviteAlreadyAccepted => bad_request(errors::INVALID_ORG_INVITE),
+        _ => ApiError::internal(err.to_string()),
+    })?;
 
-    if invite.email != email {
+    if invite.email != session.email {
         return Err(bad_request(errors::INVITE_EMAIL_MISMATCH));
     }
 
-    db.accept_org_invite(token.as_str(), user.id)
+    invitation
+        .accept(&mut db, session)
         .await
         .map_err(|err| match err {
-            DbError::OrgInviteNotFound(_)
+            DbError::InvalidCredentials
+            | DbError::OrgInviteNotFound(_)
             | DbError::OrgInviteExpired(_)
             | DbError::OrgInviteRevoked
             | DbError::OrgInviteAlreadyAccepted => bad_request(errors::INVALID_ORG_INVITE),
@@ -561,7 +484,7 @@ pub async fn accept_org_invite(
 /// Load an org only when the session user is an admin or owner.
 async fn load_org_for_privileged_member(
     state: &AnkhWebState,
-    email: String,
+    session: &Session,
     org_id: String,
 ) -> ApiResult<(ankh_db::AnkhDb, ankh_types::OrgId)> {
     let id: Uuid = org_id
@@ -573,7 +496,7 @@ async fn load_org_for_privileged_member(
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     let user = db
-        .get_user_by_email(email.as_str())
+        .get_user_by_id(session.user_id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     if user.namespace_id.0 == id {

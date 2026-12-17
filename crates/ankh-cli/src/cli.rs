@@ -4,24 +4,26 @@ use std::{
     env::consts::OS,
     ops::Deref,
     path::{Path, PathBuf},
+    result,
 };
 
 use ankh_types::{
-    DevicePlatform,
+    AccountStateKind, DevicePlatform,
     admin::{
         AddMemberRequest, CreateDeviceSessionRequest, CreateOrgInviteRequest, CreateOrgRequest,
-        CreateUserRequest, ReleaseUserRequest, SetRoleRequest, TransferOwnershipRequest,
+        CreateUserRequest, ListUsersParams, SetRoleRequest, TransferOwnershipRequest,
         UpdateOrgRequest, UserTargetRequest,
     },
 };
 use clap::{Args, Subcommand};
 
 use crate::{
-    client::{self, AdminClient},
-    config::Config,
+    JobsCommand, ReleaseArgs, auth, client,
+    config::{Config, TokenFile},
     error::Result,
+    get_client, jobs,
     output::{self, Format, Render},
-    updates,
+    release, updates,
 };
 
 /// Product-specific CLI configuration supplied by leaf CLIs.
@@ -82,7 +84,13 @@ impl ProductInfo {
 /// Global options shared across Ankh-consuming admin CLIs.
 #[derive(Debug, Clone, Args)]
 pub struct GlobalArgs {
-    /// Base URL for the admin API (overrides config).
+    /// Expected host including a non-default port for a privileged operation.
+    #[arg(long, global = true)]
+    pub expect_host: Option<String>,
+    /// New private file for a device or API token.
+    #[arg(long, global = true)]
+    pub token_out: Option<PathBuf>,
+    /// Product URL for login. On later requests it must match the saved URL.
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
@@ -183,6 +191,12 @@ impl Deref for CommonRuntime {
 /// Common top-level commands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum CommonCommand {
+    /// Inspect background workers and request safe retries.
+    Jobs {
+        /// Job command.
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
     /// Manage email topics and releases.
     Updates {
         /// Operation to perform.
@@ -238,16 +252,17 @@ pub enum CommonCommand {
 pub enum AuthCommand {
     /// Log in to the admin API.
     Login {
-        /// Base URL for the admin API.
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Email address for authentication (optional; prompts if omitted).
+        /// Email address. Prompts when omitted.
         #[arg(long)]
         email: Option<String>,
-        /// Password for authentication (optional; prompts if omitted).
-        #[arg(long)]
-        password: Option<String>,
+        /// Read one password line from a protected stream.
+        #[arg(long, requires = "email")]
+        password_stdin: bool,
     },
+    /// Revoke this session and clear its local credential.
+    Logout,
+    /// Revoke all other sessions of this operator.
+    RevokeOthers,
     /// Display the authenticated sysadmin identity.
     Whoami,
 }
@@ -263,6 +278,17 @@ pub enum UsersCommand {
         /// Filter by email.
         #[arg(long)]
         email: Option<String>,
+        /// Effective state, such as verified_waitlisted.
+        #[arg(long,value_parser=parse_state)]
+        state: Option<AccountStateKind>,
+        /// Start with the earliest account.
+        #[arg(long)]
+        oldest_first: bool,
+    },
+    /// Inspect one account by UUID or exact email address.
+    Inspect {
+        /// User email or ID.
+        target: String,
     },
     /// Get user details.
     Get {
@@ -290,10 +316,7 @@ pub enum UsersCommand {
         yes: bool,
     },
     /// Release a waitlisted user whose email address is verified.
-    Release {
-        /// User email or ID.
-        target: String,
-    },
+    Release(ReleaseArgs),
     /// Invite a user and bypass the waitlist.
     Invite {
         /// User email.
@@ -353,7 +376,8 @@ pub enum DeviceSessionsCommand {
         /// Device session ID.
         id: String,
     },
-    /// Issue a device session to a test user, and print its bearer token.
+    /// Issue a device session to a test user, and save its token to
+    /// --token-out.
     ///
     /// Only a user made with `users create`, which has no password, can get
     /// one.
@@ -541,7 +565,8 @@ pub enum OrgInvitesCommand {
 /// Execute a common command with the provided runtime configuration.
 pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> Result<()> {
     match command {
-        CommonCommand::Auth { command } => run_auth(&runtime, command).await,
+        CommonCommand::Jobs { command } => jobs::run(&runtime, command).await,
+        CommonCommand::Auth { command } => auth::run(&runtime, command).await,
         CommonCommand::Users { command } => run_users(&runtime, command).await,
         CommonCommand::Sessions { command } => run_sessions(&runtime, command).await,
         CommonCommand::DeviceSessions { command } => run_device_sessions(&runtime, command).await,
@@ -552,27 +577,37 @@ pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> Resul
     }
 }
 
-/// Execute authentication commands.
-async fn run_auth(runtime: &CommonRuntime, command: AuthCommand) -> Result<()> {
-    match command {
-        AuthCommand::Login {
-            base_url,
-            email,
-            password,
-        } => cmd_auth_login(runtime, base_url, email, password).await,
-        AuthCommand::Whoami => cmd_auth_whoami(runtime).await,
-    }
-}
-
 /// Execute user management commands.
 async fn run_users(runtime: &CommonRuntime, command: UsersCommand) -> Result<()> {
     match command {
-        UsersCommand::List { list, email } => {
-            cmd_users_list(runtime, list.limit, list.cursor, email).await
+        UsersCommand::List {
+            list,
+            email,
+            state,
+            oldest_first,
+        } => {
+            let params = ListUsersParams {
+                limit: Some(list.limit),
+                cursor: list.cursor,
+                email,
+                state,
+                oldest_first,
+            };
+            let response = get_client(runtime)?.list_users(&params).await?;
+            render_paginated(&response, runtime, response.next_cursor.as_deref());
+            Ok(())
+        }
+        UsersCommand::Inspect { target } => {
+            get_client(runtime)?
+                .inspect_user(&target)
+                .await?
+                .render(runtime.format);
+            Ok(())
         }
         UsersCommand::Get { id } => cmd_users_get(runtime, &id).await,
         UsersCommand::Create { email, username } => {
             let client = get_client(runtime)?;
+            client.confirm(runtime, &format!("Create active test account for {email}"))?;
             let response = client
                 .create_user(&CreateUserRequest { email, username })
                 .await?;
@@ -580,17 +615,29 @@ async fn run_users(runtime: &CommonRuntime, command: UsersCommand) -> Result<()>
             Ok(())
         }
         UsersCommand::Remove { id, yes } => cmd_users_remove(runtime, &id, yes).await,
-        UsersCommand::Release { target } => cmd_users_release(runtime, &target).await,
+        UsersCommand::Release(args) => release::run(runtime, args).await,
         UsersCommand::Invite { email } => cmd_users_invite(runtime, &email).await,
         UsersCommand::Suspend { target } => {
             let client = get_client(runtime)?;
-            let response = client.suspend_user(&user_target(&target)).await?;
+            let account = client.inspect_user(&target).await?;
+            client.confirm(
+                runtime,
+                &format!(
+                    "Suspend and revoke web and device sessions for {}",
+                    account.user.id
+                ),
+            )?;
+            let response = client.suspend_user(&user_target(&account.user.id)).await?;
             response.render(runtime.format);
             Ok(())
         }
         UsersCommand::Reinstate { target } => {
             let client = get_client(runtime)?;
-            let response = client.reinstate_user(&user_target(&target)).await?;
+            let account = client.inspect_user(&target).await?;
+            client.confirm(runtime, &format!("Reinstate {}", account.user.id))?;
+            let response = client
+                .reinstate_user(&user_target(&account.user.id))
+                .await?;
             response.render(runtime.format);
             Ok(())
         }
@@ -627,6 +674,11 @@ async fn run_device_sessions(
             platform,
         } => {
             let client = get_client(runtime)?;
+            client.confirm(
+                runtime,
+                &format!("Issue device session for test user {user_id}"),
+            )?;
+            let file = TokenFile::prepare(runtime)?;
             let platform = DevicePlatform::parse_db(platform.as_deref().unwrap_or(OS));
             let response = client
                 .create_device_session(&CreateDeviceSessionRequest {
@@ -635,6 +687,7 @@ async fn run_device_sessions(
                     platform,
                 })
                 .await?;
+            file.save(&response.token)?;
             response.render(runtime.format);
             Ok(())
         }
@@ -727,111 +780,11 @@ async fn run_org_invites(runtime: &CommonRuntime, command: OrgInvitesCommand) ->
     }
 }
 
-/// Build an authenticated admin client based on runtime configuration.
-pub fn get_client(runtime: &CommonRuntime) -> Result<AdminClient> {
-    let (config, _) = runtime.load_config()?;
-    let (profile_name, profile) = config.get_profile(runtime.profile.as_deref())?;
-
-    let base_url = runtime.base_url.as_deref().unwrap_or(&profile.base_url);
-    let token = profile.get_token()?;
-
-    emit_connection_info(runtime, base_url, &runtime.config_path()?, profile_name);
-
-    let mut client = AdminClient::new(base_url).with_token(token);
-    if let Some(trace_id) = &runtime.trace_id {
-        client = client.with_trace_id(trace_id);
-    }
-
-    Ok(client)
-}
-
-/// Run the auth login command.
-async fn cmd_auth_login(
-    runtime: &CommonRuntime,
-    base_url_override: Option<String>,
-    email: Option<String>,
-    password: Option<String>,
-) -> Result<()> {
-    let email = resolve_email(email)?;
-    let password = resolve_password(password)?;
-
-    let base_url = base_url_override
-        .or_else(|| runtime.base_url.clone())
-        .unwrap_or_else(|| runtime.product().default_base_url().to_string());
-    emit_connection_info(
-        runtime,
-        &base_url,
-        &runtime.config_path()?,
-        runtime.profile.as_deref().unwrap_or("default"),
-    );
-
-    let mut client = AdminClient::new(&base_url);
-    if let Some(trace_id) = &runtime.trace_id {
-        client = client.with_trace_id(trace_id);
-    }
-
-    let response = client.login(&email, &password).await?;
-
-    let (mut config, config_path) = runtime.load_config()?;
-    let profile_name = runtime.profile.as_deref().unwrap_or("default");
-
-    let profile = config.get_or_create_profile(profile_name, &base_url);
-    profile.token = Some(response.token);
-    profile.token_expires_at = Some(response.expires_at);
-    profile.base_url = base_url;
-
-    if config.default_profile.is_none() {
-        config.set_default_profile(profile_name);
-    }
-
-    config.save_to_path(&config_path)?;
-
-    output::info(
-        runtime.quiet,
-        &format!(
-            "Logged in as {} ({})",
-            response.sysadmin.email, response.sysadmin.id
-        ),
-    );
-    output::info(
-        runtime.quiet,
-        &format!(
-            "Token expires at {}",
-            response.expires_at.format("%Y-%m-%d %H:%M:%S")
-        ),
-    );
-
-    Ok(())
-}
-
-/// Run the auth whoami command.
-async fn cmd_auth_whoami(runtime: &CommonRuntime) -> Result<()> {
-    let client = get_client(runtime)?;
-    let response = client.whoami().await?;
-
-    response.sysadmin.render(runtime.format);
-
-    Ok(())
-}
-
-/// Run the users list command.
-async fn cmd_users_list(
-    runtime: &CommonRuntime,
-    limit: i64,
-    cursor: Option<String>,
-    email: Option<String>,
-) -> Result<()> {
-    let client = get_client(runtime)?;
-    let params = client::ListUsersParams {
-        limit: Some(limit),
-        cursor,
-        email,
-    };
-    let response = client.list_users(&params).await?;
-
-    render_paginated(&response, runtime, response.next_cursor.as_deref());
-
-    Ok(())
+/// Parse the account state filter and list the accepted names on error.
+fn parse_state(raw: &str) -> result::Result<AccountStateKind, &'static str> {
+    AccountStateKind::parse(raw).ok_or(
+        "expected unverified, unverified_waitlisted, verified_waitlisted, active or suspended",
+    )
 }
 
 /// Run the users get command.
@@ -846,7 +799,7 @@ async fn cmd_users_get(runtime: &CommonRuntime, id: &str) -> Result<()> {
 
 /// Run the users remove command.
 async fn cmd_users_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool) -> Result<()> {
-    if !skip_confirm {
+    if !skip_confirm && runtime.expect_host.is_none() {
         let confirm = inquire::Confirm::new(&format!("Delete user {id}?"))
             .with_default(false)
             .prompt()?;
@@ -857,6 +810,11 @@ async fn cmd_users_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool)
     }
 
     let client = get_client(runtime)?;
+    client.confirm(
+        runtime,
+        &format!("Delete account {id} and revoke all access"),
+    )?;
+
     client.delete_user(id).await?;
 
     output::info(runtime.quiet, &format!("User {id} deleted"));
@@ -879,22 +837,11 @@ pub fn user_target(target: &str) -> UserTargetRequest {
     }
 }
 
-/// Run the users release command.
-async fn cmd_users_release(runtime: &CommonRuntime, target: &str) -> Result<()> {
-    let client = get_client(runtime)?;
-    let UserTargetRequest { id, email } = user_target(target);
-    let response = client
-        .release_user(&ReleaseUserRequest { id, email })
-        .await?;
-
-    response.render(runtime.format);
-
-    Ok(())
-}
-
 /// Run the users invite command.
 async fn cmd_users_invite(runtime: &CommonRuntime, email: &str) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Invite {email} and bypass the waitlist"))?;
+
     let response = client.invite_user(email).await?;
 
     response.render(runtime.format);
@@ -927,6 +874,8 @@ async fn cmd_sessions_list(
 /// Run the sessions revoke command.
 async fn cmd_sessions_revoke(runtime: &CommonRuntime, id: &str) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Revoke web session {id}"))?;
+
     client.revoke_session(id).await?;
 
     output::info(runtime.quiet, &format!("Session {id} revoked"));
@@ -959,6 +908,8 @@ async fn cmd_device_sessions_list(
 /// Run the device sessions revoke command.
 async fn cmd_device_sessions_revoke(runtime: &CommonRuntime, id: &str) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Revoke device session {id}"))?;
+
     client.revoke_device_session(id).await?;
 
     output::info(runtime.quiet, &format!("Device session {id} revoked"));
@@ -997,6 +948,8 @@ async fn cmd_waitlist_status(runtime: &CommonRuntime) -> Result<()> {
 /// Run the waitlist update command.
 async fn cmd_waitlist_update(runtime: &CommonRuntime, enabled: bool) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Set waitlist enabled to {enabled}"))?;
+
     let response = client.set_waitlist_enabled(enabled).await?;
 
     response.render(runtime.format);
@@ -1069,7 +1022,7 @@ async fn cmd_orgs_update(
 
 /// Run the orgs remove command.
 async fn cmd_orgs_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool) -> Result<()> {
-    if !skip_confirm {
+    if !skip_confirm && runtime.expect_host.is_none() {
         let confirm = inquire::Confirm::new(&format!("Delete organization {id}?"))
             .with_default(false)
             .prompt()?;
@@ -1080,6 +1033,8 @@ async fn cmd_orgs_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool) 
     }
 
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Delete organization {id}"))?;
+
     client.delete_org(id).await?;
 
     output::info(runtime.quiet, &format!("Organization {id} deleted"));
@@ -1105,6 +1060,8 @@ async fn cmd_orgs_members_add(
     role: &str,
 ) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Add {user_id} to {org_id} as {role}"))?;
+
     let request = AddMemberRequest {
         user_id: user_id.to_string(),
         role: role.to_string(),
@@ -1126,7 +1083,7 @@ async fn cmd_orgs_members_remove(
     user_id: &str,
     skip_confirm: bool,
 ) -> Result<()> {
-    if !skip_confirm {
+    if !skip_confirm && runtime.expect_host.is_none() {
         let confirm = inquire::Confirm::new(&format!(
             "Remove user {user_id} from organization {org_id}?"
         ))
@@ -1139,6 +1096,8 @@ async fn cmd_orgs_members_remove(
     }
 
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Remove {user_id} from {org_id}"))?;
+
     client.remove_org_member(org_id, user_id).await?;
 
     output::info(
@@ -1157,6 +1116,11 @@ async fn cmd_orgs_members_set_role(
     role: &str,
 ) -> Result<()> {
     let client = get_client(runtime)?;
+    client.confirm(
+        runtime,
+        &format!("Set {user_id} role in {org_id} to {role}"),
+    )?;
+
     let request = SetRoleRequest {
         role: role.to_string(),
     };
@@ -1183,6 +1147,15 @@ async fn cmd_orgs_invites_list(runtime: &CommonRuntime, org_id: &str) -> Result<
 /// Run the orgs invites create command.
 async fn cmd_orgs_invites_create(runtime: &CommonRuntime, org_id: &str, email: &str) -> Result<()> {
     let client = get_client(runtime)?;
+    if !client.capabilities().await?.organization_invites {
+        return Err(crate::Error::InvalidInput(
+            "organization invitations are unavailable for this product",
+        ));
+    }
+    client.confirm(
+        runtime,
+        &format!("Create invitation for {email} in {org_id}"),
+    )?;
     let request = CreateOrgInviteRequest {
         email: email.to_string(),
     };
@@ -1200,7 +1173,7 @@ async fn cmd_orgs_invites_cancel(
     invite_id: &str,
     skip_confirm: bool,
 ) -> Result<()> {
-    if !skip_confirm {
+    if !skip_confirm && runtime.expect_host.is_none() {
         let confirm = inquire::Confirm::new(&format!("Cancel invite {invite_id}?"))
             .with_default(false)
             .prompt()?;
@@ -1211,6 +1184,11 @@ async fn cmd_orgs_invites_cancel(
     }
 
     let client = get_client(runtime)?;
+    client.confirm(
+        runtime,
+        &format!("Cancel invitation {invite_id} in {org_id}"),
+    )?;
+
     client.cancel_org_invite(org_id, invite_id).await?;
 
     output::info(runtime.quiet, &format!("Invite {invite_id} cancelled"));
@@ -1225,7 +1203,7 @@ async fn cmd_orgs_transfer(
     new_owner_id: &str,
     skip_confirm: bool,
 ) -> Result<()> {
-    if !skip_confirm {
+    if !skip_confirm && runtime.expect_host.is_none() {
         let confirm = inquire::Confirm::new(&format!(
             "Transfer ownership of organization {id} to user {new_owner_id}?"
         ))
@@ -1238,6 +1216,8 @@ async fn cmd_orgs_transfer(
     }
 
     let client = get_client(runtime)?;
+    client.confirm(runtime, &format!("Transfer {id} to {new_owner_id}"))?;
+
     let request = TransferOwnershipRequest {
         new_owner_id: new_owner_id.to_string(),
     };
@@ -1251,26 +1231,8 @@ async fn cmd_orgs_transfer(
     Ok(())
 }
 
-/// Resolve the email argument or prompt the user.
-fn resolve_email(email: Option<String>) -> Result<String> {
-    match email {
-        Some(email) => Ok(email),
-        None => Ok(inquire::Text::new("Email:").prompt()?),
-    }
-}
-
-/// Resolve the password argument or prompt the user.
-fn resolve_password(password: Option<String>) -> Result<String> {
-    match password {
-        Some(password) => Ok(password),
-        None => Ok(inquire::Password::new("Password:")
-            .without_confirmation()
-            .prompt()?),
-    }
-}
-
 /// Emit verbose connection details for the current invocation.
-fn emit_connection_info(
+pub fn emit_connection_info(
     runtime: &CommonRuntime,
     base_url: &str,
     config_path: &Path,

@@ -10,6 +10,8 @@ use axum::{
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::builder::REQUEST_ID;
+
 /// Deployment settings for the mail transport and operator checks.
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct UpdatesConfig {
@@ -46,9 +48,16 @@ pub async fn trace_request(request: Request, next: Next) -> Response {
         .extensions()
         .get::<MatchedPath>()
         .map_or("<unmatched>", MatchedPath::as_str);
-    let span = tracing::info_span!("http",method=%request.method(),route);
+    let id = Uuid::new_v4();
+    let span = tracing::info_span!("http",request_id=%id,method=%request.method(),route);
     let start = Instant::now();
-    let response = next.run(request).instrument(span.clone()).await;
+    let mut response = REQUEST_ID
+        .scope(id, next.run(request).instrument(span.clone()))
+        .await;
+    response.headers_mut().insert(
+        "x-request-id",
+        id.to_string().parse().expect("UUID is ASCII"),
+    );
     tracing::debug!(parent:&span,status=%response.status(),elapsed_ms=start.elapsed().as_millis(),"completed");
     response
 }

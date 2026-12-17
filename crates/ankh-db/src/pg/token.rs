@@ -21,9 +21,10 @@ pub async fn create_token(
     let inserted = db
         .client
         .execute(
-            "INSERT INTO tokens (token_hash, email, kind, expires_at)
-         SELECT $1, $2, $3, CURRENT_TIMESTAMP + ($4::BIGINT * INTERVAL '1 second')
-         WHERE EXISTS (SELECT 1 FROM users WHERE email = $2)",
+            "INSERT INTO tokens (token_hash, user_id, kind, expires_at,address_revision,credential_revision)
+         SELECT $1,id,$3, clock_timestamp() + ($4::BIGINT * INTERVAL '1 second'),
+                address_revision,CASE WHEN $3='password_reset' THEN credential_revision END
+         FROM users WHERE email=$2 FOR UPDATE",
             &[&token_hash, &email, &kind.as_str(), &ttl_seconds],
         )
         .await?;
@@ -43,10 +44,10 @@ pub async fn consume_token(db: &mut AnkhDb, token: &str, kind: TokenKind) -> Res
     let tx = db.client.transaction().await?;
     let row = tx
         .query_opt(
-            "DELETE FROM tokens
-         WHERE token_hash = $1
-           AND kind = $2
-         RETURNING email, expires_at <= CURRENT_TIMESTAMP AS expired",
+            "DELETE FROM tokens t USING users u
+         WHERE t.token_hash=$1 AND t.kind=$2 AND t.user_id=u.id AND t.address_revision=u.address_revision
+           AND (t.credential_revision IS NULL OR t.credential_revision=u.credential_revision)
+         RETURNING u.email, t.expires_at <= clock_timestamp() AS expired",
             &[&token_hash, &kind],
         )
         .await?;
@@ -73,10 +74,10 @@ pub async fn peek_token(db: &AnkhDb, token: &str, kind: TokenKind) -> Result<Str
     let row = db
         .client
         .query_opt(
-            "SELECT email, expires_at <= CURRENT_TIMESTAMP AS expired
-         FROM tokens
-         WHERE token_hash = $1
-           AND kind = $2",
+            "SELECT u.email, t.expires_at <= clock_timestamp() AS expired
+         FROM tokens t JOIN users u ON t.user_id=u.id AND t.address_revision=u.address_revision
+         WHERE t.token_hash=$1 AND t.kind=$2
+           AND (t.credential_revision IS NULL OR t.credential_revision=u.credential_revision)",
             &[&token_hash, &kind],
         )
         .await?;
@@ -102,11 +103,10 @@ pub async fn latest_token_created_at(
     let row = db
         .client
         .query_opt(
-            "SELECT created_at
-         FROM tokens
-         WHERE email = $1
-           AND kind = $2
-         ORDER BY created_at DESC
+            "SELECT t.created_at FROM tokens t JOIN users u ON t.user_id=u.id
+         WHERE u.email=$1 AND t.kind=$2 AND t.address_revision=u.address_revision
+           AND (t.credential_revision IS NULL OR t.credential_revision=u.credential_revision)
+         ORDER BY t.created_at DESC
          LIMIT 1",
             &[&email, &kind],
         )
@@ -120,7 +120,7 @@ pub async fn delete_tokens_for_email(db: &AnkhDb, email: &str, kind: TokenKind) 
     let kind = kind.as_str();
     db.client
         .execute(
-            "DELETE FROM tokens WHERE email = $1 AND kind = $2",
+            "DELETE FROM tokens t USING users u WHERE u.email=$1 AND t.user_id=u.id AND t.kind=$2",
             &[&email, &kind],
         )
         .await?;

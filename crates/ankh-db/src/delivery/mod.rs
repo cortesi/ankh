@@ -22,6 +22,8 @@ pub use results::{Decision, Outcome, finish, resolve};
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
 
+use crate::jobs;
+
 /// Dispatch refusal or storage failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,6 +45,12 @@ pub enum Error {
     /// Control revision changed.
     #[error("stale control revision")]
     Revision,
+    /// Maintenance stops both test and subscriber claims.
+    #[error("workers paused")]
+    Paused,
+    /// Hard volume ceiling. Pacing limits use a waiting step instead.
+    #[error("mail budget exhausted")]
+    Budget,
     /// No further attempt is allowed.
     #[error("attempt limit reached")]
     Exhausted,
@@ -133,6 +141,9 @@ pub async fn set_mode(
 
 /// Serialize mode changes with tests, confirmations and subscriber claims.
 async fn control(tx: &Transaction<'_>, test: bool, expected: Option<i64>) -> Result<i64, Error> {
+    if !jobs::enabled(tx).await? {
+        return Err(Error::Paused);
+    }
     let row = tx
         .query_opt(
             "SELECT mode, revision FROM email_dispatch_control WHERE singleton
@@ -261,7 +272,7 @@ pub async fn preview(db: &mut Client, actor: Uuid, draft: Draft<'_>) -> Result<U
         "SELECT s.id AS subscription_id, NULL::uuid AS account_id, NULL::text AS account_address,
                 CASE WHEN u.account_state<>'active' THEN u.account_state
                      WHEN lower(btrim(u.email))<>lower(btrim(s.address)) THEN 'address-mismatch' END AS reason
-         FROM email_subscriptions s JOIN users u ON u.id=s.user_id
+         FROM email_subscriptions s JOIN account_standing u ON u.id=s.user_id
          WHERE s.topic=$1 AND s.ended_at IS NULL AND NOT $2::boolean
          ORDER BY s.id FOR KEY SHARE OF s"
     };

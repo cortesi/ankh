@@ -3,11 +3,12 @@
 // Package: ankh-types
 // Publish: crates.io
 // Workspace dependencies: none
-// Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web
+// Workspace dependents: ankh-cli, ankh-client, ankh-core, ankh-db, ankh-testdata, ankh-web
 
 //! Shared API payload and identifier types for Ankh services.
 
 use std::{
+    collections::BTreeMap,
     fmt::{Debug, Display},
     hash::Hash,
     path::Path,
@@ -66,6 +67,19 @@ impl TS for AccountStateKind {
     const IS_ENUM: bool = true;
 }
 
+/// Commands offered to an authenticated operator.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct AdminCapabilities {
+    /// Product identifier.
+    pub product: String,
+    /// The operator can issue organization invitations.
+    pub organization_invites: bool,
+    /// The operator can inspect bug reports.
+    pub reports: bool,
+    /// The operator can use the shared waitlist release route.
+    pub release: bool,
+}
+
 /// Response body for the current auth identity endpoint.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct AuthMeResponse {
@@ -79,21 +93,53 @@ impl TS for AuthMeResponse {
     const IS_ENUM: bool = false;
 }
 
-/// Response body for minting a device session from an authenticated web
-/// session.
-#[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct CreateDeviceSessionResponse {
-    /// Raw bearer token returned once.
-    pub token: String,
-    /// Device label associated with the session.
-    pub device_name: String,
-    /// When the token expires.
-    pub expires_at: String,
+/// Request to verify a new contact address.
+#[derive(Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ChangeEmailRequest {
+    /// Address that must receive the confirmation link.
+    pub email: String,
 }
 
-impl TS for crate::CreateDeviceSessionResponse {
-    type OptionInnerType = crate::CreateDeviceSessionResponse;
-    type WithoutGenerics = crate::CreateDeviceSessionResponse;
+impl TS for ChangeEmailRequest {
+    type OptionInnerType = ChangeEmailRequest;
+    type WithoutGenerics = ChangeEmailRequest;
+    const IS_ENUM: bool = false;
+}
+
+/// Replacement password for the signed-in account.
+#[derive(Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ChangePasswordRequest {
+    /// New password.
+    pub new_password: String,
+}
+
+impl TS for ChangePasswordRequest {
+    type OptionInnerType = ChangePasswordRequest;
+    type WithoutGenerics = ChangePasswordRequest;
+    const IS_ENUM: bool = false;
+}
+
+/// Dependencies and retention terms to show before account closure.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ClosurePreview {
+    /// Names of organizations that block closure.
+    pub owned_organizations: Vec<String>,
+    /// Number of organization memberships.
+    pub memberships: usize,
+    /// Number of browser sessions.
+    pub web_sessions: usize,
+    /// Number of device sessions.
+    pub device_sessions: usize,
+    /// Product-specific record counts.
+    #[ts(type = "Record<string, number>")]
+    pub product: BTreeMap<String, i64>,
+    /// Product policy for records kept after closure.
+    pub retention: String,
+}
+
+impl TS for ClosurePreview {
+    type OptionInnerType = ClosurePreview;
+    type WithoutGenerics = ClosurePreview;
     const IS_ENUM: bool = false;
 }
 
@@ -123,6 +169,27 @@ impl TS for DeviceAuthGrantId {
     const IS_ENUM: bool = false;
 }
 
+/// Current display and confirmation data for a pending device request.
+#[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct DeviceAuthorizationDetails {
+    /// Display name supplied by the application.
+    pub device_name: String,
+    /// Platform supplied by the application.
+    pub platform: DevicePlatform,
+    /// Current browser account, if signed in.
+    pub account: Option<UserInfo>,
+    /// Whether the account has exhausted its device slots.
+    pub at_limit: bool,
+    /// Proof bound to this request and the current eligible web session.
+    pub confirmation: Option<String>,
+}
+
+impl TS for DeviceAuthorizationDetails {
+    type OptionInnerType = DeviceAuthorizationDetails;
+    type WithoutGenerics = DeviceAuthorizationDetails;
+    const IS_ENUM: bool = false;
+}
+
 /// Query parameters for the browser device authorization flow.
 #[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct DeviceAuthorizationRequest {
@@ -144,15 +211,11 @@ impl TS for DeviceAuthorizationRequest {
     const IS_ENUM: bool = false;
 }
 
-/// Device authorization grant details returned internally by services.
+/// Server-generated destination after device approval.
 #[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct DeviceAuthorizationResponse {
-    /// Raw one-time authorization code.
-    pub code: String,
     /// Loopback callback URL.
     pub callback_url: String,
-    /// When the grant expires.
-    pub expires_at: DateTime<Utc>,
 }
 
 impl TS for DeviceAuthorizationResponse {
@@ -161,35 +224,20 @@ impl TS for DeviceAuthorizationResponse {
     const IS_ENUM: bool = false;
 }
 
-/// Account summary in a device login response.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct DeviceLoginAccount {
-    /// Account email address.
-    pub email: String,
+/// Explicit approval of the displayed account and device.
+#[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfirmationRequest {
+    /// Opaque reference to the pending action.
+    pub request: String,
+    /// Proof from the most recent display of the request.
+    pub confirmation: String,
 }
 
-/// Request body for the device password login.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct DeviceLoginRequest {
-    /// Account email address.
-    pub email: String,
-    /// Account password.
-    pub password: String,
-    /// Human-readable device name.
-    pub device_name: String,
-    /// Platform of the device.
-    pub platform: DevicePlatform,
-}
-
-/// Response body for a successful device password login.
-#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
-pub struct DeviceLoginResponse {
-    /// Raw device session bearer token, returned once.
-    pub token: String,
-    /// Device session ID.
-    pub session_id: String,
-    /// Signed-in account.
-    pub account: DeviceLoginAccount,
+impl TS for DeviceConfirmationRequest {
+    type OptionInnerType = DeviceConfirmationRequest;
+    type WithoutGenerics = DeviceConfirmationRequest;
+    const IS_ENUM: bool = false;
 }
 
 /// Platform identifier for generic device sessions.
@@ -278,6 +326,10 @@ impl TS for DeviceTokenRequest {
 /// Response body for a device authorization token exchange.
 #[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct DeviceTokenResponse {
+    /// Identifier of the issued device session.
+    pub session_id: String,
+    /// Account authenticated by the exchange.
+    pub account: UserInfo,
     /// Raw bearer token returned once.
     pub token: String,
     /// Human-readable device name.
@@ -354,6 +406,27 @@ impl TS for EmailTopicsResponse {
     type OptionInnerType = EmailTopicsResponse;
     type WithoutGenerics = EmailTopicsResponse;
     const IS_ENUM: bool = false;
+}
+
+/// Client-facing error details.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ErrorDetail {
+    /// Machine-readable error code.
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+/// Failure returned by an Ankh endpoint.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ErrorEnvelope {
+    /// Correlates the failure with server logs.
+    pub request_id: String,
+    /// Stable reason and a message safe to display.
+    pub error: ErrorDetail,
+    /// Why an authenticated account cannot perform this action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<AccountRefusal>,
 }
 
 /// Request body for password reset email creation.
@@ -605,6 +678,53 @@ impl TS for OrgRole {
     const IS_ENUM: bool = true;
 }
 
+/// Browser-bound request to accept an organization invitation.
+#[derive(Clone, Debug, Deserialize<'de>, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct PendingInvitation {
+    /// Opaque reference to the pending action.
+    pub request: String,
+}
+
+impl TS for PendingInvitation {
+    type OptionInnerType = PendingInvitation;
+    type WithoutGenerics = PendingInvitation;
+    const IS_ENUM: bool = false;
+}
+
+/// Features available on the public website.
+#[derive(Clone, Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct PublicCapabilities {
+    /// Members can manage organizations.
+    pub organizations: bool,
+    /// Recipients can redeem an existing organization invitation.
+    pub org_invites: bool,
+    /// Question for new waitlist registrations.
+    pub signup_question: Option<SignupQuestion>,
+    /// Signed-in devices can submit reports.
+    pub reports: bool,
+    /// Disclosure to show before account closure, if available.
+    pub closure_retention: Option<String>,
+}
+
+impl TS for PublicCapabilities {
+    type OptionInnerType = PublicCapabilities;
+    type WithoutGenerics = PublicCapabilities;
+    const IS_ENUM: bool = false;
+}
+
+/// Password proof for the signed-in account.
+#[derive(Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct ReauthenticateRequest {
+    /// Current password.
+    pub password: String,
+}
+
+impl TS for ReauthenticateRequest {
+    type OptionInnerType = ReauthenticateRequest;
+    type WithoutGenerics = ReauthenticateRequest;
+    const IS_ENUM: bool = false;
+}
+
 /// Request body for completing a password reset.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct ResetPasswordRequest {
@@ -631,6 +751,42 @@ impl TS for SessionId {
     const IS_ENUM: bool = false;
 }
 
+/// Current answer or a replacement for the same question.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct SignupAnswer {
+    /// Key of the displayed question.
+    pub question_key: String,
+    /// Empty to clear an optional answer.
+    pub answer: String,
+}
+
+impl TS for SignupAnswer {
+    type OptionInnerType = SignupAnswer;
+    type WithoutGenerics = SignupAnswer;
+    const IS_ENUM: bool = false;
+}
+
+/// Waitlist question shown at signup.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct SignupQuestion {
+    /// Stable identifier.
+    pub key: String,
+    /// Question text.
+    pub prompt: String,
+    /// Optional explanation.
+    pub help: Option<String>,
+    /// Maximum number of Unicode code points.
+    pub limit: u32,
+    /// Whether the form requires a nonempty answer.
+    pub required: bool,
+}
+
+impl TS for SignupQuestion {
+    type OptionInnerType = SignupQuestion;
+    type WithoutGenerics = SignupQuestion;
+    const IS_ENUM: bool = false;
+}
+
 /// Request body for account signup.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct SignupRequest {
@@ -644,6 +800,10 @@ pub struct SignupRequest {
     pub invite_token: Option<String>,
     /// Optional organization invite token.
     pub org_invite_token: Option<String>,
+    /// Key of the waitlist question shown on the form.
+    pub question_key: Option<String>,
+    /// Answer to the waitlist question.
+    pub answer: Option<String>,
 }
 
 impl TS for SignupRequest {
@@ -719,14 +879,14 @@ impl TS for UserId {
 /// Lightweight user info returned from auth endpoints.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct UserInfo {
+    /// Stable ID of the displayed account.
+    pub id: String,
     /// User's unique username.
     pub username: String,
     /// User email address.
     pub email: String,
-    /// Whether the email has been verified.
-    pub email_verified: bool,
-    /// Whether the account is currently waitlisted.
-    pub waitlisted: bool,
+    /// Current verification, waitlist and suspension state.
+    pub state: AccountStateKind,
 }
 
 impl TS for UserInfo {
@@ -761,7 +921,7 @@ impl TS for ValidateResetTokenResponse {
     const IS_ENUM: bool = false;
 }
 
-/// Request body for email verification.
+/// Token for an invitation or address change.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct VerificationRequest {
     /// Raw verification token.
@@ -774,16 +934,100 @@ impl TS for VerificationRequest {
     const IS_ENUM: bool = false;
 }
 
+/// Delivery progress and server-enforced wait before requesting another link.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct VerificationStatus {
+    /// Latest delivery state, or verified once the link has been redeemed.
+    pub state: String,
+    /// Whole seconds until a new request is allowed.
+    pub resend_after_seconds: u32,
+}
+
+impl TS for VerificationStatus {
+    type OptionInnerType = VerificationStatus;
+    type WithoutGenerics = VerificationStatus;
+    const IS_ENUM: bool = false;
+}
+
+/// Verify the email address and optionally resume the initiating browser tab.
+#[derive(Clone, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct VerifyEmailRequest {
+    /// Single-use verification token.
+    pub token: String,
+    /// Opaque action ID from the tab that requested verification.
+    #[ts(optional = nullable)]
+    pub request: Option<String>,
+}
+
+impl TS for VerifyEmailRequest {
+    type OptionInnerType = VerifyEmailRequest;
+    type WithoutGenerics = VerifyEmailRequest;
+    const IS_ENUM: bool = false;
+}
+
+/// Result of verifying an address. The browser must still obtain confirmation.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct VerifyEmailResponse {
+    /// True when the current browser session belongs to the verified account.
+    pub matched_session: bool,
+    /// Local confirmation page in the initiating browser, if still available.
+    pub next_step: Option<String>,
+}
+
+impl TS for VerifyEmailResponse {
+    type OptionInnerType = VerifyEmailResponse;
+    type WithoutGenerics = VerifyEmailResponse;
+    const IS_ENUM: bool = false;
+}
+
 /// Response body for waitlist status.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct WaitlistStatusResponse {
     /// Whether waitlist mode is currently enabled.
     pub waitlist_enabled: bool,
+    /// Current question when waitlisting applies.
+    pub question: Option<SignupQuestion>,
 }
 
 impl TS for WaitlistStatusResponse {
     type OptionInnerType = WaitlistStatusResponse;
     type WithoutGenerics = WaitlistStatusResponse;
+    const IS_ENUM: bool = false;
+}
+
+/// A live browser session. The ID identifies the session for revocation.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct WebSessionInfo {
+    /// Public session ID, independent of the cookie.
+    pub id: SessionId,
+    /// When the session started.
+    pub created_at: DateTime<Utc>,
+    /// When the server last recorded use of the session.
+    pub last_used_at: DateTime<Utc>,
+    /// When the session expires.
+    pub expires_at: DateTime<Utc>,
+    /// Whether this session made the request.
+    pub current: bool,
+}
+
+impl TS for WebSessionInfo {
+    type OptionInnerType = WebSessionInfo;
+    type WithoutGenerics = WebSessionInfo;
+    const IS_ENUM: bool = false;
+}
+
+/// One page of live sessions for the signed-in account.
+#[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct WebSessionsResponse {
+    /// Most recently created sessions first.
+    pub sessions: Vec<WebSessionInfo>,
+    /// Cursor for the next page, if any.
+    pub next_cursor: Option<String>,
+}
+
+impl TS for WebSessionsResponse {
+    type OptionInnerType = WebSessionsResponse;
+    type WithoutGenerics = WebSessionsResponse;
     const IS_ENUM: bool = false;
 }
 
@@ -883,8 +1127,6 @@ pub mod admin {
         pub id: String,
         /// Invited email.
         pub email: String,
-        /// Raw token returned only on creation.
-        pub token: String,
     }
 
     impl TS for CreateOrgInviteResponse {
@@ -1089,6 +1331,23 @@ pub mod admin {
         const IS_ENUM: bool = false;
     }
 
+    /// Only operator endpoints accept these private selectors.
+#[derive(Clone, Debug, Default, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[serde(deny_unknown_fields)]
+    pub struct ListUsersParams {
+        /// Page size.
+        pub limit: Option<i64>,
+        /// Continuation bound to these filters.
+        pub cursor: Option<String>,
+        /// Literal substring, case insensitive.
+        pub email: Option<String>,
+        /// Match one effective account state.
+        pub state: Option<AccountStateKind>,
+        /// Start with the earliest signup.
+        #[serde(default)]
+        pub oldest_first: bool,
+    }
+
     /// Response body for listing users.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct ListUsersResponse {
@@ -1128,16 +1387,25 @@ pub mod admin {
         pub id: String,
         /// Namespace status.
         pub status: String,
-        /// Namespace generation after the mutation.
-        #[serde(rename = "gen")]
-        #[ts(rename = "gen")]
-        pub r#gen: i64,
     }
 
     impl TS for NamespaceStatusResponse {
         type OptionInnerType = NamespaceStatusResponse;
         type WithoutGenerics = NamespaceStatusResponse;
         const IS_ENUM: bool = false;
+    }
+
+    /// Delivery status without provider data or a recipient address.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Notification {
+        /// Job ID for operator diagnostics.
+        pub id: String,
+        /// Notification purpose.
+        pub kind: String,
+        /// Current worker result.
+        pub state: String,
+        /// When the operation queued the notice.
+        pub created_at: DateTime<Utc>,
     }
 
     /// Organization detail in get responses.
@@ -1155,8 +1423,6 @@ pub mod admin {
         pub namespace_id: String,
         /// Namespace status.
         pub namespace_status: String,
-        /// Namespace generation.
-        pub namespace_gen: i64,
         /// When the org was created.
         pub created_at: DateTime<Utc>,
         /// When the org was last updated.
@@ -1232,13 +1498,22 @@ pub mod admin {
         const IS_ENUM: bool = false;
     }
 
+    /// An organization affected by deletion.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct OwnedOrganization {
+        /// Organization UUID.
+        pub id: String,
+        /// Namespace name.
+        pub name: String,
+    }
+
     /// Request body for releasing a waitlisted user.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct ReleaseUserRequest {
-        /// User ID to release.
-        pub id: Option<String>,
-        /// User email to release.
-        pub email: Option<String>,
+        /// UUID resolved by the operator during preview.
+        pub id: String,
+        /// State observed before confirmation.
+        pub expected_state: AccountStateKind,
     }
 
     impl TS for ReleaseUserRequest {
@@ -1252,6 +1527,12 @@ pub mod admin {
     pub struct ReleaseUserResponse {
         /// User email address.
         pub email: String,
+        /// Resolved account UUID.
+        pub id: String,
+        /// Resulting account state.
+        pub state: AccountStateKind,
+        /// Queued notice, if any.
+        pub notice_id: Option<String>,
     }
 
     impl TS for ReleaseUserResponse {
@@ -1403,6 +1684,28 @@ pub mod admin {
         const IS_ENUM: bool = false;
     }
 
+    /// Account inspection as of a single database statement.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct UserInspection {
+        /// Identity, effective state, verification, suspension and signup answer.
+        #[serde(flatten)]
+        pub user: UserSummary,
+        /// Person or operator test account.
+        pub kind: String,
+        /// Underlying waitlist hold, even during suspension.
+        pub waitlisted: bool,
+        /// Configured credentials. No provider subject or password material.
+        pub sign_in_methods: Vec<String>,
+        /// Number of unexpired, unrevoked web sessions.
+        pub web_sessions: i64,
+        /// Number of unexpired, unrevoked device sessions.
+        pub device_sessions: i64,
+        /// Owned organizations.
+        pub owned_organizations: Vec<OwnedOrganization>,
+        /// Most recent account notices.
+        pub notifications: Vec<Notification>,
+    }
+
     /// User summary in list responses.
 #[derive(Clone, Debug, Deserialize<'de>, Eq, PartialEq, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct UserSummary {
@@ -1421,6 +1724,8 @@ pub mod admin {
         /// When the owner suspended the account. The value is null unless
         /// `state` is `suspended`.
         pub suspended_at: Option<DateTime<Utc>>,
+        /// Current answer to the configured signup question, for the operator only.
+        pub signup_answer: Option<String>,
     }
 
     impl TS for UserSummary {
@@ -1465,6 +1770,97 @@ pub mod admin {
         type OptionInnerType = WhoamiResponse;
         type WithoutGenerics = WhoamiResponse;
         const IS_ENUM: bool = false;
+    }
+}
+
+pub mod jobs {
+    //! Redacted operator job reports.
+
+    /// Health of this product's account database.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct AccountHealth {
+        /// Product component from the migration ledger.
+        pub product: String,
+        /// Installed identity version, absent if its ledger entry is missing.
+        pub schema_version: Option<i32>,
+        /// Version required by this binary.
+        pub expected_schema_version: i32,
+        /// The singleton account settings row is absent.
+        pub missing_settings: bool,
+        /// The singleton worker control row is absent. Claims fail closed.
+        pub missing_worker_control: bool,
+        /// Valid website sessions.
+        pub web_sessions: i64,
+        /// Valid device sessions.
+        pub device_sessions: i64,
+        /// Age of the oldest queued or running account message.
+        pub oldest_mail_seconds: Option<i64>,
+        /// Unpaused work is overdue or its lease has expired.
+        pub stalled: bool,
+        /// Outstanding problems by action. The catalog bounds the number of rows.
+        pub actions: Vec<ActionHealth>,
+    }
+
+    /// Counts for one persisted operation, including one row per edge action.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct ActionHealth {
+        /// Fixed action name from the worker catalog.
+        pub action: String,
+        /// Work eligible for more than one minute without a claim.
+        pub overdue: i64,
+        /// Claims past their lease deadlines.
+        pub stuck: i64,
+        /// Terminal failures or exhausted retries.
+        pub quarantined: i64,
+        /// Attempts requiring investigation.
+        pub uncertain: i64,
+    }
+
+    /// Aggregate job health, including reviewed topic attempts.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Doctor {
+        /// Account diagnostics, absent on servers without the account report.
+        pub account: Option<AccountHealth>,
+        /// Failure totals for the responding process.
+        pub failures: Option<FailureCounts>,
+        /// Maintenance blocks all new claims.
+        pub paused: bool,
+        /// Leases past their deadlines.
+        pub stuck: i64,
+        /// Ready for over one minute.
+        pub overdue: i64,
+        /// Terminal or exhausted failures.
+        pub quarantined: i64,
+        /// Submissions without a definitive result.
+        pub uncertain: i64,
+    }
+
+    /// Process-local totals since startup. These exclude the failure details.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct FailureCounts {
+        /// Best-effort product callbacks that failed.
+        pub hooks: u64,
+        /// Audit events the sink could not record.
+        pub audit: u64,
+    }
+
+    /// A single job. Never include payloads, addresses or provider errors.
+#[derive(Debug, Deserialize<'de>, Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Job {
+        /// Opaque scheduling identifier.
+        pub id: Uuid,
+        /// Handler or notification.
+        pub kind: String,
+        /// Elapsed time since enqueue.
+        pub age_seconds: i64,
+        /// Current dispatch state.
+        pub state: String,
+        /// Committed claims.
+        pub attempts: i32,
+        /// UTC time for queued work.
+        pub next_attempt: Option<String>,
+        /// Fixed diagnostic category.
+        pub reason: Option<String>,
     }
 }
 

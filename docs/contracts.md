@@ -11,12 +11,11 @@ checkouts. Verber Web is a project of verber-mono:
 
 ```text
 ../ankh
-../pinpoint
 ../restless
-../verber-mono/verber-web
+../verber-mono/site
 ```
 
-`pinpoint` is a module (see "Module Contract"). Both leaves already consume Ankh through the sibling layout. A leaf checkout
+[Pinpoint](pinpoint.md) is an optional module in this workspace. Both leaves already consume Ankh through the sibling layout. A leaf checkout
 that consumes Ankh without the sibling checkout is not a supported development
 shape during extraction.
 
@@ -42,18 +41,18 @@ Because both leaves build against these crates and packages, any change to a
 consumed surface is a breaking change that must be made in the same step as the
 matching leaf edits:
 
-1. Make the change in Ankh and update `../restless` and `../verber-mono/verber-web`
+1. Make the change in Ankh and update `../restless` and `../verber-mono/site`
    together.
 2. Ankh DTO changes (`ankh-types`) force regeneration of each leaf's checked-in
    `generated.d.ts`, since each leaf prepends Ankh's shared declarations to its
-   own; run each leaf's `cargo xtask tidy` to catch staleness.
-3. Validate with `cargo xtask check-siblings` from Ankh before committing.
+   own. Run `ncode tidy` in each project to check the generated files.
+3. Run `cargo xtask check-siblings --strict` from Ankh to qualify both products.
 
 The sequential smoke gate after leaf consumption begins is:
 
 ```sh
 (cd ../ankh && ncode test)
-(cd ../verber-mono/verber-web && ncode test)
+(cd ../verber-mono/site && ncode test)
 (cd ../restless && ncode test)
 ```
 
@@ -381,7 +380,8 @@ Reload on conflict. The product owns form wording and evidence.
 top-level variants beside product command groups:
 
 - auth
-- users, with `create`, `suspend`, and `reinstate`
+- users, with `inspect`, `create`, `suspend`, and `reinstate`
+- jobs, with `list`, `inspect`, `retry` and `doctor`
 - web sessions
 - device sessions, with `create`
 - sysadmins
@@ -392,7 +392,8 @@ top-level variants beside product command groups:
 - invites
 
 Shared global flags are `--config`, `--profile`, `--base-url`, `--format`,
-`--quiet`, `--verbose`, and `--trace-id`.
+`--quiet`, `--verbose`, `--trace-id`, `--expect-host` and `--token-out`.
+See [Operator commands](operators.md) for login, waitlist review and job recovery.
 
 ## Mail Contract
 
@@ -430,42 +431,14 @@ ordinary live mail. Tests never count toward live totals.
 
 ## Module Contract
 
-A module is a sibling project that adds a shared feature to each leaf on top
-of Ankh, such as `pinpoint`, the bug reporter. A module depends on Ankh, and
-Ankh never depends on a module or holds module code. A leaf composes each
-module as it composes Ankh:
+Enable `reports` in the Ankh server and CLI crates to use [Pinpoint](pinpoint.md).
+The `pinpoint-types` crate holds the wire protocol. The clients build separately
+from the server. Both products implement `ReportHost` to supply their context.
 
-- **Schema order.** A module owns its tables and a `<module>_schema_version`
-  table, such as `pinpoint_schema_version`. Its tables can reference Ankh
-  tables, so the leaf applies the module schema after `AnkhDb::apply_schema`
-  and before its own product schema. A reference to `users` uses
-  `ON DELETE SET NULL` or `ON DELETE CASCADE`, so that the deletion of a user
-  never fails on a module foreign key. Record the Ankh version only after
-  the module and product initialization and grants succeed.
-- **Readiness.** The `health_ready` probe of the leaf compares the newest
-  version in each module version table with the version constant of the module,
-  beside the Ankh and the product versions. A missing table reads as not ready.
-- **Database pool.** A module uses the `AnkhDbPool` of the `AnkhWebState`. Its
-  queries take the client of a pooled `AnkhDb`.
-- **Router mount.** A module gives Axum routers without their own state type.
-  The leaf merges them beside `ankh_web::router()` and
-  `ankh_web::admin_router()`, and layers the `AnkhWebState` and the module
-  state as extensions. Module routes authenticate with the Ankh extractors:
-  `DeviceBearerSession` for devices, `RequireSession` or `RequireActiveUser`
-  for web sessions, and `SysadminAuth` for the admin routes. Module routes
-  live under `/api/v1/` and `/admin/v1/`, and never reuse an Ankh path.
-- **CLI groups.** A module gives its admin command group as a clap
-  `Subcommand` type and a runner on the `AdminClient` and the `GlobalArgs` of
-  `ankh-cli`, so the group has the shared global flags. The leaf binary, such as `vadmin`
-  or `rcli`, adds the group as a top-level variant beside the Ankh groups.
-- **Sibling check.** Each module is in `SIBLING_CONSUMERS` of the Ankh xtask,
-  so `cargo xtask check-siblings` runs its gates against the Ankh tree.
-
-Current modules:
-
-| Module | Schema version table | Routes | CLI group |
-| --- | --- | --- | --- |
-| `pinpoint` | `pinpoint_schema_version` | `PUT /api/v1/bug-reports/{report_id}` (`pinpoint_web::router`); `/admin/v1/bug-reports` and its subroutes (`pinpoint_web::admin_router`) | `bug-reports` (`pinpoint_cli::BugReportsCommand`, run with `run_bug_reports`) |
+Device sessions authorize `PUT /api/v1/bug-reports/{report_id}`. Sysadmin
+tokens authorize `/admin/v1/bug-reports` and its subroutes. Both product
+CLIs expose `ankh_cli::reports::BugReportsCommand` as `bug-reports`. Verber
+supplies its own links to `run_bug_reports`.
 
 ## Harness Contracts
 

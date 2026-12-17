@@ -143,9 +143,10 @@ async fn admin_creates_an_active_account_without_a_password() -> ankh_db::Result
         assert_eq!(
             creates,
             vec![
-                (TESTER_EMAIL, AdminAuditResult::Success),
-                (TESTER_EMAIL, AdminAuditResult::Failure),
-                ("other@example.com", AdminAuditResult::Failure),
+                (tester.id.to_string().as_str(), AdminAuditResult::Success),
+                ("unassigned", AdminAuditResult::Failure),
+                ("unassigned", AdminAuditResult::Failure),
+                ("unassigned", AdminAuditResult::Failure),
             ]
         );
         Ok(())
@@ -190,7 +191,7 @@ async fn admin_issues_device_sessions_only_without_a_password() -> ankh_db::Resu
         assert!(
             body["error"]["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("without a password")),
+                .is_some_and(|message| message.contains("operator test account")),
             "body: {body}"
         );
         assert!(

@@ -5,17 +5,56 @@
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
-use crate::error::{Error, Result};
+use crate::{
+    CommonRuntime,
+    error::{Error, Result},
+};
+
+/// Reserve a private destination before minting an irretrievable credential.
+/// Never follow a symlink or overwrite previous credentials.
+pub struct TokenFile<'a> {
+    /// Private temporary file in the destination directory.
+    file: NamedTempFile,
+    /// New path to publish only after the token is written.
+    path: &'a Path,
+}
+
+impl<'a> TokenFile<'a> {
+    /// Check the destination before requesting a token.
+    pub fn prepare(runtime: &'a CommonRuntime) -> Result<Self> {
+        let path = runtime
+            .token_out
+            .as_deref()
+            .ok_or(Error::InvalidInput("supply --token-out NEW_FILE"))?;
+        if path.try_exists()? || path.is_symlink() {
+            return Err(Error::InvalidInput("choose a new token file"));
+        }
+        let file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        Ok(Self { file, path })
+    }
+
+    /// Persist a token in a new, owner-only file.
+    pub fn save(mut self, token: &str) -> Result<()> {
+        self.file.write_all(token.as_bytes())?;
+        self.file.as_file().sync_all()?;
+        self.file
+            .persist_noclobber(self.path)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+}
 
 /// Configuration file structure.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Config {
     /// Default profile name to use.
     #[serde(default)]
@@ -27,11 +66,17 @@ pub struct Config {
 }
 
 /// A named profile with connection settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
     /// Base URL for the admin API (e.g., "http://localhost:8080").
     pub base_url: String,
 
+    /// Product that issued this credential.
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Destination at login, independent of editable connection settings.
+    #[serde(default)]
+    pub token_destination: Option<String>,
     /// Bearer token for authentication.
     #[serde(default)]
     pub token: Option<String>,
@@ -56,7 +101,8 @@ impl Config {
             return Ok(Self::default());
         }
         let content = fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&content)?;
+        let config: Self =
+            toml::from_str(&content).map_err(|_| Error::Config("invalid profile file".into()))?;
         Ok(config)
     }
 
@@ -69,7 +115,7 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(self)?;
-        write_private_file(path, content.as_bytes())?;
+        write_private_file(path, |file| file.write_all(content.as_bytes()))?;
         Ok(())
     }
 
@@ -94,6 +140,8 @@ impl Config {
             .or_insert_with(|| Profile {
                 base_url: base_url.to_string(),
                 token: None,
+                product: None,
+                token_destination: None,
                 token_expires_at: None,
             })
     }
@@ -119,30 +167,16 @@ impl Profile {
     }
 }
 
-/// Write `bytes` to `path`, creating and enforcing `0600` permissions on Unix.
-#[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::{
-        fs::{OpenOptions, Permissions},
-        io::Write,
-        os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    };
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
+/// A same-directory rename leaves the previous credentials intact on failure.
+fn write_private_file(
+    path: &Path,
+    write: impl FnOnce(&mut NamedTempFile) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    write(&mut file)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
     Ok(())
-}
-
-/// Write `bytes` to `path` on non-Unix platforms.
-#[cfg(not(unix))]
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)
 }
 
 #[cfg(test)]
@@ -179,6 +213,21 @@ mod tests {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_replacement_does_not_change_the_previous_file() {
+        use std::io::{self, Write};
+        let temp = TempDir::new("interrupt");
+        let path = temp.0.join("cli.toml");
+        fs::write(&path, "previous").unwrap();
+        let failed = super::write_private_file(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("interrupted"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "previous");
     }
 
     /// Saving a new config creates it with `0600`, and re-saving tightens a

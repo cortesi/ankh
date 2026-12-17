@@ -2,8 +2,9 @@
 //
 // Package: ankh-testdata
 // Publish: crates.io
-// Workspace dependencies: ankh-constants, ankh-db, ankh-types
-// Workspace dependents: ankh-cli (dev), ankh-demo, ankh-web (dev)
+// Declared features: reports
+// Workspace dependencies: ankh-constants, ankh-db, ankh-types, pinpoint-types (optional)
+// Workspace dependents: ankh-cli (dev), ankh-core (dev), ankh-db (dev), ankh-demo, ankh-web
 
 //! Deterministic identity fixtures and shared test harness helpers.
 

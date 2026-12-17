@@ -3,36 +3,21 @@
 mod auth_routes;
 mod device_routes;
 mod org_routes;
+mod sensitive;
 mod topics;
 use std::{error::Error, fmt};
 
-use ankh_types::{AccountRefusal, InactiveState};
+use ankh_types::{AccountRefusal, ErrorDetail, ErrorEnvelope, InactiveState};
 use axum::{
     Json, Router,
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing,
 };
-use serde::Serialize;
 pub use topics::{email_settings_router, email_settings_router_for_topics};
 
-use crate::errors;
-
-/// Public API error response body.
-#[derive(Debug, Serialize)]
-pub struct ApiErrorResponse {
-    /// Error details.
-    pub error: ApiErrorDetail,
-}
-
-/// Error details within a public API error response.
-#[derive(Debug, Serialize)]
-pub struct ApiErrorDetail {
-    /// Machine-readable error code.
-    pub code: &'static str,
-    /// Human-readable error message.
-    pub message: String,
-}
+use crate::{browser_protection, errors};
 
 /// Public API error type that can be converted into an HTTP response.
 #[derive(Debug)]
@@ -43,6 +28,8 @@ pub struct ApiError {
     code: &'static str,
     /// Human-readable error message.
     message: String,
+    /// Inactive account state for clients that can explain the refusal.
+    refusal: Option<InactiveState>,
 }
 
 impl ApiError {
@@ -52,6 +39,7 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            refusal: None,
         }
     }
 
@@ -59,6 +47,16 @@ impl ApiError {
     #[must_use]
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message)
+    }
+
+    /// A concurrent device login occupied the last slot.
+    #[must_use]
+    pub fn device_limit() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "device_limit",
+            "device session limit reached",
+        )
     }
 
     /// Create a 401 Unauthorized error.
@@ -71,6 +69,24 @@ impl ApiError {
     #[must_use]
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
+    /// Require a recent proof of identity before a sensitive write.
+    #[must_use]
+    pub fn reauth_required(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "reauth_required", message)
+    }
+
+    /// Reject an authenticated action on an inactive account.
+    #[must_use]
+    pub fn inactive(state: InactiveState) -> Self {
+        let mut error = Self::new(
+            StatusCode::FORBIDDEN,
+            "inactive",
+            errors::inactive_message(state),
+        );
+        error.refusal = Some(state);
+        error
     }
 
     /// Create a 404 Not Found error.
@@ -106,15 +122,21 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let request_id = crate::request_id().to_string();
         let message = if self.status == StatusCode::INTERNAL_SERVER_ERROR {
-            tracing::error!(error = %self.message, "internal error");
+            tracing::error!(%request_id, error = %self.message, "internal error");
             errors::INTERNAL_ERROR.to_owned()
         } else {
             self.message
         };
-        let body = ApiErrorResponse {
-            error: ApiErrorDetail {
-                code: self.code,
+        let body = ErrorEnvelope {
+            request_id,
+            refusal: self.refusal.map(|state| AccountRefusal {
+                state,
+                message: message.clone(),
+            }),
+            error: ErrorDetail {
+                code: self.code.to_owned(),
                 message,
             },
         };
@@ -134,10 +156,6 @@ impl Error for ApiError {}
 pub type ApiResult<T> = Result<T, ApiError>;
 
 /// Error of a device sign-in route.
-///
-/// An inactive account gets a 403 response with an [`AccountRefusal`] body,
-/// so a device client can show why. Each other error uses the [`ApiError`]
-/// envelope.
 #[derive(Debug)]
 pub enum DeviceAuthError {
     /// A request, credential, rate, or server error.
@@ -156,28 +174,83 @@ impl IntoResponse for DeviceAuthError {
     fn into_response(self) -> Response {
         match self {
             Self::Api(error) => error.into_response(),
-            Self::Inactive(state) => {
-                let body = AccountRefusal {
-                    state,
-                    message: errors::inactive_message(state).to_owned(),
-                };
-                (StatusCode::FORBIDDEN, Json(body)).into_response()
-            }
+            Self::Inactive(state) => ApiError::inactive(state).into_response(),
         }
     }
 }
 
 /// Build the mountable Ankh public API router.
-pub fn router<S>() -> Router<S>
+pub fn router<S>(config: &crate::AnkhWebConfig) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    Router::new()
+    let mut router = Router::new();
+    if config.organizations == crate::Organizations::Enabled {
+        router = router
+            .route("/api/v1/orgs", routing::get(org_routes::list_orgs))
+            .route("/api/v1/orgs", routing::post(org_routes::create_org))
+            .route("/api/v1/orgs/{id}", routing::get(org_routes::get_org))
+            .route(
+                "/api/v1/orgs/{id}/membership",
+                routing::get(org_routes::get_my_membership),
+            )
+            .route(
+                "/api/v1/orgs/{id}/leave",
+                routing::post(org_routes::leave_org),
+            )
+            .route(
+                "/api/v1/orgs/{id}/members",
+                routing::get(org_routes::list_members),
+            )
+            .route(
+                "/api/v1/orgs/{id}/invites",
+                routing::get(org_routes::list_invites),
+            )
+            .route(
+                "/api/v1/orgs/{id}/invites",
+                routing::post(org_routes::invite_to_org),
+            )
+            .route(
+                "/api/v1/orgs/{org_id}/members/{member_id}",
+                routing::delete(org_routes::remove_member),
+            )
+            .route(
+                "/api/v1/orgs/{org_id}/invites/{invite_id}",
+                routing::delete(org_routes::cancel_invite),
+            );
+    }
+    if config.organizations.accepts_invites() {
+        router = router
+            .route(
+                "/api/v1/org-invites",
+                routing::post(auth_routes::begin_invite),
+            )
+            .route(
+                "/api/v1/org-invites/{token}",
+                routing::get(org_routes::get_invite_details),
+            )
+            .route(
+                "/api/v1/org-invites/{token}/accept",
+                routing::post(org_routes::accept_invite),
+            );
+    }
+    if config.signup_question.is_some() {
+        router = router.route(
+            "/api/v1/auth/signup-answer",
+            routing::get(auth_routes::signup_answer).put(auth_routes::save_signup_answer),
+        );
+    }
+    router
+        .merge(sensitive::router())
         .merge(topics::router())
         .route("/api/v1/auth/signup", routing::post(auth_routes::signup))
         .route("/api/v1/auth/login", routing::post(auth_routes::login))
         .route("/api/v1/auth/logout", routing::post(auth_routes::logout))
         .route("/api/v1/auth/me", routing::get(auth_routes::me))
+        .route(
+            "/api/v1/auth/verification-status",
+            routing::get(auth_routes::verification_status),
+        )
         .route(
             "/api/v1/auth/waitlist-status",
             routing::get(auth_routes::waitlist_status),
@@ -202,52 +275,9 @@ where
             "/api/v1/auth/reset-password",
             routing::post(auth_routes::reset_password),
         )
-        .route("/api/v1/orgs", routing::get(org_routes::list_orgs))
-        .route("/api/v1/orgs", routing::post(org_routes::create_org))
-        .route("/api/v1/orgs/{id}", routing::get(org_routes::get_org))
-        .route(
-            "/api/v1/orgs/{id}/membership",
-            routing::get(org_routes::get_my_membership),
-        )
-        .route(
-            "/api/v1/orgs/{id}/leave",
-            routing::post(org_routes::leave_org),
-        )
-        .route(
-            "/api/v1/orgs/{id}/members",
-            routing::get(org_routes::list_members),
-        )
-        .route(
-            "/api/v1/orgs/{id}/invites",
-            routing::get(org_routes::list_invites),
-        )
-        .route(
-            "/api/v1/orgs/{id}/invites",
-            routing::post(org_routes::invite_to_org),
-        )
-        .route(
-            "/api/v1/orgs/{org_id}/members/{member_id}",
-            routing::delete(org_routes::remove_member),
-        )
-        .route(
-            "/api/v1/orgs/{org_id}/invites/{invite_id}",
-            routing::delete(org_routes::cancel_invite),
-        )
-        .route(
-            "/api/v1/org-invites/{token}",
-            routing::get(org_routes::get_invite_details),
-        )
-        .route(
-            "/api/v1/org-invites/{token}/accept",
-            routing::post(org_routes::accept_invite),
-        )
         .route(
             "/api/v1/device-sessions",
             routing::get(device_routes::list_device_sessions),
-        )
-        .route(
-            "/api/v1/device-sessions",
-            routing::post(device_routes::create_device_session),
         )
         .route(
             "/api/v1/device-sessions/{id}",
@@ -258,11 +288,19 @@ where
             routing::get(device_routes::authorize),
         )
         .route("/api/v1/device/token", routing::post(device_routes::token))
-        .route("/api/v1/device/login", routing::post(device_routes::login))
+        .route(
+            "/api/v1/device/authorize",
+            routing::post(device_routes::confirm),
+        )
+        .route(
+            "/api/v1/device/authorize/{request}",
+            routing::get(device_routes::details).delete(device_routes::cancel),
+        )
         .route(
             "/api/v1/device/session",
             routing::delete(device_routes::revoke_own_device_session),
         )
+        .route_layer(middleware::from_fn(browser_protection))
 }
 
 #[cfg(test)]

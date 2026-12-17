@@ -34,12 +34,13 @@ pub fn sysadmin_identity(info: SysadminInfo) -> api::SysadminIdentity {
 pub fn user_summary(summary: DbUserSummary) -> api::UserSummary {
     let account = summary.state.columns();
     api::UserSummary {
+        signup_answer: None,
         id: summary.id.to_string(),
         username: summary.username,
         email: summary.email,
         created_at: summary.created_at,
         verified_at: summary.verified_at,
-        state: account.state,
+        state: summary.state.kind(),
         suspended_at: account.suspended_at,
     }
 }
@@ -55,7 +56,7 @@ pub fn user_detail(detail: DbUserDetail) -> api::UserDetail {
         email: detail.email,
         created_at: detail.created_at,
         verified_at: detail.verified_at,
-        state: account.state,
+        state: detail.state.kind(),
         suspended_at: account.suspended_at,
         last_session_at: detail.last_session_at,
     }
@@ -136,7 +137,6 @@ pub fn org_detail(detail: DbOrgDetail) -> api::OrgDetail {
         created_by: detail.created_by.map(|id| id.to_string()),
         namespace_id: detail.namespace_id.to_string(),
         namespace_status: detail.namespace_status,
-        namespace_gen: detail.namespace_gen,
         created_at: detail.created_at,
         updated_at: detail.updated_at,
     }

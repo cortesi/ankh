@@ -5,13 +5,13 @@ use std::time::Duration;
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use ankh_names::normalize_name;
 use chrono::Utc;
-use tokio_postgres::{Row, error::SqlState};
+use tokio_postgres::{Row, Transaction, error::SqlState};
 use uuid::Uuid;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
     AnkhDb, Error, NamespaceId, NamespaceKind, OrgDetail, OrgId, OrgInvite, OrgInviteId, OrgMember,
-    OrgRole, OrgSummary, Result, UserId, UserOrgSummary, hash_secret, make_cursor,
+    OrgRole, OrgSummary, Result, UserId, UserOrgSummary, hash_secret, jobs, make_cursor,
 };
 
 /// Creates a new organization.
@@ -39,7 +39,7 @@ pub async fn get_org_by_id(db: &AnkhDb, id: OrgId) -> Result<OrgDetail> {
     let row = db
         .client
         .query_opt(
-            "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_by, n.status, n.gen,
+            "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_by, n.status,
                 o.created_at, o.updated_at
          FROM organizations o
          JOIN namespaces n ON n.id = o.namespace_id
@@ -61,7 +61,7 @@ pub async fn get_org_by_name(db: &AnkhDb, name: &str) -> Result<OrgDetail> {
     let row = db
         .client
         .query_opt(
-            "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_by, n.status, n.gen,
+            "SELECT o.id, o.namespace_id, n.name, o.display_name, o.created_by, n.status,
                 o.created_at, o.updated_at
          FROM organizations o
          JOIN namespaces n ON n.id = o.namespace_id
@@ -154,6 +154,20 @@ pub async fn update_org(db: &AnkhDb, id: OrgId, display_name: Option<&str>) -> R
 pub async fn delete_org(db: &mut AnkhDb, id: OrgId) -> Result<()> {
     let tx = db.client.transaction().await?;
 
+    delete_org_in(&tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Capture and lock the organization and its namespace for product cleanup.
+pub async fn lock_organization(tx: &Transaction<'_>, id: OrgId) -> Result<(NamespaceId, String)> {
+    let row=tx.query_opt("SELECT n.id,n.name FROM organizations o JOIN namespaces n ON n.id=o.namespace_id WHERE o.id=$1 FOR UPDATE OF o,n",&[&id.0]).await?.ok_or_else(||Error::OrgMissing(id.to_string()))?;
+    Ok((NamespaceId(row.get(0)), row.get(1)))
+}
+
+/// Delete an empty organization in the caller's transaction.
+/// Delete the empty organization after the caller captures product cleanup.
+pub async fn delete_org_in(tx: &Transaction<'_>, id: OrgId) -> Result<()> {
     // Lock the organization row to serialize with concurrent membership writes.
     let row = tx
         .query_opt(
@@ -188,7 +202,6 @@ pub async fn delete_org(db: &mut AnkhDb, id: OrgId) -> Result<()> {
     tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
         .await?;
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -319,36 +332,52 @@ pub async fn add_org_member(
 /// Removes a member from an organization atomically.
 pub async fn remove_org_member(db: &mut AnkhDb, org_id: OrgId, user_id: UserId) -> Result<()> {
     let tx = db.client.transaction().await?;
+    remove_org_member_in(&tx, org_id, user_id, None).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    // Lock the membership row so a concurrent ownership transfer cannot race.
-    let row = tx
-        .query_opt(
-            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
-            &[&org_id.0, &user_id.0],
-        )
-        .await?;
-
-    match row {
-        Some(row) => {
-            let role_str: String = row.get(0);
-            if let Some(OrgRole::Owner) = OrgRole::parse_db(&role_str) {
-                return Err(Error::PermissionDenied(
-                    "cannot remove owner, transfer ownership first".to_owned(),
-                ));
-            }
-        }
-        None => {
-            return Err(Error::NotOrgMember(user_id.to_string(), org_id.to_string()));
-        }
+/// Lock and recheck the target and requesting roles. An operator has no
+/// organization role. No caller can remove the owner.
+pub async fn remove_org_member_in(
+    tx: &Transaction<'_>,
+    org_id: OrgId,
+    user_id: UserId,
+    requester: Option<UserId>,
+) -> Result<()> {
+    tx.query(
+        "SELECT id FROM users WHERE id IN ($1,$2) ORDER BY id FOR UPDATE",
+        &[&user_id.0, &requester.map(|id| id.0)],
+    )
+    .await?;
+    let rows=tx.query(
+        "SELECT user_id, role FROM org_members WHERE org_id=$1 AND user_id IN ($2,$3) ORDER BY user_id FOR UPDATE",
+        &[&org_id.0,&user_id.0,&requester.map(|id|id.0)]
+    ).await?;
+    let role = |id: UserId| {
+        rows.iter()
+            .find(|row| row.get::<_, Uuid>(0) == id.0)
+            .and_then(|row| OrgRole::parse_db(row.get(1)))
+            .ok_or_else(|| Error::NotOrgMember(id.to_string(), org_id.to_string()))
+    };
+    let target = role(user_id)?;
+    if target == OrgRole::Owner {
+        return Err(Error::PermissionDenied(
+            "cannot remove owner, transfer ownership first".to_owned(),
+        ));
     }
-
+    if let Some(actor) = requester
+        && actor != user_id
+        && !role(actor)?.can_remove(target)
+    {
+        return Err(Error::PermissionDenied("insufficient role".to_owned()));
+    }
     tx.execute(
         "DELETE FROM org_members WHERE org_id = $1 AND user_id = $2",
         &[&org_id.0, &user_id.0],
     )
     .await?;
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -368,6 +397,8 @@ pub async fn set_org_member_role(
 
     let tx = db.client.transaction().await?;
 
+    tx.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", &[&user_id.0])
+        .await?;
     // Lock the membership row so a concurrent ownership transfer cannot race.
     let row = tx
         .query_opt(
@@ -410,6 +441,14 @@ pub async fn transfer_org_ownership(
 ) -> Result<()> {
     let tx = db.client.transaction().await?;
 
+    // Match the user-before-membership order used by account deletion.
+    tx.query(
+        "SELECT id FROM users WHERE id=$1 OR id IN
+          (SELECT user_id FROM org_members WHERE org_id=$2 AND role='owner')
+          ORDER BY id FOR UPDATE",
+        &[&new_owner_id.0, &org_id.0],
+    )
+    .await?;
     // Lock the organization row to serialize ownership transitions.
     let org_exists = tx
         .query_opt(
@@ -506,9 +545,66 @@ pub async fn create_org_invite_with_token(
     ttl: Duration,
     token: &str,
 ) -> Result<OrgInvite> {
-    let email_lower = email.to_lowercase();
     let tx = db.client.transaction().await?;
+    let invite = insert_invite(&tx, org_id, email, invited_by, ttl, token).await?;
+    tx.commit().await?;
+    Ok(invite)
+}
 
+/// Issue an invitation and commit its delivery job together. An operator
+/// invitation records the current owner as the inviter.
+pub async fn queue_org_invite_in(
+    tx: &Transaction<'_>,
+    org_id: OrgId,
+    email: &str,
+    member: Option<UserId>,
+    ttl: Duration,
+) -> Result<OrgInvite> {
+    let (namespace, _) = lock_organization(tx, org_id).await?;
+    let inviter = if let Some(actor) = member {
+        let row = tx
+            .query_opt(
+                "SELECT m.role, n.status FROM org_members m JOIN namespaces n ON n.id=$3
+             WHERE m.user_id=$1 AND m.org_id=$2 FOR UPDATE OF m",
+                &[&actor.0, &org_id.0, &namespace.0],
+            )
+            .await?
+            .ok_or_else(|| Error::NotOrgMember(actor.to_string(), org_id.to_string()))?;
+        if !OrgRole::parse_db(row.get(0)).is_some_and(OrgRole::can_invite)
+            || row.get::<_, &str>(1) != "active"
+        {
+            return Err(Error::PermissionDenied(
+                "inactive namespace or insufficient role".to_owned(),
+            ));
+        }
+        actor
+    } else {
+        let row = tx
+            .query_opt(
+                "SELECT user_id FROM org_members WHERE org_id=$1 AND role='owner' FOR UPDATE",
+                &[&org_id.0],
+            )
+            .await?
+            .ok_or_else(|| Error::OrgMissing(org_id.to_string()))?;
+        UserId(row.get(0))
+    };
+    let invite =
+        insert_invite(tx, org_id, email, inviter, ttl, &Uuid::new_v4().to_string()).await?;
+    jobs::enqueue(tx, jobs::Purpose::Invite, invite.id.0).await?;
+    Ok(invite)
+}
+
+/// Serialize invitations on the organization and reject members or a second
+/// pending invitation for the same address.
+async fn insert_invite(
+    tx: &Transaction<'_>,
+    org_id: OrgId,
+    email: &str,
+    invited_by: UserId,
+    ttl: Duration,
+    token: &str,
+) -> Result<OrgInvite> {
+    let email_lower = email.to_lowercase();
     // Lock the organization row so concurrent invites for the same email
     // serialize.
     let org_exists = tx
@@ -584,9 +680,7 @@ pub async fn create_org_invite_with_token(
         )
         .await?;
 
-    let invite = org_invite_from_row(&row);
-    tx.commit().await?;
-    Ok(invite)
+    Ok(org_invite_from_row(&row))
 }
 
 /// Validates a loaded invite row is active (unexpired, unaccepted, unrevoked).
@@ -608,8 +702,11 @@ fn validate_org_invite_row(row: &Row, token_hash: String) -> Result<OrgInvite> {
 
 /// Gets an org invite by token (validates but doesn't consume).
 pub async fn get_org_invite(db: &AnkhDb, token: &str) -> Result<OrgInvite> {
-    let token_hash = hash_secret(token);
+    get_org_invite_by_digest(db, hash_secret(token)).await
+}
 
+/// Resolve a token from a browser-bound pending action.
+pub async fn get_org_invite_by_digest(db: &AnkhDb, token_hash: String) -> Result<OrgInvite> {
     let row = db
         .client
         .query_opt(
@@ -632,6 +729,19 @@ pub async fn accept_org_invite(db: &mut AnkhDb, token: &str, user_id: UserId) ->
     let token_hash = hash_secret(token);
     let tx = db.client.transaction().await?;
 
+    accept_invite_in(&tx, token_hash, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Lock the invite through membership creation and action consumption.
+pub async fn accept_invite_in(
+    tx: &tokio_postgres::Transaction<'_>,
+    token_hash: String,
+    user_id: UserId,
+) -> Result<()> {
+    tx.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", &[&user_id.0])
+        .await?;
     // Lock the invite row so concurrent acceptances cannot race.
     let invite_row = tx
         .query_opt(
@@ -650,7 +760,10 @@ pub async fn accept_org_invite(db: &mut AnkhDb, token: &str, user_id: UserId) ->
     };
 
     let user_row = tx
-        .query_opt("SELECT email FROM users WHERE id = $1", &[&user_id.0])
+        .query_opt(
+            "SELECT email FROM users WHERE id = $1 AND suspended_at IS NULL FOR UPDATE",
+            &[&user_id.0],
+        )
         .await?;
 
     let user_email: String = match user_row {
@@ -665,6 +778,16 @@ pub async fn accept_org_invite(db: &mut AnkhDb, token: &str, user_id: UserId) ->
         });
     }
 
+    if tx
+        .query_opt(
+            "SELECT id FROM org_invites WHERE id=$1 AND expires_at>clock_timestamp()",
+            &[&invite.id.0],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(Error::OrgInviteExpired(invite.id.to_string()));
+    }
     let member_role = OrgRole::Member.as_str();
     let inserted = tx
         .execute(
@@ -694,7 +817,6 @@ pub async fn accept_org_invite(db: &mut AnkhDb, token: &str, user_id: UserId) ->
     )
     .await?;
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -757,9 +879,8 @@ fn org_detail_from_row(row: &Row) -> OrgDetail {
         display_name: row.get(3),
         created_by: row.get::<_, Option<Uuid>>(4).map(UserId),
         namespace_status: row.get(5),
-        namespace_gen: row.get(6),
-        created_at: row.get(7),
-        updated_at: row.get(8),
+        created_at: row.get(6),
+        updated_at: row.get(7),
     }
 }
 
@@ -783,6 +904,12 @@ async fn create_org_inner(
     let normalized = normalize_name(name);
     let kind = NamespaceKind::Org.as_str();
     let tx = db.client.transaction().await?;
+    tx.query_opt(
+        "SELECT id FROM users WHERE id=$1 FOR UPDATE",
+        &[&created_by.0],
+    )
+    .await?
+    .ok_or_else(|| Error::UserMissing(created_by.to_string()))?;
     let namespace_row = tx
         .query_opt(
             "INSERT INTO namespaces (name, kind) VALUES ($1, $2)

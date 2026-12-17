@@ -3,27 +3,27 @@
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use ankh_names::normalize_name;
 use chrono::Utc;
-use tokio_postgres::Row;
+use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
-    AccountError, AccountEvent, AnkhDb, Error, LOCKED_PASSWORD_HASH, NamespaceId, NamespaceKind,
-    Result, UserDetail, UserId, UserSummary, make_cursor,
+    AccountError, AccountEvent, AnkhDb, AnkhDbConfig, Error, NamespaceId, NamespaceKind, Result,
+    UserDetail, UserId, UserSummary, make_cursor, operations,
     pg::account::{self, UserRef, account_from_row},
 };
 
 /// Columns that [`user_detail_from_row`] reads.
-const USER_DETAIL_COLUMNS: &str = "u.id, u.namespace_id, n.name, u.email, u.created_at,
-    u.account_state, u.verified_at, u.suspended_at, u.suspended_from,
-    (SELECT MAX(s.touched_at) FROM sessions s WHERE s.email = u.email)";
+pub const USER_DETAIL_COLUMNS: &str = "u.id, u.namespace_id, n.name, u.email, u.created_at,
+    u.verified_at, u.waitlisted, u.suspended_at,
+    (SELECT MAX(s.touched_at) FROM sessions s WHERE s.user_id = u.id)";
 
 /// Columns that [`user_summary_from_row`] reads.
 const USER_SUMMARY_COLUMNS: &str = "u.id, u.namespace_id, n.name, u.email, u.created_at,
-    u.account_state, u.verified_at, u.suspended_at, u.suspended_from";
+    u.verified_at, u.waitlisted, u.suspended_at";
 
 /// Build a user detail from a row of [`USER_DETAIL_COLUMNS`].
-fn user_detail_from_row(row: &Row) -> Result<UserDetail> {
+pub fn user_detail_from_row(row: &Row) -> Result<UserDetail> {
     let state = account_from_row(row, 5)?;
     Ok(UserDetail {
         id: UserId(row.get(0)),
@@ -33,7 +33,7 @@ fn user_detail_from_row(row: &Row) -> Result<UserDetail> {
         created_at: row.get(4),
         verified_at: state.verified_at(),
         state,
-        last_session_at: row.get(9),
+        last_session_at: row.get(8),
     })
 }
 
@@ -56,35 +56,46 @@ fn user_summary_from_row(row: &Row) -> Result<UserSummary> {
 /// Creates a namespace for the user atomically. The username must be valid
 /// according to namespace naming rules.
 pub async fn add_user(db: &mut AnkhDb, username: &str, email: &str, password: &str) -> Result<()> {
-    let password_hash = db.hash_password(password)?;
-    insert_user(db, username, email, password_hash.as_str()).await
+    let hash = db.config.password_hashing.hash(password).await?;
+    insert_user(db, username, email, Some(&hash)).await
 }
 
-/// Adds a new user without a password, with [`LOCKED_PASSWORD_HASH`].
-///
-/// Creates a namespace for the user atomically, as [`add_user`] does.
+/// Create an operator test account with no password.
 pub async fn add_user_without_password(db: &mut AnkhDb, username: &str, email: &str) -> Result<()> {
-    insert_user(db, username, email, LOCKED_PASSWORD_HASH).await
+    insert_user(db, username, email, None).await
 }
 
-/// Inserts a user with a stored password hash, and its namespace, in one
-/// transaction.
+/// Insert the namespace and credentials as a unit.
 async fn insert_user(
     db: &mut AnkhDb,
     username: &str,
     email: &str,
-    password_hash: &str,
+    hash: Option<&str>,
 ) -> Result<()> {
-    if let Err(msg) = db.validate_namespace_name(username) {
-        return Err(Error::InvalidNamespaceName(msg));
-    }
+    let tx = db.client.transaction().await?;
+    insert_user_in(&tx, &db.config, username, email, hash).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+/// Enroll an account and open its initial subscription in the caller's
+/// transaction.
+pub async fn insert_user_in(
+    tx: &Transaction<'_>,
+    config: &AnkhDbConfig,
+    username: &str,
+    email: &str,
+    hash: Option<&str>,
+) -> Result<UserId> {
+    config
+        .name_policy
+        .validate_namespace_name(username)
+        .map_err(Error::InvalidNamespaceName)?;
     let normalized = normalize_name(username);
     let kind = NamespaceKind::User.as_str();
 
-    let tx = db.client.transaction().await?;
     // Serialize default enrollment with retirement and audience checks.
-    let initial = match db.config.initial_topic.as_deref() {
+    let initial = match config.initial_topic.as_deref() {
         Some(key) => {
             tx.query_opt(
                 "SELECT key FROM email_topics
@@ -112,17 +123,25 @@ async fn insert_user(
     };
 
     // Create user referencing the namespace.
+    let account_kind = if hash.is_some() {
+        "person"
+    } else {
+        "operator_test"
+    };
     let inserted = tx
         .query_opt(
-            "INSERT INTO users (email, namespace_id, password_hash) VALUES ($1, $2, $3)
+            "INSERT INTO users (email, namespace_id, kind) VALUES ($1, $2, $3)
          ON CONFLICT (email) DO NOTHING RETURNING id",
-            &[&email, &namespace_id, &password_hash],
+            &[&email, &namespace_id, &account_kind],
         )
         .await?;
 
     let row = inserted.ok_or_else(|| Error::UserExists(email.to_owned()))?;
+    let user: Uuid = row.get(0);
+    if let Some(hash) = hash {
+        tx.execute("INSERT INTO password_credentials(user_id,password_hash,changed_at) VALUES ($1,$2,clock_timestamp())",&[&user,&hash]).await?;
+    }
     if let Some(topic) = initial {
-        let user: Uuid = row.get(0);
         let key: &str = topic.get(0);
         tx.execute(
             "INSERT INTO email_subscriptions(user_id,topic,address,started_via)
@@ -132,19 +151,17 @@ async fn insert_user(
         .await?;
     }
 
-    tx.commit().await?;
-
-    Ok(())
+    Ok(UserId(user))
 }
 
-/// Return whether a user has no password: its stored hash is
-/// [`LOCKED_PASSWORD_HASH`].
+/// Only an explicit operator test account supports administrator-issued
+/// devices.
 pub async fn password_locked(db: &AnkhDb, id: UserId) -> Result<bool> {
     let row = db
         .client
         .query_opt(
-            "SELECT password_hash = $2 FROM users WHERE id = $1",
-            &[&id.0, &LOCKED_PASSWORD_HASH],
+            "SELECT kind = 'operator_test' FROM users WHERE id = $1",
+            &[&id.0],
         )
         .await?;
     let row = row.ok_or_else(|| Error::UserMissing(id.to_string()))?;
@@ -195,44 +212,25 @@ pub async fn get_user_by_email(db: &AnkhDb, email: &str) -> Result<UserDetail> {
 
 /// Removes a user identified by email and their personal namespace atomically.
 pub async fn delete_user(db: &mut AnkhDb, email: &str) -> Result<()> {
-    let tx = db.client.transaction().await?;
-
-    let row = tx
-        .query_opt(
-            "DELETE FROM users WHERE email = $1 RETURNING namespace_id",
-            &[&email],
-        )
-        .await?;
-
-    let namespace_id: uuid::Uuid = match row {
-        Some(r) => r.get(0),
-        None => return Err(Error::UserMissing(email.to_owned())),
-    };
-
-    tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
-        .await?;
-
-    tx.commit().await?;
-    Ok(())
+    delete(db, UserRef::Email(email)).await
 }
 
 /// Updates the stored password hash for an existing user.
 ///
 /// A user without a password gets one, and then signs in with it.
-pub async fn set_password(db: &AnkhDb, email: &str, password: &str) -> Result<()> {
-    let password_hash = db.hash_password(password)?;
-    let updated = db
-        .client
-        .execute(
-            "UPDATE users SET password_hash = $1 WHERE email = $2",
-            &[&password_hash, &email],
-        )
-        .await?;
-
-    if updated == 0 {
-        return Err(Error::UserMissing(email.to_owned()));
+pub async fn set_password(db: &mut AnkhDb, email: &str, password: &str) -> Result<()> {
+    let id = db.get_user_by_email(email).await?.id;
+    let hash = db.config.password_hashing.hash(password).await?;
+    let tx = db.client.transaction().await?;
+    let user = operations::lock(&tx, UserRef::Id(id))
+        .await?
+        .ok_or(Error::InvalidCredentials)?;
+    if user.email != email || !operations::recoverable(&tx, id).await? {
+        return Err(Error::InvalidCredentials);
     }
-
+    operations::replace_password(&tx, id, &hash).await?;
+    operations::revoke(&tx, id).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -345,23 +343,19 @@ pub async fn list_users(
 
 /// Deletes a user by ID and their personal namespace atomically.
 pub async fn delete_user_by_id(db: &mut AnkhDb, id: UserId) -> Result<()> {
+    delete(db, UserRef::Id(id)).await
+}
+
+/// Lock and recheck the original selector before testing ownership.
+async fn delete(db: &mut AnkhDb, target: UserRef<'_>) -> Result<()> {
     let tx = db.client.transaction().await?;
-
-    let row = tx
-        .query_opt(
-            "DELETE FROM users WHERE id = $1 RETURNING namespace_id",
-            &[&id.0],
-        )
-        .await?;
-
-    let namespace_id: uuid::Uuid = match row {
-        Some(r) => r.get(0),
-        None => return Err(Error::UserMissing(id.to_string())),
-    };
-
-    tx.execute("DELETE FROM namespaces WHERE id = $1", &[&namespace_id])
-        .await?;
-
+    let user = operations::lock(&tx, target)
+        .await?
+        .ok_or_else(|| target.missing())?;
+    if !operations::can_delete(&tx, &user).await? {
+        return Err(Error::OrgOwner);
+    }
+    operations::delete(&tx, &user).await?;
     tx.commit().await?;
     Ok(())
 }

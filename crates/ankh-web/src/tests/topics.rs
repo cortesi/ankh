@@ -11,7 +11,7 @@ use ankh_types::{EmailMembership, EmailTopicsResponse, UpdateEmailTopicRequest};
 use axum::{Extension, Router};
 
 use super::*;
-use crate::email_settings_router;
+use crate::{api, email_settings_router};
 
 const LIST: &str = "/api/v1/me/email-topics";
 const SAVE: &str = "/api/v1/me/email-topics/app-updates";
@@ -44,7 +44,7 @@ async fn catalog(fresh: &FreshDb) -> Router {
         2,
     )
     .unwrap();
-    crate::router()
+    api::router(&AnkhWebConfig::default())
         .merge(email_settings_router(KEY))
         .layer(Extension(test_state(pool)))
 }
@@ -202,7 +202,7 @@ async fn concurrent_first_saves_open_one_period_and_no_op_preserves_it() -> ankh
         );
         db.client()
             .execute(
-                "UPDATE users SET verified_at=NULL, account_state='unverified' WHERE email=$1",
+                "UPDATE users SET verified_at=NULL WHERE email=$1",
                 &[&ALICE.email],
             )
             .await?;
@@ -511,6 +511,9 @@ async fn deletion_keeps_anonymous_counts_and_reused_address_starts_off() -> ankh
             .await
             .unwrap();
         deliveries(&db, id).await?;
+        let org = db.get_org_by_name(DEFAULT_ORG.name).await?;
+        let bob = db.get_user_by_email(BOB.email).await?;
+        db.transfer_org_ownership(org.id, bob.id).await?;
         db.delete_user(ALICE.email).await?;
         let row = db
             .client()
@@ -557,7 +560,8 @@ async fn unoffered_memberships_and_builtin_audience_are_not_form_targets() -> an
     with_fresh_db(seed_identities, |fresh| async move {
         let first = catalog(&fresh).await;
         let second = catalog(&fresh).await;
-        let default = crate::router().layer(Extension(test_state(fresh.pool().clone())));
+        let default = api::router(&AnkhWebConfig::default())
+            .layer(Extension(test_state(fresh.pool().clone())));
         let cookie = format!("session={ALICE_SESSION_TOKEN}");
         let request = empty_request(Method::GET, LIST, Some(&cookie));
         assert_eq!(send(&default, request).await.0, StatusCode::NOT_FOUND);
@@ -672,6 +676,9 @@ async fn retired_topic_keeps_existing_links_and_deletion_clears_membership() -> 
                 &[&id],
             )
             .await?;
+        let org = db.get_org_by_name(DEFAULT_ORG.name).await?;
+        let bob = db.get_user_by_email(BOB.email).await?;
+        db.transfer_org_ownership(org.id, bob.id).await?;
         db.delete_user(ALICE.email).await?;
         assert!(
             db.client()

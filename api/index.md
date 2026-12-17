@@ -11,7 +11,7 @@ Shared identity, session, device, mail, and admin constants.
 
 - Publish: crates.io
 - Workspace dependencies: none
-- Workspace dependents: ankh-cli (dev), ankh-db, ankh-testdata, ankh-web
+- Workspace dependents: ankh-cli (dev), ankh-core, ankh-db, ankh-testdata, ankh-web
 - Items: 31
 - Exposes: none
 
@@ -22,7 +22,7 @@ Transactional mail rendering, delivery, and test capture.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-mail-ses, ankh-web
-- Items: 52
+- Items: 56
 - Exposes: chrono
 
 ## ankh-mail-ses
@@ -51,19 +51,61 @@ Shared API payload and identifier types for Ankh services.
 
 - Publish: crates.io
 - Workspace dependencies: none
-- Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web
-- Items: 349
+- Workspace dependents: ankh-cli, ankh-client, ankh-core, ankh-db, ankh-testdata, ankh-web
+- Items: 414
 - Exposes: chrono, serde_core, swc_common, ts-rs, uuid
+
+## ankh-client
+
+Browser authorization for native Ankh clients.
+
+- Publish: crates.io
+- Workspace dependencies: ankh-types
+- Workspace dependents: none
+- Items: 16
+- Exposes: ankh-types, serde_core, swc_common
+
+## ankh-xtask
+
+Shared developer-task building blocks for Ankh and leaf workspaces.
+
+- Publish: no
+- Binaries: ankh-xtask
+- Workspace dependencies: none
+- Workspace dependents: none
+- Items: 58
+- Exposes: none
+
+## pinpoint-picker
+
+The picker of `pinpoint` for web content that a product embeds, such as a page in a browser view.
+
+- Publish: no
+- Workspace dependencies: none
+- Workspace dependents: pinpoint-egui
+- Items: 12
+- Exposes: serde_core, serde_json
+
+## pinpoint-types
+
+The bug report bundle format of `pinpoint`: the manifest, the parts, and the consent record of each part.
+
+- Publish: no
+- Workspace dependencies: none
+- Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web, pinpoint-egui, pinpoint-redact
+- Items: 71
+- Exposes: chrono, serde_core, serde_json, uuid
 
 ## ankh-cli
 
 Shared command-line administration plumbing for Ankh consumers.
 
 - Publish: crates.io
-- Workspace dependencies: ankh-types
+- Declared features: reports
+- Workspace dependencies: ankh-types, pinpoint-types (optional)
 - Workspace dependents: none
 - Unnameable: crate::output::RenderTable
-- Items: 91
+- Items: 102
 - Exposes: ankh-types, chrono, clap_builder, http, inquire, reqwest, serde_core, serde_json, swc_common, toml, uuid
 
 ## ankh-db
@@ -71,18 +113,31 @@ Shared command-line administration plumbing for Ankh consumers.
 Canonical Ankh identity database schema and query layer.
 
 - Publish: crates.io
-- Workspace dependencies: ankh-constants, ankh-names, ankh-types
-- Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
-- Items: 210
+- Declared features: reports
+- Binaries: ankh-bootstrap
+- Workspace dependencies: ankh-constants, ankh-names, ankh-types, pinpoint-types (optional)
+- Workspace dependents: ankh-cli (dev), ankh-core, ankh-demo, ankh-testdata, ankh-web
+- Items: 304
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, serde_json, swc_common, tokio-postgres, uuid
+
+## ankh-core
+
+Account operations shared by HTTP handlers and product transactions.
+
+- Publish: crates.io
+- Workspace dependencies: ankh-constants, ankh-db, ankh-types
+- Workspace dependents: ankh-web
+- Items: 61
+- Exposes: ankh-db, ankh-types, serde_core, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata
 
 Deterministic identity fixtures and shared test harness helpers.
 
 - Publish: crates.io
-- Workspace dependencies: ankh-constants, ankh-db, ankh-types
-- Workspace dependents: ankh-cli (dev), ankh-demo, ankh-web (dev)
+- Declared features: reports
+- Workspace dependencies: ankh-constants, ankh-db, ankh-types, pinpoint-types (optional)
+- Workspace dependents: ankh-cli (dev), ankh-core (dev), ankh-db (dev), ankh-demo, ankh-web
 - Items: 25
 - Exposes: ankh-db, ankh-types, chrono, swc_common, uuid
 
@@ -91,10 +146,11 @@ Deterministic identity fixtures and shared test harness helpers.
 Shared Ankh web services, extractors, routers, hooks, and audit seams.
 
 - Publish: crates.io
-- Workspace dependencies: ankh-constants, ankh-db, ankh-mail, ankh-names, ankh-types
+- Declared features: dev-auth, reports
+- Workspace dependencies: ankh-constants, ankh-core, ankh-db, ankh-mail, ankh-names, ankh-testdata (optional), ankh-types, pinpoint-types (optional)
 - Workspace dependents: ankh-cli (dev), ankh-demo
-- Items: 104
-- Exposes: ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common, tokio-postgres, uuid
+- Items: 139
+- Exposes: ankh-core, ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common, tokio-postgres, uuid
 
 ## ankh-demo
 
@@ -107,13 +163,22 @@ Library backing the local Ankh demo server.
 - Items: 5
 - Exposes: ankh-db, ankh-testdata, ankh-web, axum
 
-## ankh-xtask
+## pinpoint-redact
 
-Shared developer-task building blocks for Ankh and leaf workspaces.
+The redaction of the text parts of a `pinpoint` bug report.
 
 - Publish: no
-- Binaries: ankh-xtask
-- Workspace dependencies: none
+- Workspace dependencies: pinpoint-types
+- Workspace dependents: pinpoint-egui
+- Items: 9
+- Exposes: pinpoint-types
+
+## pinpoint-egui
+
+The bug report sheet of `pinpoint`.
+
+- Publish: no
+- Workspace dependencies: pinpoint-picker, pinpoint-redact, pinpoint-types
 - Workspace dependents: none
-- Items: 56
-- Exposes: none
+- Items: 184
+- Exposes: egui, pinpoint-redact, pinpoint-types, serde_core

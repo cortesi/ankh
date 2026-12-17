@@ -18,3 +18,13 @@ INSERT INTO email_attempts (recipient_id, attempt_no, actor_id, deadline, outcom
 SELECT r.id, 1, a.id, now()+interval '1 minute', 'accepted', 'marked', now()
 FROM email_recipients r CROSS JOIN sysadmins a WHERE r.test_id IS NOT NULL;
 UPDATE email_subscriptions SET ended_at=now(), ended_via='link' WHERE topic='updates';
+
+-- These rows must survive the next migration, even though legacy devices and reports did not.
+INSERT INTO device_sessions (user_id,token_hash,device_name,platform,expires_at)
+SELECT id,encode(sha256('new-device'),'hex'),'phone','ios',now()+interval '1 day'
+FROM users WHERE email='active@example.test';
+INSERT INTO bug_reports (id,user_id,sender_label,kind,manifest,manifest_sha256,bundle_size)
+SELECT gen_random_uuid(),id,'ios','bug','{}',encode(sha256('{}'),'hex'),1
+FROM users WHERE email='active@example.test';
+INSERT INTO bug_report_parts(report_id,position,part_id,media_type,size,sha256,content)
+SELECT id,0,'log','text/plain',1,encode(sha256('x'),'hex'),'x' FROM bug_reports;

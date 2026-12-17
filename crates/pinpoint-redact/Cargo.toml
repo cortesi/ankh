@@ -1,0 +1,16 @@
+[package]
+name = "pinpoint-redact"
+description = "The redaction of the text parts of a pinpoint bug report."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pinpoint-types.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

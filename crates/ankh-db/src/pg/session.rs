@@ -3,12 +3,13 @@
 use std::time::Duration;
 
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
+use tokio_postgres::{GenericClient, Transaction};
 use uuid::Uuid;
 
-use super::{ListQuery, parse_cursor};
+use super::{ListQuery, account::account_from_row, parse_cursor};
 use crate::{
     AnkhDb, Error, Result, Session, SessionId, SessionStatus, SessionSummary, UserDetail, UserId,
-    hash_secret, make_cursor, verify_password,
+    hash_secret, make_cursor,
 };
 
 /// Authenticates a user and returns a newly created session identifier.
@@ -21,180 +22,176 @@ pub async fn signin(
     password: &str,
     ttl: Duration,
 ) -> Result<String> {
-    let user = verify_credentials(db, identifier, password).await?;
-    create_session(db, user.email.as_str(), ttl).await
+    let (user, revision, address) = verify(db, identifier, password).await?;
+    issue(
+        &**db.client,
+        user,
+        Some((revision, address)),
+        ttl,
+        "password",
+    )
+    .await
 }
 
-/// Checks a password and returns the user, without creating a session.
-///
-/// The `identifier` is an email address when it contains `@`, else a
-/// username. An unknown identifier and a wrong password both return
-/// [`Error::InvalidCredentials`].
+/// Check a password outside locks and return its original identity and
+/// revision.
+async fn verify(db: &AnkhDb, identifier: &str, password: &str) -> Result<(UserId, i64, i64)> {
+    let selector = if identifier.contains('@') {
+        "u.email"
+    } else {
+        "n.name"
+    };
+    let row = db
+        .client
+        .query_opt(
+            &format!(
+                "SELECT u.id,u.credential_revision,p.password_hash,u.address_revision FROM users u
+         JOIN namespaces n ON n.id=u.namespace_id
+         JOIN password_credentials p ON p.user_id=u.id
+         WHERE {selector}=$1 AND u.kind='person'"
+            ),
+            &[&identifier.to_lowercase()],
+        )
+        .await?;
+    let hash = row.as_ref().map(|r| r.get::<_, &str>(2));
+    db.config.password_hashing.verify(password, hash).await?;
+    let row = row.ok_or(Error::InvalidCredentials)?;
+    Ok((UserId(row.get(0)), row.get(1), row.get(3)))
+}
+
+/// Verify a password without creating a session.
 pub async fn verify_credentials(
     db: &AnkhDb,
     identifier: &str,
     password: &str,
 ) -> Result<UserDetail> {
-    let row = if identifier.contains('@') {
-        db.client
-            .query_opt(
-                "SELECT email, password_hash FROM users WHERE email = $1",
-                &[&identifier],
-            )
-            .await?
-    } else {
-        let normalized = identifier.to_lowercase();
-        db.client
-            .query_opt(
-                "SELECT u.email, u.password_hash
-             FROM users u
-             JOIN namespaces n ON n.id = u.namespace_id
-             WHERE n.name = $1",
-                &[&normalized],
-            )
-            .await?
-    };
-    let Some(row) = row else {
+    let (user, _, _) = verify(db, identifier, password).await?;
+    db.get_user_by_id(user).await
+}
+
+/// Issue only to a locked account whose credentials still match the proof.
+/// A caller passing no revision has already rechecked it under lock.
+pub(super) async fn issue<C: GenericClient>(
+    client: &C,
+    user: UserId,
+    revisions: Option<(i64, i64)>,
+    ttl: Duration,
+    method: &str,
+) -> Result<String> {
+    let token = Uuid::new_v4().to_string();
+    let seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+    let (credential, address) = revisions.unzip();
+    let inserted = client
+        .execute(
+            "INSERT INTO sessions (user_id,token_hash,expires_at,issuance_method,
+                                authenticated_at,authenticated_revision)
+         SELECT id,$2,clock_timestamp()+$3::bigint*interval '1 second',
+                $5,clock_timestamp(),credential_revision
+         FROM users WHERE id=$1 AND suspended_at IS NULL AND kind='person'
+           AND ($4::bigint IS NULL OR credential_revision=$4)
+           AND ($6::bigint IS NULL OR address_revision=$6) FOR UPDATE",
+            &[
+                &user.0,
+                &hash_secret(&token),
+                &seconds,
+                &credential,
+                &method,
+                &address,
+            ],
+        )
+        .await?;
+    if inserted != 1 {
         return Err(Error::InvalidCredentials);
-    };
-    let email: String = row.get(0);
-    let password_hash: String = row.get(1);
-
-    verify_password(password, &password_hash)?;
-    db.get_user_by_email(email.as_str()).await
+    }
+    Ok(token)
 }
 
-/// Creates a web session for an existing user and returns its token.
+/// The caller has locked the account and checked the password revision.
+pub async fn issue_password_session_in(
+    tx: &Transaction<'_>,
+    user_id: UserId,
+    ttl: Duration,
+) -> Result<String> {
+    issue(tx, user_id, None, ttl, "password").await
+}
+
+/// Create a session without fresh proof for fixture and operator tooling.
 pub async fn create_session(db: &AnkhDb, email: &str, ttl: Duration) -> Result<String> {
-    let session_id = Uuid::new_v4().to_string();
-    delete_expired_sessions(db).await?;
-    db.insert_session_for_user(&session_id, email, ttl).await?;
-    Ok(session_id)
+    let token = Uuid::new_v4().to_string();
+    add_session(db, &token, email, ttl).await?;
+    Ok(token)
 }
 
-/// Adds a new session with a caller-provided identifier for an existing user.
+/// Add a session with a supplied token and no fresh proof.
 pub async fn add_session(db: &AnkhDb, session_id: &str, email: &str, ttl: Duration) -> Result<()> {
-    db.insert_session_for_user(session_id, email, ttl).await
+    let digest = hash_secret(session_id);
+    let seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+    let row=db.client.query_one(
+        "WITH owner AS (SELECT id FROM users WHERE email=$1 AND suspended_at IS NULL FOR UPDATE),
+           added AS (INSERT INTO sessions (user_id,token_hash,expires_at,issuance_method)
+             SELECT id,$2,clock_timestamp()+$3::bigint*interval '1 second','operator' FROM owner
+             ON CONFLICT (token_hash) DO NOTHING RETURNING id)
+         SELECT EXISTS(SELECT FROM owner), EXISTS(SELECT FROM added)",
+        &[&email,&digest,&seconds]).await?;
+    if !row.get::<_, bool>(0) {
+        return Err(Error::UserMissing(email.to_owned()));
+    }
+    if !row.get::<_, bool>(1) {
+        return Err(Error::SessionExists(digest));
+    }
+    Ok(())
 }
 
-/// Fetches session details without modifying the stored touch timestamp.
+/// Fetch session details without changing the touch time.
 pub async fn get_session(db: &AnkhDb, session_id: &str) -> Result<Session> {
-    let session_hash = hash_secret(session_id);
-    db.client
-        .execute(
-            "DELETE FROM sessions WHERE token_hash = $1 AND expires_at <= CURRENT_TIMESTAMP",
-            &[&session_hash],
-        )
-        .await?;
-    let row = db
-        .client
-        .query_opt(
-            "SELECT email, created_at, touched_at, expires_at
-         FROM sessions
-         WHERE token_hash = $1
-           AND expires_at > CURRENT_TIMESTAMP
-           AND revoked_at IS NULL",
-            &[&session_hash],
-        )
-        .await?;
-
-    let row = row.ok_or_else(|| Error::SessionMissing(session_hash))?;
-
-    Ok(AnkhDb::session_from_row(&row))
+    lookup(db, session_id, None).await
 }
 
-/// Refreshes the `touched_at` timestamp for a session and returns session
-/// details.
+/// Refresh a session's last activity time.
 pub async fn touch_session(db: &AnkhDb, session_id: &str) -> Result<Session> {
-    let session_hash = hash_secret(session_id);
-    db.client
-        .execute(
-            "DELETE FROM sessions WHERE token_hash = $1 AND expires_at <= CURRENT_TIMESTAMP",
-            &[&session_hash],
-        )
-        .await?;
-    let row = db
-        .client
-        .query_opt(
-            "UPDATE sessions
-         SET touched_at = CURRENT_TIMESTAMP
-         WHERE token_hash = $1
-           AND expires_at > CURRENT_TIMESTAMP
-           AND revoked_at IS NULL
-         RETURNING email, created_at, touched_at, expires_at",
-            &[&session_hash],
-        )
-        .await?;
-
-    let row = row.ok_or_else(|| Error::SessionMissing(session_hash))?;
-
-    Ok(AnkhDb::session_from_row(&row))
+    lookup(db, session_id, Some(Duration::ZERO)).await
 }
 
-/// Touches a session only if the last touch timestamp is older than the
-/// supplied threshold.
+/// Touch a session only if its last activity predates the threshold.
 pub async fn touch_session_if_stale(
-    db: &mut AnkhDb,
+    db: &AnkhDb,
     session_id: &str,
     stale_after: Duration,
 ) -> Result<Session> {
-    let session_hash = hash_secret(session_id);
-    let tx = db.client.transaction().await?;
+    lookup(db, session_id, Some(stale_after)).await
+}
 
-    tx.execute(
-        "DELETE FROM sessions WHERE token_hash = $1 AND expires_at <= CURRENT_TIMESTAMP",
-        &[&session_hash],
-    )
-    .await?;
-
-    if stale_after.is_zero() {
-        let row = tx
-            .query_opt(
-                "UPDATE sessions
-             SET touched_at = CURRENT_TIMESTAMP
-             WHERE token_hash = $1
-               AND expires_at > CURRENT_TIMESTAMP
-               AND revoked_at IS NULL
-             RETURNING email, created_at, touched_at, expires_at",
-                &[&session_hash],
-            )
-            .await?;
-
-        let row = row.ok_or_else(|| Error::SessionMissing(session_hash))?;
-        tx.commit().await?;
-        return Ok(AnkhDb::session_from_row(&row));
-    }
-
-    let stale_seconds: i64 = stale_after.as_secs().try_into().unwrap_or(i64::MAX);
-
-    let row = tx
-        .query_opt(
-            "WITH updated AS (
-             UPDATE sessions
-             SET touched_at = CURRENT_TIMESTAMP
-             WHERE token_hash = $1
-               AND expires_at > CURRENT_TIMESTAMP
-               AND revoked_at IS NULL
-               AND touched_at < (CURRENT_TIMESTAMP - ($2::BIGINT * INTERVAL '1 second'))
-             RETURNING email, created_at, touched_at, expires_at
+/// Validate identity and standing in the same snapshot as the session.
+/// Activity never refreshes recent proof.
+async fn lookup(db: &AnkhDb, session_id: &str, stale: Option<Duration>) -> Result<Session> {
+    let digest = hash_secret(session_id);
+    let seconds = stale.map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let row=db.client.query_opt(
+        "WITH valid AS (
+            SELECT s.id,s.user_id,u.email,s.created_at,s.touched_at,s.expires_at,
+                u.verified_at,u.waitlisted,u.suspended_at,
+                $2::bigint IS NOT NULL AND EXTRACT(EPOCH FROM clock_timestamp()-s.touched_at) >= $2 AS refresh
+            FROM sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
+              AND u.suspended_at IS NULL
+         ), touched AS (
+            UPDATE sessions s SET touched_at=clock_timestamp() FROM valid v
+            WHERE s.id=v.id AND v.refresh AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()
+            RETURNING s.id,s.touched_at
          )
-         SELECT email, created_at, touched_at, expires_at
-         FROM updated
-         UNION ALL
-         SELECT email, created_at, touched_at, expires_at
-         FROM sessions
-         WHERE token_hash = $1
-           AND expires_at > CURRENT_TIMESTAMP
-           AND revoked_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM updated)",
-            &[&session_hash, &stale_seconds],
-        )
-        .await?;
-
-    let row = row.ok_or_else(|| Error::SessionMissing(session_hash))?;
-    tx.commit().await?;
-
-    Ok(AnkhDb::session_from_row(&row))
+         SELECT v.id,v.user_id,v.email,v.created_at,coalesce(t.touched_at,v.touched_at),v.expires_at,
+                v.verified_at,v.waitlisted,v.suspended_at
+         FROM valid v LEFT JOIN touched t USING(id) WHERE NOT v.refresh OR t.id IS NOT NULL",
+        &[&digest,&seconds]).await?.ok_or_else(||Error::SessionMissing(digest))?;
+    Ok(Session {
+        id: SessionId(row.get(0)),
+        user_id: UserId(row.get(1)),
+        email: row.get(2),
+        created_at: row.get(3),
+        touched_at: row.get(4),
+        expires_at: row.get(5),
+        state: account_from_row(&row, 6)?,
+    })
 }
 
 /// Deletes a session by identifier.
@@ -216,11 +213,22 @@ pub async fn delete_session(db: &AnkhDb, session_id: &str) -> Result<()> {
 }
 
 /// Delete all sessions for a given user email address.
-pub async fn delete_sessions_for_email(db: &AnkhDb, email: &str) -> Result<u64> {
-    let deleted = db
-        .client
-        .execute("DELETE FROM sessions WHERE email = $1", &[&email])
+pub async fn delete_sessions_for_email(db: &mut AnkhDb, email: &str) -> Result<u64> {
+    let tx = db.client.transaction().await?;
+    let Some(row)=tx.query_opt(
+        "UPDATE users SET credential_revision=credential_revision+1 WHERE email=$1 RETURNING id",
+        &[&email]).await? else {return Ok(0)};
+    let user = UserId(row.get(0));
+    tx.execute(
+        "UPDATE device_auth_grants SET consumed_at=clock_timestamp()
+                WHERE user_id=$1 AND consumed_at IS NULL",
+        &[&user.0],
+    )
+    .await?;
+    let deleted = tx
+        .execute("DELETE FROM sessions WHERE user_id=$1", &[&user.0])
         .await?;
+    tx.commit().await?;
     Ok(deleted)
 }
 
@@ -253,7 +261,7 @@ pub async fn list_sessions(
 
     let mut query = ListQuery::new(
         "SELECT s.id, u.id, u.email, s.created_at, s.touched_at, s.expires_at, s.revoked_at
-         FROM sessions s JOIN users u ON s.email = u.email",
+         FROM sessions s JOIN users u ON s.user_id=u.id",
     );
     if let Some(c) = &parsed {
         query.and_cursor("s.created_at", "s.id", c);

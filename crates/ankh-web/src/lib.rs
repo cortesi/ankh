@@ -2,12 +2,21 @@
 
 //! Shared Ankh web services, extractors, routers, hooks, and audit seams.
 
+#[cfg(feature = "reports")]
+pub mod reports;
+
 mod admin;
 mod api;
 mod auth;
+mod builder;
+pub use builder::{Ankh, AnkhBuilder, BuildError, Organizations, request_id};
+#[cfg(feature = "dev-auth")]
+pub mod dev_auth;
 mod errors;
 mod hooks;
+pub mod jobs;
 mod mail;
+mod private_check;
 mod services;
 mod state;
 mod updates;
@@ -17,17 +26,19 @@ pub mod test_support;
 
 pub use admin::{
     AdminAudit, AdminAuditEvent, AdminAuditResult, AdminError, AdminResult, RequestContext,
-    SysadminAuth, admin_router, emit_admin_audit,
+    SysadminAuth, emit_admin_audit,
 };
-pub use api::{
-    ApiError, ApiResult, email_settings_router, email_settings_router_for_topics, router,
+pub use api::{ApiError, ApiResult, email_settings_router, email_settings_router_for_topics};
+pub use auth::{
+    AuthSession, BrowserOrDevice, CredentialKind, DeviceBearerSession, RequireActiveUser,
+    RequireReleasedUser, RequireSession, bearer_token, browser_protection,
 };
-pub use auth::{AuthSession, DeviceBearerSession, RequireActiveUser, RequireSession, bearer_token};
 pub use hooks::{
     DeviceSessionsRevoked, FakeAuditSink, FakeHookRecorder, NamespaceDeleted,
     NamespaceStatusChanged, NoopProductHooks, OrgMemberRemoved, ProductHooks,
 };
 pub use mail::{MailState, MailTransport};
+pub use private_check::private_check;
 pub use state::{AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig, RateLimitConfig};
 
 #[cfg(test)]
@@ -67,10 +78,10 @@ mod tests {
         NamespaceStatusChanged, ProductHooks, RateLimitConfig, test_support::TestAppHarness,
     };
 
-    /// PKCE challenge for verifier `test-device-verifier`.
-    const TEST_DEVICE_CHALLENGE: &str = "-h3fMaFx46QpbqSYNy5y8dFicxDubLWG6tjHbsu4rcw";
+    /// RFC 7636 appendix B S256 challenge.
+    const TEST_DEVICE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     /// PKCE verifier matching `TEST_DEVICE_CHALLENGE`.
-    const TEST_DEVICE_VERIFIER: &str = "test-device-verifier";
+    const TEST_DEVICE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
     /// Product hook implementation that fails every hook call.
     #[derive(Debug, Default)]
@@ -139,10 +150,7 @@ mod tests {
                     secure: false,
                     ..CookieConfig::default()
                 },
-                device_auth: DeviceAuthConfig {
-                    session_limit,
-                    ..DeviceAuthConfig::default()
-                },
+                device_auth: DeviceAuthConfig { session_limit },
                 ..AnkhWebConfig::default()
             },
         )
@@ -271,7 +279,10 @@ mod tests {
         cookie: Option<&str>,
         json_body: bool,
     ) -> Request<Body> {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", "http://127.0.0.1:52700");
         if json_body {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
@@ -430,8 +441,7 @@ mod tests {
         assert!(harness.state().take_hook_failures().is_empty());
     }
 
-    /// Proves shared auth, org, and browser device-session routes work
-    /// together.
+    /// Verify the browser can read organizations but cannot mint a bearer.
     #[tokio::test(flavor = "current_thread")]
     async fn router_login_orgs_and_browser_device_session() -> ankh_db::Result<()> {
         with_seeded_harness(|harness, fresh| async move {
@@ -462,69 +472,10 @@ mod tests {
                 ))
                 .await
                 .expect("device session response");
-            let (status, _headers, body) = read_response(response).await;
-            assert_eq!(status, StatusCode::OK);
-            let payload = parse_json(&body);
-            assert_eq!(payload["device_name"].as_str(), Some("Browser Player"));
-            assert!(payload["token"].as_str().is_some());
-
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
             let db = fresh.get().await?;
             let user = db.get_user_by_email(ALICE.email).await?;
-            let sessions = db.list_device_sessions_for_user(user.id).await?;
-            assert!(sessions.iter().any(|session| {
-                session.device_name == "Browser Player"
-                    && session.platform == ankh_types::DevicePlatform::Web
-            }));
-            Ok(())
-        })
-        .await
-    }
-
-    /// Proves shared device authorization and token exchange routes compose.
-    #[tokio::test(flavor = "current_thread")]
-    async fn router_device_authorize_and_token_exchange() -> ankh_db::Result<()> {
-        with_seeded_harness(|harness, _fresh| async move {
-            let cookie = login_cookie(&harness).await;
-            let authorize_uri = format!(
-                "/api/v1/device/authorize?code_challenge={TEST_DEVICE_CHALLENGE}&\
-                 state=state-123&redirect_port=41012&device_name=Desktop&platform=macos"
-            );
-            let response = harness
-                .router()
-                .oneshot(empty_request(Method::GET, &authorize_uri, Some(&cookie)))
-                .await
-                .expect("authorize response");
-            let (status, headers, _body) = read_response(response).await;
-            assert_eq!(status, StatusCode::FOUND);
-            assert_eq!(
-                headers
-                    .get(CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
-                Some("no-store")
-            );
-            let location = headers
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .expect("redirect location");
-            assert!(location.starts_with("http://127.0.0.1:41012/callback?"));
-            assert_eq!(query_value(location, "state"), "state-123");
-
-            let code = query_value(location, "code");
-            let response = harness
-                .router()
-                .oneshot(json_request(
-                    "/api/v1/device/token",
-                    &json!({ "code": code, "code_verifier": TEST_DEVICE_VERIFIER }),
-                    None,
-                ))
-                .await
-                .expect("token response");
-            let (status, _headers, body) = read_response(response).await;
-            assert_eq!(status, StatusCode::OK);
-            let payload = parse_json(&body);
-            assert_eq!(payload["device_name"].as_str(), Some("Desktop"));
-            assert_eq!(payload["platform"].as_str(), Some("macos"));
-            assert!(payload["token"].as_str().is_some());
+            assert!(db.list_device_sessions_for_user(user.id).await?.is_empty());
             Ok(())
         })
         .await
@@ -536,18 +487,8 @@ mod tests {
     async fn device_revoke_hook_failure_is_recorded_after_db_effect() -> ankh_db::Result<()> {
         with_failing_hook_harness(|harness, fresh| async move {
             let cookie = login_cookie(&harness).await;
-            let response = harness
-                .router()
-                .oneshot(empty_request(
-                    Method::POST,
-                    "/api/v1/device-sessions",
-                    Some(&cookie),
-                ))
-                .await
-                .expect("device session response");
-            let (status, _headers, body) = read_response(response).await;
-            assert_eq!(status, StatusCode::OK);
-
+            let (status, body) = accounts::exchange_device_code(&harness).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
             let (user_id, session_id) = {
                 let db = fresh.get().await?;
                 let user = db.get_user_by_email(ALICE.email).await?;
@@ -559,15 +500,17 @@ mod tests {
                     .expect("created device session");
                 (user.id, session_id)
             };
-            assert!(parse_json(&body)["token"].as_str().is_some());
-
+            assert!(body["token"].is_string());
+            let mut req = empty_request(
+                Method::DELETE,
+                &format!("/api/v1/device-sessions/{session_id}"),
+                Some(&cookie),
+            );
+            req.headers_mut()
+                .insert("x-ankh-user", user_id.to_string().parse().unwrap());
             let response = harness
                 .router()
-                .oneshot(empty_request(
-                    Method::DELETE,
-                    format!("/api/v1/device-sessions/{session_id}").as_str(),
-                    Some(&cookie),
-                ))
+                .oneshot(req)
                 .await
                 .expect("delete device session response");
             let (status, _headers, body) = read_response(response).await;
@@ -1059,20 +1002,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn admin_device_session_revoke_dispatches_hook() -> ankh_db::Result<()> {
         with_recording_admin_harness(|harness, fresh, audit, hooks| async move {
-            let cookie = login_cookie(&harness).await;
             let token = admin_token(&harness).await;
-            let response = harness
-                .router()
-                .oneshot(empty_request(
-                    Method::POST,
-                    "/api/v1/device-sessions",
-                    Some(&cookie),
-                ))
-                .await
-                .expect("device session response");
-            let (status, _headers, body) = read_response(response).await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(parse_json(&body)["token"].as_str().is_some());
+            let (status, body) = accounts::exchange_device_code(&harness).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body["token"].is_string());
 
             let (user_id, session_id) = {
                 let db = fresh.get().await?;
@@ -1142,7 +1075,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let payload = parse_json(&body);
             assert_eq!(payload["status"], "suspended");
-            let suspended_gen = payload["gen"].as_i64().expect("suspend generation");
+            assert!(payload.get("gen").is_none());
 
             let reinstate_uri = format!("/admin/v1/namespaces/{namespace_id}/reinstate");
             let response = harness
@@ -1158,17 +1091,12 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let payload = parse_json(&body);
             assert_eq!(payload["status"], "active");
-            assert_eq!(payload["gen"].as_i64(), Some(suspended_gen + 1));
-
+            assert!(payload.get("gen").is_none());
             assert_eq!(
                 hooks.take_calls(),
                 vec![
-                    format!("namespace_suspended:{}:{suspended_gen}", DEFAULT_ORG.name),
-                    format!(
-                        "namespace_reinstated:{}:{}",
-                        DEFAULT_ORG.name,
-                        suspended_gen + 1
-                    ),
+                    format!("namespace_suspended:{}", DEFAULT_ORG.name),
+                    format!("namespace_reinstated:{}", DEFAULT_ORG.name),
                 ]
             );
             assert_eq!(
@@ -1188,6 +1116,7 @@ mod tests {
     #[test]
     fn failing_hooks_is_a_complete_product_hook_implementation() {
         let payload = DeviceSessionsRevoked {
+            namespaces: Vec::new(),
             user_id: UserId(Uuid::nil()),
             session_ids: vec![DeviceSessionId(Uuid::nil())],
         };
@@ -1259,7 +1188,7 @@ mod tests {
                     &json!({
                         "username": "carol",
                         "email": "carol@example.com",
-                        "password": "carol-password",
+                        "password": "carol-test-password",
                         "invite_token": null,
                         "org_invite_token": null
                     }),
@@ -1276,8 +1205,10 @@ mod tests {
             );
             assert!(headers.contains_key(SET_COOKIE), "signup should auto-login");
             let user = parse_json(&body);
-            assert_eq!(user["waitlisted"], json!(false));
+            assert_eq!(user["state"], json!("unverified"));
 
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             let sent = mailer.take_sent();
             assert!(
                 sent.iter().any(|email| email.to == "carol@example.com"),
@@ -1302,7 +1233,7 @@ mod tests {
                     &json!({
                         "username": "dave",
                         "email": "dave@example.com",
-                        "password": "dave-password",
+                        "password": "dave-test-password",
                         "invite_token": null,
                         "org_invite_token": null
                     }),
@@ -1317,7 +1248,9 @@ mod tests {
                 "body: {}",
                 String::from_utf8_lossy(&body)
             );
-            assert_eq!(parse_json(&body)["waitlisted"], json!(true));
+            assert_eq!(parse_json(&body)["state"], json!("unverified_waitlisted"));
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             let email = mailer
                 .take_sent()
                 .into_iter()
@@ -1370,8 +1303,7 @@ mod tests {
             let (status, headers, body) = read_response(login).await;
             assert_eq!(status, StatusCode::OK);
             let user = parse_json(&body);
-            assert_eq!(user["waitlisted"], json!(true));
-            assert_eq!(user["email_verified"], json!(false));
+            assert_eq!(user["state"], json!("unverified_waitlisted"));
             let cookie = session_cookie(&headers);
 
             let resend = harness
@@ -1384,6 +1316,8 @@ mod tests {
                 .await
                 .expect("resend response");
             assert_eq!(read_response(resend).await.0, StatusCode::OK);
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             let email = mailer
                 .take_sent()
                 .into_iter()
@@ -1429,7 +1363,10 @@ mod tests {
                 .expect("waitlist status response");
             let (status, _headers, body) = read_response(response).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(parse_json(&body), json!({ "waitlist_enabled": false }));
+            assert_eq!(
+                parse_json(&body),
+                json!({ "waitlist_enabled": false,"question":null })
+            );
 
             fresh.get().await?.set_waitlist_enabled(true).await?;
 
@@ -1444,7 +1381,10 @@ mod tests {
                 .expect("waitlist status response after enable");
             let (status, _headers, body) = read_response(response).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(parse_json(&body), json!({ "waitlist_enabled": true }));
+            assert_eq!(
+                parse_json(&body),
+                json!({ "waitlist_enabled": true,"question":null })
+            );
             Ok(())
         }))
     }
@@ -1460,7 +1400,7 @@ mod tests {
                     &json!({
                         "username": "erin",
                         "email": "erin@example.com",
-                        "password": "erin-password",
+                        "password": "erin-test-password",
                         "invite_token": null,
                         "org_invite_token": null
                     }),
@@ -1470,6 +1410,8 @@ mod tests {
                 .expect("signup response");
             assert_eq!(read_response(signup).await.0, StatusCode::OK);
 
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             let email = mailer
                 .take_sent()
                 .into_iter()
@@ -1493,14 +1435,14 @@ mod tests {
                 .router()
                 .oneshot(json_request(
                     "/api/v1/auth/login",
-                    &json!({ "email": "erin@example.com", "password": "erin-password" }),
+                    &json!({ "email": "erin@example.com", "password": "erin-test-password" }),
                     None,
                 ))
                 .await
                 .expect("login response");
             let (status, _headers, body) = read_response(login).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(parse_json(&body)["email_verified"], json!(true));
+            assert_eq!(parse_json(&body)["state"], json!("active"));
             Ok(())
         }))
     }
@@ -1521,6 +1463,8 @@ mod tests {
                 .expect("forgot response");
             assert_eq!(read_response(forgot).await.0, StatusCode::OK);
 
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             let email = mailer
                 .take_sent()
                 .into_iter()
@@ -1633,6 +1577,8 @@ mod tests {
                 .expect("resend response");
             assert_eq!(read_response(resend).await.0, StatusCode::OK);
 
+            assert!(mailer.take_sent().is_empty());
+            assert!(harness.state().run_mail_once().await?);
             assert!(
                 mailer.take_sent().iter().any(|email| email.to == BOB.email),
                 "resend should send a verification email to the user"
@@ -1847,16 +1793,32 @@ mod tests {
                 &harness,
                 PENDING_ORG_INVITE.email,
                 "invitee",
-                "invitee-pass",
+                "invitee-test-pass",
             )
             .await;
+            let begin = harness
+                .router()
+                .oneshot(json_request(
+                    "/api/v1/org-invites",
+                    &json!({"token":PENDING_ORG_INVITE.token}),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let (status, headers, body) = read_response(begin).await;
+            assert_eq!(status, StatusCode::OK);
+            let reference = parse_json(&body)["request"].as_str().unwrap().to_owned();
+            let path = format!("/api/v1/org-invites/{reference}/accept");
+            let missing = harness
+                .router()
+                .oneshot(empty_request(Method::POST, &path, Some(&invitee)))
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+            let bound = format!("{invitee}; {}", session_cookie(&headers));
             let accept = harness
                 .router()
-                .oneshot(empty_request(
-                    Method::POST,
-                    &format!("/api/v1/org-invites/{}/accept", PENDING_ORG_INVITE.token),
-                    Some(&invitee),
-                ))
+                .oneshot(empty_request(Method::POST, &path, Some(&bound)))
                 .await
                 .expect("accept response");
             let (status, _headers, body) = read_response(accept).await;
@@ -1893,7 +1855,7 @@ mod tests {
                 &harness,
                 "outsider@example.com",
                 "outsider",
-                "outsider-pass",
+                "outsider-test-pass",
             )
             .await;
             let created = harness
@@ -2156,8 +2118,13 @@ mod tests {
             fresh.get().await?.set_waitlist_enabled(true).await?;
 
             // Signup succeeds and auto-logs-in even while waitlisted.
-            let cookie =
-                signup_cookie(&harness, "wanda@example.com", "wanda", "wanda-password").await;
+            let cookie = signup_cookie(
+                &harness,
+                "wanda@example.com",
+                "wanda",
+                "wanda-test-password",
+            )
+            .await;
 
             // Product routes reject the waitlisted session with 403.
             let orgs = harness
@@ -2167,16 +2134,17 @@ mod tests {
                 .expect("orgs response");
             assert_eq!(read_response(orgs).await.0, StatusCode::FORBIDDEN);
 
-            let device = harness
+            // Even before release the user may manage their own devices.
+            let devices = harness
                 .router()
                 .oneshot(empty_request(
-                    Method::POST,
+                    Method::GET,
                     "/api/v1/device-sessions",
                     Some(&cookie),
                 ))
                 .await
-                .expect("device session response");
-            assert_eq!(read_response(device).await.0, StatusCode::FORBIDDEN);
+                .unwrap();
+            assert_eq!(devices.status(), StatusCode::OK);
 
             // Endpoints a waitlisted user still needs remain reachable.
             let me = harness
@@ -2359,7 +2327,7 @@ mod tests {
                 &harness,
                 "membership-bob@example.com",
                 "membership-bob",
-                "bob-password",
+                "bob-test-password",
             )
             .await;
 
@@ -2456,7 +2424,7 @@ mod tests {
                         &json!({
                             "username": format!("rl-signup-{i}"),
                             "email": "rl-signup@example.com",
-                            "password": "password123"
+                            "password": "rate-limit-test-pass"
                         }),
                         None,
                     ))
@@ -2471,7 +2439,7 @@ mod tests {
                     &json!({
                         "username": "rl-signup-2",
                         "email": "rl-signup@example.com",
-                        "password": "password123"
+                        "password": "rate-limit-test-pass"
                     }),
                     None,
                 ))
@@ -2618,7 +2586,7 @@ mod tests {
                     &json!({
                         "username": format!("rl-{tag}-{i}"),
                         "email": "shared-signup@example.com",
-                        "password": "password123"
+                        "password": "rate-limit-test-pass"
                     }),
                     None,
                 ))
@@ -2748,6 +2716,8 @@ mod tests {
     }
 
     mod accounts;
+    mod atomic;
     mod passwordless;
+    mod sensitive;
     mod topics;
 }

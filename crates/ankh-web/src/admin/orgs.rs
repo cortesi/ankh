@@ -1,10 +1,7 @@
 //! Shared admin organization management handlers.
 
-use std::collections::HashMap;
-
-use ankh_constants::ORG_INVITE_TTL;
+use ankh_core::{Error, Operator};
 use ankh_db::{Error as DbError, OrgRole};
-use ankh_mail::template;
 use ankh_types::admin::{
     AddMemberRequest, CreateOrgInviteRequest, CreateOrgInviteResponse, CreateOrgRequest,
     ListMembersResponse, ListOrgInvitesResponse, ListOrgsResponse, SetRoleRequest,
@@ -195,33 +192,25 @@ pub async fn delete_org(
     Path(id): Path<String>,
 ) -> AdminResult<impl IntoResponse> {
     let org_id = parse_org_id(id.as_str())?;
-    let result = async {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-        let org = db
-            .get_org_by_id(org_id)
-            .await
-            .map_err(|error| match error {
-                DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-                _ => AdminError::internal(format!("get org error: {error}")),
-            })?;
-        db.delete_org(org_id).await.map_err(|error| match error {
-            DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-            DbError::OrgNotEmpty(_) => {
+    let actor = Operator {
+        id: admin.id,
+        request_id: crate::request_id(),
+    };
+    let result = state
+        .accounts()
+        .delete_organization(actor, org_id)
+        .await
+        .map(|namespace| NamespaceDeleted {
+            namespace_id: namespace.id,
+            namespace: namespace.name,
+        })
+        .map_err(|error| match error {
+            Error::Database(DbError::OrgMissing(_)) => AdminError::not_found("org not found"),
+            Error::Database(DbError::OrgNotEmpty(_)) => {
                 AdminError::conflict("org has members other than owner; remove them first")
             }
-            _ => AdminError::internal(format!("delete org error: {error}")),
-        })?;
-        Ok(NamespaceDeleted {
-            namespace_id: org.namespace_id,
-            namespace: org.name,
-        })
-    }
-    .await;
-
+            other => AdminError::from(other),
+        });
     audit_mutation(&state, admin.id, "org.delete", "org", id, &result, &ctx).await;
     let deleted = result?;
     if let Err(error) = state.hooks().on_namespaces_deleted(vec![deleted]).await {
@@ -316,41 +305,29 @@ pub async fn remove_member(
 ) -> AdminResult<impl IntoResponse> {
     let org_id = parse_org_id(id.as_str())?;
     let user_id_value = parse_user_id(user_id.as_str())?;
-    let result = async {
-        let mut db = state
-            .db_pool()
-            .get()
-            .await
-            .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-        let org = db
-            .get_org_by_id(org_id)
-            .await
-            .map_err(|error| match error {
-                DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-                _ => AdminError::internal(format!("get org error: {error}")),
-            })?;
-        let target =
-            db.get_org_member(org_id, user_id_value)
-                .await
-                .map_err(|error| match error {
-                    DbError::NotOrgMember(_, _) => AdminError::not_found("user is not a member"),
-                    _ => AdminError::internal(format!("get member error: {error}")),
-                })?;
-        db.remove_org_member(org_id, user_id_value)
-            .await
-            .map_err(|error| match error {
-                DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-                DbError::NotOrgMember(_, _) => AdminError::not_found("user is not a member"),
-                DbError::PermissionDenied(_) => AdminError::forbidden("cannot remove owner"),
-                _ => AdminError::internal(format!("remove member error: {error}")),
-            })?;
-        Ok(OrgMemberRemoved {
-            namespace: org.name,
-            user_id: target.user_id,
+    let actor = Operator {
+        id: admin.id,
+        request_id: crate::request_id(),
+    };
+    let result = state
+        .accounts()
+        .remove_member_as_operator(actor, org_id, user_id_value)
+        .await
+        .map(|namespace| OrgMemberRemoved {
+            namespace_id: namespace.id,
+            namespace: namespace.name,
+            user_id: user_id_value,
         })
-    }
-    .await;
-
+        .map_err(|error| match error {
+            Error::Database(DbError::OrgMissing(_)) => AdminError::not_found("org not found"),
+            Error::Database(DbError::NotOrgMember(_, _)) => {
+                AdminError::not_found("user is not a member")
+            }
+            Error::Database(DbError::PermissionDenied(_)) => {
+                AdminError::forbidden("cannot remove owner")
+            }
+            other => AdminError::from(other),
+        });
     let target = format!("{id}:{user_id}");
     audit_mutation(
         &state,
@@ -500,7 +477,25 @@ pub async fn create_invite(
     let org_id = parse_org_id(id.as_str())?;
     let email = normalize_email(request.email.as_str());
     validate_email(email.as_str()).map_err(AdminError::bad_request)?;
-    let result = create_invite_inner(&state, org_id, email).await;
+    let actor = Operator {
+        id: admin.id,
+        request_id: crate::request_id(),
+    };
+    let result = state
+        .accounts()
+        .invite_as_operator(actor, org_id, &email)
+        .await
+        .map(|invite| (invite.id.to_string(), email))
+        .map_err(|error| match error {
+            Error::Database(DbError::OrgMissing(_)) => AdminError::not_found("org not found"),
+            Error::Database(DbError::OrgInviteAlreadyPending(_)) => {
+                AdminError::conflict("pending invite already exists for this email")
+            }
+            Error::Database(DbError::AlreadyOrgMember(_, _)) => {
+                AdminError::conflict("user is already a member")
+            }
+            other => AdminError::from(other),
+        });
     audit_mutation(
         &state,
         admin.id,
@@ -512,64 +507,11 @@ pub async fn create_invite(
     )
     .await;
 
-    let (id, email, token) = result?;
+    let (id, email) = result?;
     Ok((
         StatusCode::CREATED,
-        Json(CreateOrgInviteResponse { id, email, token }),
+        Json(CreateOrgInviteResponse { id, email }),
     ))
-}
-
-/// Create an invite and send mail.
-async fn create_invite_inner(
-    state: &AnkhWebState,
-    org_id: ankh_db::OrgId,
-    email: String,
-) -> AdminResult<(String, String, String)> {
-    let mut db = state
-        .db_pool()
-        .get()
-        .await
-        .map_err(|error| AdminError::internal(format!("database error: {error}")))?;
-    let org = db
-        .get_org_by_id(org_id)
-        .await
-        .map_err(|error| match error {
-            DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-            _ => AdminError::internal(format!("get org error: {error}")),
-        })?;
-    let owner = db
-        .get_org_owner(org_id)
-        .await
-        .map_err(|error| AdminError::internal(format!("get owner error: {error}")))?;
-    let (token, invite) = db
-        .create_org_invite(org_id, email.as_str(), owner.user_id, ORG_INVITE_TTL)
-        .await
-        .map_err(|error| match error {
-            DbError::OrgMissing(_) => AdminError::not_found("org not found"),
-            DbError::OrgInviteAlreadyPending(_) => {
-                AdminError::conflict("pending invite already exists for this email")
-            }
-            DbError::AlreadyOrgMember(_, _) => AdminError::conflict("user is already a member"),
-            _ => AdminError::internal(format!("create invite error: {error}")),
-        })?;
-
-    let org_name = org.display_name.unwrap_or(org.name);
-    let invite_url = format!("{}?org_invite={token}", state.mail().link_url("/signup"));
-    let vars = HashMap::from([
-        ("org_name".to_owned(), org_name),
-        ("invite_url".to_owned(), invite_url),
-    ]);
-    let email_to_send = state
-        .mail()
-        .render_email(template::ORG_INVITE, email.as_str(), &vars)
-        .map_err(|error| AdminError::internal(format!("mail render error: {error}")))?;
-    state
-        .mail()
-        .send(&email_to_send)
-        .await
-        .map_err(|error| AdminError::internal(format!("mail send error: {error}")))?;
-
-    Ok((invite.id.to_string(), email, token))
 }
 
 /// Cancel an organization invite.

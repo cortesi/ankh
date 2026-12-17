@@ -1,0 +1,5 @@
+Subject: Confirm your new {app_name} email address
+---
+Use this link to confirm your new email address.
+
+{action_url}

@@ -6,7 +6,7 @@ and auth UI substrate while each leaf product keeps its product routes, product
 tables, branding, and deployment shape.
 
 The shared crates and frontend packages are implemented and consumed by both
-leaf checkouts (`../restless` and `../verber-mono/verber-web`) through Cargo `path` and
+leaf checkouts (`../restless` and `../verber-mono/site`) through Cargo `path` and
 frontend `file:` dependencies. `docs/contracts.md` is the authoritative contract
 for the shared surface and the sibling-checkout layout.
 
@@ -53,4 +53,4 @@ cargo xtask demo --seed # build the demo UI + run the full stack with seeded ide
 
 Testing is local-only; there is no CI. When changing a surface consumed by the
 leaves, run `cargo xtask check-siblings` to validate `../restless` and
-`../verber-mono/verber-web`. See `DEV.md` for details.
+`../verber-mono/site`. Before release run `cargo xtask check-siblings --strict` to include both native Verber projects. See `DEV.md` for setup.

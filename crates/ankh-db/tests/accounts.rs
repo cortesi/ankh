@@ -203,12 +203,20 @@ mod tests {
             let mut db = fresh.get().await?;
             let email = "alice@example.com";
             let alice = add_user(&mut db, "alice", email).await?;
-            db.suspend_user(UserRef::Id(alice), at(1))
-                .await
-                .expect("suspend");
             let created = db
                 .create_device_session(alice, "Laptop", &DevicePlatform::Macos, LONG_TTL)
                 .await?;
+            db.client()
+                .execute(
+                    "UPDATE users SET suspended_at=now() WHERE id=$1",
+                    &[&alice.0],
+                )
+                .await?;
+            assert!(matches!(
+                db.create_device_session(alice, "Second", &DevicePlatform::Macos, LONG_TTL)
+                    .await,
+                Err(Error::AccountInactive(_))
+            ));
             assert!(matches!(
                 db.validate_device_session(&created.token).await,
                 Err(Error::DeviceSessionRevoked(_))
@@ -272,7 +280,11 @@ mod tests {
     #[test]
     fn schema_upgrades_version_one_users() -> DbResult<()> {
         block_on(with_fresh_db(no_seed, |fresh| async move {
-            let db = fresh.get().await?;
+            let mut db = fresh.get().await?;
+            db.client()
+                .batch_execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+                .await?;
+            db.client().batch_execute(ankh_db::schema_sql()).await?;
             db.client()
                 .batch_execute(
                     "DROP TABLE users CASCADE;
@@ -290,7 +302,7 @@ mod tests {
                          VALUES ('uuu', 'user'), ('uwu', 'user'), ('vwv', 'user'), ('aaa', 'user');
                      INSERT INTO users (email, namespace_id, password_hash, waitlist_status,
                                         email_verified_at)
-                     SELECT n.name || '@example.com', n.id, 'x',
+                     SELECT n.name || '@example.com', n.id, '!',
                             CASE WHEN n.name IN ('uwu', 'vwv') THEN 'waitlisted' ELSE 'active' END,
                             CASE WHEN n.name IN ('vwv', 'aaa')
                                  THEN TIMESTAMPTZ '2027-01-15 00:00:00+00' END
@@ -298,8 +310,12 @@ mod tests {
                 )
                 .await?;
 
-            db.apply_schema().await?;
-            db.apply_schema().await?;
+            // The historical importer was idempotent. Refuse to run a current
+            // upgrade directly against a version 1 database.
+            db.client().batch_execute("INSERT INTO ankh_schema_version VALUES (1); INSERT INTO ankh_settings(id) VALUES(1)").await?;
+            assert!(db.bootstrap().await.is_err());
+            db.client().batch_execute(ankh_db::schema_sql()).await?;
+            db.client().batch_execute(ankh_db::schema_sql()).await?;
 
             let verified_at = Utc
                 .with_ymd_and_hms(2027, 1, 15, 0, 0, 0)
@@ -324,7 +340,18 @@ mod tests {
                 ),
             ];
             for (email, expected) in expected {
-                assert_eq!(state(&db, email).await?, expected, "{email}");
+                let row = db
+                    .client()
+                    .query_one("SELECT account_state FROM users WHERE email=$1", &[&email])
+                    .await?;
+                assert_eq!(
+                    row.get::<_, String>(0),
+                    serde_json::to_value(expected.kind())
+                        .unwrap()
+                        .as_str()
+                        .unwrap(),
+                    "{email}"
+                );
             }
 
             let old_columns: i64 = db
@@ -354,7 +381,7 @@ mod tests {
         }))
     }
 
-    /// Proves a user without a password stores the locked hash, refuses each
+    /// Proves a test account has no password row, refuses each
     /// password sign-in as invalid credentials, and gets a password from a
     /// reset; creation keeps the checks of `add_user`.
     #[test]
@@ -366,15 +393,16 @@ mod tests {
             let tester = db.get_user_by_email(email).await?;
             assert_eq!(tester.username, "tester");
             assert_eq!(tester.state, AccountState::Standing(Standing::Unverified));
-            let stored: String = db
+            let stored = db
                 .client()
                 .query_one(
-                    "SELECT password_hash FROM users WHERE email = $1",
+                    "SELECT kind,NOT EXISTS (SELECT FROM password_credentials WHERE user_id=u.id)
+                 FROM users u WHERE email=$1",
                     &[&email],
                 )
-                .await?
-                .get(0);
-            assert_eq!(stored, LOCKED_PASSWORD_HASH);
+                .await?;
+            assert_eq!(stored.get::<_, &str>(0), "operator_test");
+            assert!(stored.get::<_, bool>(1));
             assert!(db.password_locked(tester.id).await?);
 
             for password in ["", LOCKED_PASSWORD_HASH, PASSWORD] {

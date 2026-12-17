@@ -3,7 +3,7 @@
 //! This module holds the account states, the events, and the transition
 //! function. It does no I/O and reads no clock: an event that records a time
 //! carries it. [`crate::AnkhDb`] loads a state with
-//! [`AccountState::from_columns`], applies one event with [`transition`], and
+//! [`AccountState::from_facts`], applies one event with [`transition`], and
 //! stores the result with [`AccountState::columns`], all inside one row-locking
 //! transaction.
 
@@ -11,8 +11,6 @@ use std::result;
 
 use ankh_types::{AccountStateKind, InactiveState};
 use chrono::{DateTime, Utc};
-
-use crate::{Error, Result};
 
 /// State of an account apart from a suspension.
 ///
@@ -252,14 +250,12 @@ pub fn transition(
 /// Storage form of an [`AccountState`]: the `users` columns that hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountColumns {
-    /// `account_state`.
-    pub state: AccountStateKind,
+    /// Whether the account is on the waitlist.
+    pub waitlisted: bool,
     /// `verified_at`.
     pub verified_at: Option<DateTime<Utc>>,
     /// `suspended_at`.
     pub suspended_at: Option<DateTime<Utc>>,
-    /// `suspended_from`.
-    pub suspended_from: Option<AccountStateKind>,
 }
 
 impl AccountState {
@@ -327,63 +323,30 @@ impl AccountState {
     /// Return the storage form of this state.
     #[must_use]
     pub fn columns(self) -> AccountColumns {
-        match self {
-            Self::Standing(standing) => AccountColumns {
-                state: standing.kind(),
-                verified_at: standing.verified_at(),
-                suspended_at: None,
-                suspended_from: None,
-            },
-            Self::Suspended {
-                suspended_at,
-                prior,
-            } => AccountColumns {
-                state: AccountStateKind::Suspended,
-                verified_at: prior.verified_at(),
-                suspended_at: Some(suspended_at),
-                suspended_from: Some(prior.kind()),
+        AccountColumns {
+            verified_at: self.verified_at(),
+            waitlisted: self.is_waitlisted(),
+            suspended_at: match self {
+                Self::Standing(_) => None,
+                Self::Suspended { suspended_at, .. } => Some(suspended_at),
             },
         }
     }
 
-    /// Fold the stored `users` columns into a state.
-    ///
-    /// This is the only reader of the stored account columns. It refuses a
-    /// name that it does not know and a column set that no state produces,
-    /// with [`Error::InvalidWaitlistStatus`].
-    pub fn from_columns(
-        state: &str,
+    /// Combine the three independent facts into the current account state.
+    #[must_use]
+    pub fn from_facts(
         verified_at: Option<DateTime<Utc>>,
+        waitlisted: bool,
         suspended_at: Option<DateTime<Utc>>,
-        suspended_from: Option<&str>,
-    ) -> Result<Self> {
-        let invalid = || {
-            Error::InvalidWaitlistStatus(format!(
-                "{state} (verified_at: {verified_at:?}, suspended_at: {suspended_at:?}, \
-                 suspended_from: {suspended_from:?})"
-            ))
-        };
-        let kind = AccountStateKind::parse(state).ok_or_else(invalid)?;
-        let standing = |kind: AccountStateKind| match (kind, verified_at) {
-            (AccountStateKind::Unverified, None) => Ok(Standing::Unverified),
-            (AccountStateKind::UnverifiedWaitlisted, None) => Ok(Standing::UnverifiedWaitlisted),
-            (AccountStateKind::VerifiedWaitlisted, Some(verified_at)) => {
-                Ok(Standing::VerifiedWaitlisted { verified_at })
-            }
-            (AccountStateKind::Active, Some(verified_at)) => Ok(Standing::Active { verified_at }),
-            _ => Err(invalid()),
-        };
-        match (kind, suspended_at, suspended_from) {
-            (AccountStateKind::Suspended, Some(suspended_at), Some(from)) => {
-                let from = AccountStateKind::parse(from).ok_or_else(invalid)?;
-                Ok(Self::Suspended {
-                    suspended_at,
-                    prior: standing(from)?,
-                })
-            }
-            (AccountStateKind::Suspended, _, _) => Err(invalid()),
-            (kind, None, None) => Ok(Self::Standing(standing(kind)?)),
-            _ => Err(invalid()),
+    ) -> Self {
+        let prior = Standing::from_holds(verified_at, waitlisted);
+        match suspended_at {
+            Some(suspended_at) => Self::Suspended {
+                suspended_at,
+                prior,
+            },
+            None => Self::Standing(prior),
         }
     }
 }
@@ -395,7 +358,7 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use ankh_types::{AccountStateKind, InactiveState};
+    use ankh_types::InactiveState;
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::{
@@ -585,43 +548,12 @@ mod tests {
     fn columns_round_trip() {
         for state in states() {
             let columns = state.columns();
-            let suspended_from = columns.suspended_from.map(AccountStateKind::as_str);
-            let folded = AccountState::from_columns(
-                columns.state.as_str(),
+            let folded = AccountState::from_facts(
                 columns.verified_at,
+                columns.waitlisted,
                 columns.suspended_at,
-                suspended_from,
-            )
-            .expect("fold columns");
-            assert_eq!(folded, state);
-        }
-    }
-
-    /// Stored account columns: state, verified, suspended, and prior state.
-    type Columns<'a> = (
-        &'a str,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        Option<&'a str>,
-    );
-
-    /// Proves the fold refuses column sets that no state produces.
-    #[test]
-    fn fold_refuses_inconsistent_columns() {
-        let cases: [Columns<'_>; 7] = [
-            ("waitlisted", None, None, None),
-            ("active", None, None, None),
-            ("unverified", Some(at(1)), None, None),
-            ("suspended", None, None, Some("unverified")),
-            ("suspended", None, Some(at(1)), None),
-            ("suspended", None, Some(at(1)), Some("suspended")),
-            ("active", Some(at(1)), Some(at(2)), None),
-        ];
-        for (state, verified_at, suspended_at, from) in cases {
-            assert!(
-                AccountState::from_columns(state, verified_at, suspended_at, from).is_err(),
-                "{state} {verified_at:?} {suspended_at:?} {from:?}"
             );
+            assert_eq!(folded, state);
         }
     }
 

@@ -2,7 +2,8 @@
 //
 // Package: ankh-web
 // Publish: crates.io
-// Workspace dependencies: ankh-constants, ankh-db, ankh-mail, ankh-names, ankh-types
+// Declared features: dev-auth, reports
+// Workspace dependencies: ankh-constants, ankh-core, ankh-db, ankh-mail, ankh-names, ankh-testdata (optional), ankh-types, pinpoint-types (optional)
 // Workspace dependents: ankh-cli (dev), ankh-demo
 
 //! Shared Ankh web services, extractors, routers, hooks, and audit seams.
@@ -16,12 +17,18 @@ use std::{
     sync::Arc,
 };
 
-use ankh_db::{AnkhDbPool, DeviceSession, Session, SysadminInfo, topics::TopicError};
+use ankh_core::{Accounts, Namespace, ProductAdapter};
+use ankh_db::{
+    AnkhDbPool, DeviceSession, Migration, Session, SysadminInfo,
+    jobs::{Kind, Outcome},
+    topics::TopicError,
+};
 use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
-use ankh_types::{DeviceSessionId, NamespaceId, SysadminId, UserId};
-use axum::{HeaderMap, Next, Request, Response, Router};
+use ankh_types::{DeviceSessionId, InactiveState, NamespaceId, SignupQuestion, SysadminId, UserId};
+use axum::{Extension, HeaderMap, Next, Request, Response, Router};
 use axum_core::{extract::FromRequestParts, response::into_response::IntoResponse};
 use chrono::{DateTime, Utc};
+use tokio_postgres::transaction::Transaction;
 use uuid::Uuid;
 
 /// Sink for admin audit events.
@@ -39,6 +46,9 @@ pub trait MailTransport: Send + Sync {
 
     /// Submit a single topic message.
     async fn send_topic(&self, _email: &TopicEmail) -> TopicOutcome {}
+
+    /// Classify one account submission. An untyped failure may hide acceptance.
+    async fn submit(&self, email: &Email) -> TopicOutcome {}
 
     /// Return the transport name if the backend supports topic mail.
     fn topic_transport(&self) -> Option<&'static str> {}
@@ -170,6 +180,8 @@ impl AdminError {
 
 impl From<TopicError> for AdminError {}
 
+impl From<ankh_core::Error> for AdminError {}
+
 impl From<ankh_db::delivery::Error> for AdminError {}
 
 impl From<tokio_postgres::Error> for AdminError {}
@@ -178,6 +190,49 @@ impl IntoResponse for AdminError {}
 
 /// Result type for admin API handlers.
 pub type AdminResult<T> = Result<T, AdminError>;
+
+/// Product routers and the shared state for product extensions and shutdown.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct Ankh {
+    /// Mount these routes beside product handlers.
+    pub router: Router,
+    /// Install this state as an Axum extension on the assembled router.
+    pub state: AnkhWebState,
+}
+
+impl Ankh {
+    /// Start a product definition.
+    pub fn builder(product: &'static str) -> AnkhBuilder;
+}
+
+/// Shared configuration for public, operator and worker interfaces.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[must_use]
+pub struct AnkhBuilder {/* private fields */}
+
+impl AnkhBuilder {
+    /// Supply a transactional adapter and the kinds of work it can enqueue.
+    pub fn adapter(self, adapter: impl 'static + ProductAdapter, required: &[Kind]) -> Self;
+
+    /// Check the product and its schema before serving any request.
+    pub async fn build(self, pool: AnkhDbPool, mail: MailState) -> Result<Ankh, BuildError>;
+
+    /// Set the web and account policy.
+    pub fn config(self, config: AnkhWebConfig) -> Self;
+
+    /// Permit a local HTTP origin and a database owned by the developer.
+    /// Production enforces HTTPS and a restricted database role by default.
+    pub fn development(self) -> Self;
+
+    /// Register a product worker.
+    pub fn job_handler(self, handler: impl 'static + Handler) -> Self;
+
+    /// Verify the product ledger and runtime grants before accepting requests.
+    pub fn migration(self, migration: Migration<'static>) -> Self;
+
+    /// Offer these topics in signed-in settings.
+    pub fn topics(self, topics: &[&'static str]) -> Self;
+}
 
 /// Shared Ankh web configuration.
 #[derive(
@@ -190,6 +245,14 @@ pub type AdminResult<T> = Result<T, AdminError>;
     swc_common::sync::single::Sync,
 )]
 pub struct AnkhWebConfig {
+    /// Public organization and invitation availability.
+    pub organizations: Organizations,
+    /// Use a product-specific admission operation in place of shared release.
+    pub product_release: bool,
+    /// Waitlist question offered at registration.
+    pub signup_question: Option<SignupQuestion>,
+    /// Disclosure to show before account closure. Absence disables closure.
+    pub closure_retention: Option<String>,
     /// Email dispatch settings.
     pub updates: UpdatesConfig,
     /// Cookie behavior.
@@ -209,6 +272,10 @@ pub struct AnkhWebConfig {
 pub struct AnkhWebState {/* private fields */}
 
 impl AnkhWebState {
+    /// Shared account operations for this product.
+    #[must_use]
+    pub fn accounts(&self) -> Accounts;
+
     /// Return the installed admin audit sink.
     #[must_use]
     pub fn admin_audit(&self) -> Arc<dyn AdminAudit>;
@@ -225,6 +292,10 @@ impl AnkhWebState {
     /// shutdown.
     pub async fn drain_updates(&self);
 
+    /// The builder requires exactly one handler for each enabled kind.
+    #[must_use]
+    pub fn has_job_handler(&self, kind: Kind) -> bool;
+
     /// Return the installed product hooks.
     #[must_use]
     pub fn hooks(&self) -> Arc<dyn ProductHooks>;
@@ -237,17 +308,27 @@ impl AnkhWebState {
     #[must_use]
     pub fn new(db_pool: AnkhDbPool, mail: MailState) -> Self;
 
-    /// Record a best-effort admin audit failure.
-    pub fn record_audit_failure(&self, label: impl Into<String>, error: impl Into<String>);
+    /// Trusted browser origin, from the configured public URL.
+    #[must_use]
+    pub fn origin(&self) -> &str;
 
-    /// Record a best-effort hook failure.
-    pub fn record_hook_failure(&self, label: impl Into<String>, error: impl Into<String>);
+    /// Count audit sink failures without storing the sink's message.
+    pub fn record_audit_failure(&self, _label: impl Into<String>, _error: impl Into<String>);
 
-    /// Return and clear recorded admin audit failures.
+    /// Record a best-effort hook failure without retaining caller data.
+    pub fn record_hook_failure(&self, label: impl Into<String>, _error: impl Into<String>);
+
+    /// Process one pending notification synchronously for a test or local run.
+    pub async fn run_mail_once(&self) -> ankh_db::Result<bool>;
+
+    /// Start bounded polling after migration and configuration checks.
+    pub fn start_workers(&self);
+
+    /// Return and clear the latest audit failure labels.
     #[must_use]
     pub fn take_audit_failures(&self) -> Vec<String>;
 
-    /// Return and clear recorded hook failures.
+    /// Return and clear the latest hook failure labels.
     #[must_use]
     pub fn take_hook_failures(&self) -> Vec<String>;
 
@@ -262,6 +343,10 @@ impl AnkhWebState {
     /// Return a copy of this state with product hooks installed.
     #[must_use]
     pub fn with_hooks(self, hooks: Arc<dyn ProductHooks>) -> Self;
+
+    /// Install a product handler before starting workers.
+    #[must_use]
+    pub fn with_job_handler(self, handler: Arc<dyn Handler>) -> Self;
 }
 
 /// Public API error type that can be converted into an HTTP response.
@@ -283,9 +368,17 @@ impl ApiError {
     #[must_use]
     pub fn conflict(message: impl Into<String>) -> Self;
 
+    /// A concurrent device login occupied the last slot.
+    #[must_use]
+    pub fn device_limit() -> Self;
+
     /// Create a 403 Forbidden error.
     #[must_use]
     pub fn forbidden(message: impl Into<String>) -> Self;
+
+    /// Reject an authenticated action on an inactive account.
+    #[must_use]
+    pub fn inactive(state: InactiveState) -> Self;
 
     /// Create a 500 Internal Server Error.
     #[must_use]
@@ -294,6 +387,10 @@ impl ApiError {
     /// Create a 404 Not Found error.
     #[must_use]
     pub fn not_found(message: impl Into<String>) -> Self;
+
+    /// Require a recent proof of identity before a sensitive write.
+    #[must_use]
+    pub fn reauth_required(message: impl Into<String>) -> Self;
 
     /// Create a 503 Service Unavailable error.
     #[must_use]
@@ -307,6 +404,8 @@ impl ApiError {
     #[must_use]
     pub fn unauthorized(message: impl Into<String>) -> Self;
 }
+
+impl From<ankh_core::Error> for ApiError {}
 
 impl IntoResponse for ApiError {}
 
@@ -323,6 +422,42 @@ where
 {
     type Rejection = ApiError;
 }
+
+/// Identify the account on a read that explicitly accepts either credential.
+/// A valid browser session wins even if a different device owner is present.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct BrowserOrDevice {
+    /// Immutable identifier of the authenticated account.
+    pub user_id: UserId,
+    /// Credential to which product permissions apply.
+    pub kind: CredentialKind,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for BrowserOrDevice {
+    type Rejection = ApiError;
+}
+
+/// An invalid product definition or incompatible database.
+#[derive(
+    Debug,
+    Display,
+    std::error::Error,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum BuildError {
+    /// A required setting is invalid.
+    #[error("invalid Ankh setting: {0}")]
+    Setting(&'static str),
+    /// A product job has no handler.
+    #[error("missing Ankh handler for {0:?}")]
+    MissingHandler(Kind),
+    /// Failed to load the Ankh schema.
+    #[error(transparent)]
+    Database(ankh_db::Error),
+}
+
+impl From<ankh_db::Error> for BuildError {}
 
 /// Cookie behavior for browser web sessions.
 #[derive(
@@ -341,6 +476,23 @@ pub struct CookieConfig {
     pub secure: bool,
 }
 
+/// The credential Ankh accepted for a mixed read.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum CredentialKind {
+    /// A web session cookie.
+    Browser,
+    /// A device bearer token.
+    Device,
+}
+
 /// Device authorization route configuration.
 #[derive(
     Clone,
@@ -352,14 +504,8 @@ pub struct CookieConfig {
     swc_common::sync::single::Sync,
 )]
 pub struct DeviceAuthConfig {
-    /// Browser login path used when a device authorize request has no web
-    /// session.
-    pub login_path: String,
-    /// Maximum active device sessions for each user, or `None` for no limit.
-    ///
-    /// Every device sign-in applies it: the code exchange, the password
-    /// login, and the browser device session. The default is
-    /// [`DEVICE_SESSION_LIMIT`].
+    /// Maximum active device sessions per account. The default is
+    /// [`DEVICE_SESSION_LIMIT`]. Use `None` for no limit.
     pub session_limit: Option<u32>,
 }
 
@@ -382,6 +528,8 @@ where
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
 )]
 pub struct DeviceSessionsRevoked {
+    /// Namespaces captured before revocation.
+    pub namespaces: Vec<Namespace>,
     /// User that owned the revoked sessions.
     pub user_id: UserId,
     /// Revoked device session IDs.
@@ -503,8 +651,6 @@ pub struct NamespaceStatusChanged {
     pub namespace: String,
     /// Whether the namespace is now suspended.
     pub suspended: bool,
-    /// Edge-visible generation after the update.
-    pub r#gen: i64,
 }
 
 /// No-op hook sink used by products that have no cleanup to run.
@@ -518,10 +664,40 @@ impl ProductHooks for NoopProductHooks {}
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
 )]
 pub struct OrgMemberRemoved {
+    /// Stable organization namespace identifier.
+    pub namespace_id: NamespaceId,
     /// Organization namespace name.
     pub namespace: String,
     /// Removed user ID.
     pub user_id: UserId,
+}
+
+/// Public organization routes. Operators retain access to existing data in
+/// every mode.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub enum Organizations {
+    /// Members can manage organizations and issue invitations.
+    #[default]
+    Enabled,
+    /// Outstanding invitations can be redeemed until they expire.
+    AcceptOnly,
+    /// No public organization routes.
+    Disabled,
+}
+
+impl Organizations {
+    /// Whether an invitation can be redeemed, including during signup.
+    #[must_use]
+    pub fn accepts_invites(self) -> bool;
 }
 
 /// Rate limits for public authentication, device exchange, and admin login
@@ -540,8 +716,7 @@ pub struct OrgMemberRemoved {
     swc_common::sync::single::Sync,
 )]
 pub struct RateLimitConfig {
-    /// Per-identifier login attempts allowed each minute (shared by web and
-    /// device login).
+    /// Per-identifier website login attempts allowed each minute.
     pub user_login_per_minute: NonZeroU32,
     /// Total login attempts allowed each minute across all identifiers.
     pub user_login_global_per_minute: NonZeroU32,
@@ -577,21 +752,19 @@ where
     type Rejection = never;
 }
 
-/// Extractor that requires a valid web session for a user who is neither
-/// waitlisted nor suspended.
-///
-/// Resolves the session like [`RequireSession`], then rejects with 403 when the
-/// account is waitlisted or suspended. An unverified account passes. Use this
-/// on product routes that a waitlisted user must not reach; use
-/// [`RequireSession`] for routes a waitlisted user still needs (e.g. `me`,
-/// `logout`, waitlist status).
+/// A verified, released account with a valid browser session.
 #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct RequireActiveUser(pub Session);
 
-impl<S> FromRequestParts<S> for RequireActiveUser
-where
-    S: Send + Sync,
-{
+impl<S: Send + Sync> FromRequestParts<S> for RequireActiveUser {
+    type Rejection = ApiError;
+}
+
+/// A signed-in account that has left the waitlist. Verification can be pending.
+#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct RequireReleasedUser(pub Session);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequireReleasedUser {
     type Rejection = ApiError;
 }
 
@@ -644,11 +817,16 @@ impl UpdatesConfig {
     pub fn from_env() -> Self;
 }
 
-/// Build the mountable Ankh admin router under `/admin/v1`.
-pub fn admin_router() -> Router;
-
 /// Extract a bearer token from request headers.
 pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError>;
+
+/// Protect browser routes, including HTML forms and multipart mutations.
+/// Mount bearer-only product APIs separately from this middleware.
+pub async fn browser_protection(
+    __arg0: Extension<AnkhWebState>,
+    request: Request,
+    next: Next,
+) -> Response;
 
 /// Mount settings for the single optional key chosen by the product.
 pub fn email_settings_router<S: 'static + Clone + Send + Sync>(key: &str) -> Router<S>;
@@ -661,13 +839,42 @@ pub fn email_settings_router_for_topics<S: 'static + Clone + Send + Sync>(
 /// Emit an audit event and record best-effort failures on shared state.
 pub async fn emit_admin_audit(state: &AnkhWebState, event: AdminAuditEvent);
 
-/// Build the mountable Ankh public API router.
-pub fn router<S>() -> Router<S>
-where
-    S: 'static + Clone + Send + Sync;
+/// Check the runtime grants, component versions, pause and designated operator.
+/// Return only status, even when credentials or connection settings are
+/// malformed.
+pub async fn private_check(migration: Migration<'_>) -> bool;
+
+/// Return the current Ankh request ID. A direct call outside HTTP starts a new
+/// operation.
+#[must_use]
+pub fn request_id() -> Uuid;
 
 /// Log route patterns only. A fallback request may contain a bearer token.
 pub async fn trace_request(request: Request, next: Next) -> Response;
+
+pub mod jobs {
+    //! Bounded worker loops. Topic sends always require a reviewed operator
+    //! request.
+
+    /// Product work uses immutable outbox identities and its own target locks.
+    #[async_trait]
+    pub trait Handler: Send + Sync {
+        /// Recheck ordering, limits and target generation under the job lock.
+        async fn eligible(&self, tx: &Transaction<'_>, target: Uuid) -> ankh_db::Result<bool>;
+
+        /// Perform one bounded operation after the claim commits.
+        async fn handle(&self, target: Uuid) -> Outcome;
+
+        /// Unique registration key.
+        fn kind(&self) -> Kind;
+
+        /// Only idempotent handlers may reclaim an expired attempt.
+        fn replay_expired(&self) -> bool {}
+    }
+
+    /// Run one product job with the handler's expiry policy.
+    pub async fn product(pool: &AnkhDbPool, handler: &dyn Handler) -> ankh_db::Result<bool>;
+}
 
 pub mod test_support {
     //! In-process router and application harness used by tests and the demo server.

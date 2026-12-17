@@ -6,6 +6,7 @@ use crate::{AnkhDb, Error, ParsedCursor, Result};
 
 pub mod account;
 pub mod device;
+pub mod identity;
 pub mod invite;
 pub mod namespace;
 pub mod org;

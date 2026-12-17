@@ -4,15 +4,16 @@ use std::time::Duration;
 
 use ankh_constants::{ADMIN_LIST_MAX_LIMIT, DEVICE_AUTH_GRANT_MAX_ATTEMPTS, DEVICE_SESSION_TTL};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use tokio_postgres::{GenericClient, Transaction};
 
 use super::{ListQuery, parse_cursor};
 use crate::{
     AnkhDb, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant, DeviceAuthGrantId,
     DeviceAuthGrantRequest, DevicePlatform, DeviceSession, DeviceSessionId, DeviceSessionStatus,
-    DeviceSessionSummary, Error, Result, UserId, fill_random, hash_secret, make_cursor,
-    pg::account::{ACCOUNT_COLUMNS, account_from_row},
+    DeviceSessionSummary, Error, Result, SessionId, UserDetail, UserId, fill_random, hash_secret,
+    make_cursor,
+    pg::user::{USER_DETAIL_COLUMNS, user_detail_from_row},
 };
 
 /// Number of random bytes used for auth codes and session tokens.
@@ -76,20 +77,44 @@ pub async fn create_device_auth_grant(
     db: &AnkhDb,
     request: DeviceAuthGrantRequest<'_>,
 ) -> Result<CreatedDeviceAuthGrant> {
-    delete_expired_device_auth_grants(db).await?;
+    create_grant(&**db.client, request).await
+}
 
+/// Lock the user before checking the authorizing cookie. Neither a stale
+/// cookie nor a session belonging to another account can issue a grant.
+pub async fn authorize_device_in(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    request: DeviceAuthGrantRequest<'_>,
+) -> Result<CreatedDeviceAuthGrant> {
+    let (user, _) = lock_user(tx, request.user_id).await?;
+    require_active(&user)?;
+    tx.query_opt(
+        "SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL
+                  AND expires_at>clock_timestamp() FOR UPDATE",
+        &[&session_id.0, &request.user_id.0],
+    )
+    .await?
+    .ok_or(Error::InvalidCredentials)?;
+    create_grant(tx, request).await
+}
+
+/// Issue a new one-time grant only to an existing account.
+async fn create_grant<C: GenericClient>(
+    client: &C,
+    request: DeviceAuthGrantRequest<'_>,
+) -> Result<CreatedDeviceAuthGrant> {
     let code = random_base64_url(TOKEN_BYTES)?;
     let code_hash = hash_secret(code.as_str());
     let ttl_seconds: i64 = request.ttl.as_secs().try_into().unwrap_or(i64::MAX);
 
-    let row = db
-        .client
+    let row = client
         .query_opt(
             "INSERT INTO device_auth_grants
                 (user_id, code_hash, code_challenge, state, redirect_port, device_name, platform, expires_at)
              SELECT $1, $2, $3, $4, $5, $6, $7,
-                CURRENT_TIMESTAMP + ($8::BIGINT * INTERVAL '1 second')
-             WHERE EXISTS (SELECT 1 FROM users WHERE id = $1)
+                clock_timestamp() + ($8::BIGINT * INTERVAL '1 second')
+             FROM users WHERE id=$1 AND suspended_at IS NULL FOR UPDATE
              RETURNING id",
             &[
                 &request.user_id.0,
@@ -122,72 +147,117 @@ pub async fn consume_device_auth_grant(
     let code_hash = hash_secret(code);
     let tx = db.client.transaction().await?;
 
+    let outcome = consume(&tx, &code_hash, code_verifier).await;
+    tx.commit().await?;
+    outcome
+}
+
+/// Recheck user eligibility before issuing. A failed verifier must still
+/// consume an attempt. A failed insert rolls back the grant consumption.
+pub async fn exchange_device_auth_grant(
+    db: &mut AnkhDb,
+    code: &str,
+    verifier: &str,
+    ttl: Duration,
+    limit: Option<u32>,
+) -> Result<(CreatedDeviceSession, UserDetail)> {
+    let code_hash = hash_secret(code);
+    let tx = db.client.transaction().await?;
+    let row = tx
+        .query_opt(
+            "SELECT user_id FROM device_auth_grants WHERE code_hash=$1",
+            &[&code_hash],
+        )
+        .await?
+        .ok_or_else(|| Error::DeviceAuthGrantMissing(code_hash.clone()))?;
+    let (user, _) = lock_user(&tx, UserId(row.get(0))).await?;
+    let grant = match consume(&tx, &code_hash, verifier).await {
+        Ok(grant) => grant,
+        Err(error) => {
+            tx.commit().await?;
+            return Err(error);
+        }
+    };
+    if grant.user_id != user.id {
+        return Err(Error::InvalidCredentials);
+    }
+    require_active(&user)?;
+    let session = insert_device(
+        &tx,
+        user.id,
+        &grant.device_name,
+        &grant.platform,
+        ttl,
+        limit,
+        "grant",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((session, user))
+}
+
+/// Lock by ID before looking at grants or counting device sessions.
+async fn lock_user(tx: &Transaction<'_>, id: UserId) -> Result<(UserDetail, bool)> {
+    let row = tx
+        .query_opt(
+            &format!(
+                "SELECT {USER_DETAIL_COLUMNS}, u.kind='operator_test' AS operator_test
+         FROM users u JOIN namespaces n ON n.id=u.namespace_id WHERE u.id=$1 FOR UPDATE OF u"
+            ),
+            &[&id.0],
+        )
+        .await?
+        .ok_or_else(|| Error::UserMissing(id.to_string()))?;
+    Ok((user_detail_from_row(&row)?, row.get("operator_test")))
+}
+
+/// Only active accounts may authorize devices.
+fn require_active(user: &UserDetail) -> Result<()> {
+    if let Some(inactive) = user.state.inactive_state() {
+        return Err(Error::AccountInactive(inactive));
+    }
+    Ok(())
+}
+
+/// Consume only on success or once the failed attempt limit is reached.
+async fn consume(tx: &Transaction<'_>, code_hash: &str, verifier: &str) -> Result<DeviceAuthGrant> {
     let row = tx
         .query_opt(
             "SELECT id, user_id, code_challenge, state, redirect_port, device_name, platform,
-                    attempts, created_at, expires_at, consumed_at
-             FROM device_auth_grants
-             WHERE code_hash = $1
-             FOR UPDATE",
+                attempts, created_at, expires_at, consumed_at, expires_at<=clock_timestamp()
+         FROM device_auth_grants WHERE code_hash=$1 FOR UPDATE",
             &[&code_hash],
         )
-        .await?;
-
-    let Some(row) = row else {
-        tx.commit().await?;
-        return Err(Error::DeviceAuthGrantMissing(code_hash));
-    };
-
-    let expires_at: DateTime<Utc> = row.get(9);
-    let consumed_at: Option<DateTime<Utc>> = row.get(10);
-    let attempts: i32 = row.get(7);
-
-    if consumed_at.is_some() {
-        tx.commit().await?;
-        return Err(Error::DeviceAuthGrantConsumed(code_hash));
-    }
-
-    if expires_at <= Utc::now() {
-        tx.commit().await?;
-        return Err(Error::DeviceAuthGrantExpired(code_hash));
-    }
-
-    if attempts >= max_grant_attempts() {
-        tx.execute(
-            "UPDATE device_auth_grants SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1",
-            &[&row.get::<_, uuid::Uuid>(0)],
-        )
-        .await?;
-        tx.commit().await?;
-        return Err(Error::DeviceAuthGrantAttemptsExceeded(code_hash));
-    }
-
-    let expected = row.get::<_, String>(2);
-    let actual = pkce_challenge(code_verifier);
-    if actual != expected {
-        let next_attempts = attempts.saturating_add(1);
-        let reached_limit = next_attempts >= max_grant_attempts();
-        tx.execute(
-            "UPDATE device_auth_grants
-             SET attempts = $2,
-                 consumed_at = CASE WHEN $3 THEN CURRENT_TIMESTAMP ELSE consumed_at END
-             WHERE id = $1",
-            &[&row.get::<_, uuid::Uuid>(0), &next_attempts, &reached_limit],
-        )
-        .await?;
-        tx.commit().await?;
-        return Err(Error::DeviceAuthGrantInvalidVerifier(code_hash));
-    }
-
-    tx.execute(
-        "UPDATE device_auth_grants SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1",
-        &[&row.get::<_, uuid::Uuid>(0)],
-    )
-    .await?;
-
-    tx.commit().await?;
+        .await?
+        .ok_or_else(|| Error::DeviceAuthGrantMissing(code_hash.into()))?;
     let mut grant = device_grant_from_row(&row);
-    grant.consumed_at = Some(Utc::now());
+    if grant.consumed_at.is_some() {
+        return Err(Error::DeviceAuthGrantConsumed(code_hash.into()));
+    }
+    if row.get(11) {
+        return Err(Error::DeviceAuthGrantExpired(code_hash.into()));
+    }
+    if grant.attempts >= max_grant_attempts() {
+        return Err(Error::DeviceAuthGrantAttemptsExceeded(code_hash.into()));
+    }
+    if grant.code_challenge != pkce_challenge(verifier) {
+        tx.execute(
+            "UPDATE device_auth_grants SET attempts=attempts+1,
+            consumed_at=CASE WHEN attempts+1 >= $2 THEN clock_timestamp() END WHERE id=$1",
+            &[&grant.id.0, &max_grant_attempts()],
+        )
+        .await?;
+        return Err(Error::DeviceAuthGrantInvalidVerifier(code_hash.into()));
+    }
+    let row = tx
+        .query_opt(
+            "UPDATE device_auth_grants SET consumed_at=clock_timestamp()
+        WHERE id=$1 AND expires_at>clock_timestamp() RETURNING consumed_at",
+            &[&grant.id.0],
+        )
+        .await?
+        .ok_or_else(|| Error::DeviceAuthGrantExpired(code_hash.into()))?;
+    grant.consumed_at = Some(row.get(0));
     Ok(grant)
 }
 
@@ -202,32 +272,37 @@ pub async fn create_device_session(
     platform: &DevicePlatform,
     ttl: Duration,
     limit: Option<u32>,
+    operator: bool,
+) -> Result<CreatedDeviceSession> {
+    let tx = db.client.transaction().await?;
+    let (user, test) = lock_user(&tx, user_id).await?;
+    if operator && !test {
+        return Err(Error::PermissionDenied(
+            "device issuance requires an operator test account".into(),
+        ));
+    }
+    if operator || user.state.is_suspended() {
+        require_active(&user)?;
+    }
+    let method = if operator { "operator" } else { "fixture" };
+    let result = insert_device(&tx, user_id, device_name, platform, ttl, limit, method).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Check the configured count after locking the account.
+async fn insert_device(
+    tx: &Transaction<'_>,
+    user_id: UserId,
+    device_name: &str,
+    platform: &DevicePlatform,
+    ttl: Duration,
+    limit: Option<u32>,
+    method: &str,
 ) -> Result<CreatedDeviceSession> {
     let token = random_base64_url(TOKEN_BYTES)?;
     let token_hash = hash_secret(token.as_str());
     let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
-
-    let tx = db.client.transaction().await?;
-
-    // Lock the user row to serialize concurrent sign-ins against the session
-    // limit.
-    let user_exists = tx
-        .query_opt(
-            "SELECT 1 FROM users WHERE id = $1 FOR UPDATE",
-            &[&user_id.0],
-        )
-        .await?
-        .is_some();
-    if !user_exists {
-        return Err(Error::UserMissing(user_id.to_string()));
-    }
-
-    tx.execute(
-        "DELETE FROM device_sessions
-         WHERE user_id = $1 AND expires_at <= CURRENT_TIMESTAMP",
-        &[&user_id.0],
-    )
-    .await?;
 
     if let Some(limit) = limit {
         let active_count: i64 = tx
@@ -236,7 +311,7 @@ pub async fn create_device_session(
                  FROM device_sessions
                  WHERE user_id = $1
                    AND revoked_at IS NULL
-                   AND expires_at > CURRENT_TIMESTAMP",
+                   AND expires_at > clock_timestamp()",
                 &[&user_id.0],
             )
             .await?
@@ -249,22 +324,21 @@ pub async fn create_device_session(
     let row = tx
         .query_one(
             "INSERT INTO device_sessions
-                (user_id, token_hash, device_name, platform, expires_at)
-             VALUES ($1, $2, $3, $4,
-                CURRENT_TIMESTAMP + ($5::BIGINT * INTERVAL '1 second'))
+                (user_id, token_hash, device_name, platform, issuance_method,expires_at)
+             VALUES ($1, $2, $3, $4,$6,
+                clock_timestamp() + ($5::BIGINT * INTERVAL '1 second'))
              RETURNING id, user_id, device_name, platform, created_at, last_used_at, expires_at, revoked_at",
             &[
                 &user_id.0,
                 &token_hash,
                 &device_name,
                 &platform.as_str(),
-                &ttl_seconds,
+                &ttl_seconds,&method,
             ],
         )
         .await?;
 
     let session = device_session_from_row(&row);
-    tx.commit().await?;
     Ok(CreatedDeviceSession { session, token })
 }
 
@@ -276,49 +350,25 @@ pub async fn create_device_session(
 /// refused as revoked.
 pub async fn validate_device_session(db: &AnkhDb, token: &str) -> Result<DeviceSession> {
     let token_hash = hash_secret(token);
-    let row = db
-        .client
-        .query_opt(
-            format!(
-                "SELECT s.id, s.expires_at, s.revoked_at, {ACCOUNT_COLUMNS}
-                 FROM device_sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.token_hash = $1"
-            )
-            .as_str(),
-            &[&token_hash],
-        )
-        .await?;
-
-    let row = row.ok_or_else(|| Error::DeviceSessionMissing(token_hash.clone()))?;
-    let id: uuid::Uuid = row.get(0);
-    let expires_at: DateTime<Utc> = row.get(1);
-    let revoked_at: Option<DateTime<Utc>> = row.get(2);
-    let state = account_from_row(&row, 3)?;
-
-    if revoked_at.is_some() || state.is_suspended() {
-        return Err(Error::DeviceSessionRevoked(token_hash));
+    let seconds = i64::try_from(DEVICE_SESSION_TTL.as_secs()).unwrap_or(i64::MAX);
+    let row=db.client.query_opt(
+        "UPDATE device_sessions d SET last_used_at=clock_timestamp(),
+             expires_at=clock_timestamp()+$2::bigint*interval '1 second'
+         FROM users u WHERE d.token_hash=$1 AND d.user_id=u.id AND u.suspended_at IS NULL
+           AND d.revoked_at IS NULL AND d.expires_at>clock_timestamp()
+         RETURNING d.id,d.user_id,d.device_name,d.platform,d.created_at,d.last_used_at,d.expires_at,d.revoked_at",
+        &[&token_hash,&seconds]).await?;
+    if let Some(row) = row {
+        return Ok(device_session_from_row(&row));
     }
-    if expires_at <= Utc::now() {
-        return Err(Error::DeviceSessionExpired(token_hash));
-    }
-
-    let ttl_seconds: i64 = DEVICE_SESSION_TTL.as_secs().try_into().unwrap_or(i64::MAX);
-    let row = db
-        .client
-        .query_opt(
-            "UPDATE device_sessions
-             SET last_used_at = CURRENT_TIMESTAMP,
-                 expires_at = CURRENT_TIMESTAMP + ($2::BIGINT * INTERVAL '1 second')
-             WHERE id = $1 AND revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP
-             RETURNING id, user_id, device_name, platform, created_at, last_used_at, expires_at, revoked_at",
-            &[&id, &ttl_seconds],
-        )
-        .await?;
-
-    // A revocation between the read and the update leaves no row to update.
-    row.as_ref()
-        .map(device_session_from_row)
-        .ok_or(Error::DeviceSessionRevoked(token_hash))
+    let row=db.client.query_opt(
+        "SELECT revoked_at IS NULL AND expires_at<=clock_timestamp() FROM device_sessions WHERE token_hash=$1",
+        &[&token_hash]).await?;
+    Err(match row {
+        None => Error::DeviceSessionMissing(token_hash),
+        Some(row) if row.get(0) => Error::DeviceSessionExpired(token_hash),
+        Some(_) => Error::DeviceSessionRevoked(token_hash),
+    })
 }
 
 /// List active device sessions for a given user.
@@ -333,7 +383,7 @@ pub async fn list_device_sessions_for_user(
              FROM device_sessions
              WHERE user_id = $1
                AND revoked_at IS NULL
-               AND expires_at > CURRENT_TIMESTAMP
+               AND expires_at > clock_timestamp()
              ORDER BY created_at DESC, id DESC",
             &[&user_id.0],
         )
@@ -365,11 +415,19 @@ pub async fn revoke_device_session(
     id: DeviceSessionId,
     user_id: UserId,
 ) -> Result<()> {
-    let updated = db
-        .client
+    revoke_device_session_in(db.client(), id, user_id).await
+}
+
+/// Revoke a device in the same transaction as product cleanup.
+pub async fn revoke_device_session_in<C: GenericClient>(
+    client: &C,
+    id: DeviceSessionId,
+    user_id: UserId,
+) -> Result<()> {
+    let updated = client
         .execute(
             "UPDATE device_sessions
-             SET revoked_at = CURRENT_TIMESTAMP
+             SET revoked_at = clock_timestamp()
              WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
             &[&id.0, &user_id.0],
         )
@@ -383,16 +441,27 @@ pub async fn revoke_device_session(
 }
 
 /// Revoke all device sessions for the supplied user.
-pub async fn revoke_all_device_sessions(db: &AnkhDb, user_id: UserId) -> Result<u64> {
-    let updated = db
-        .client
+pub async fn revoke_all_device_sessions(db: &mut AnkhDb, user_id: UserId) -> Result<u64> {
+    let tx = db.client.transaction().await?;
+    tx.execute(
+        "UPDATE users SET credential_revision=credential_revision+1 WHERE id=$1",
+        &[&user_id.0],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE device_auth_grants SET consumed_at=clock_timestamp()
+                WHERE user_id=$1 AND consumed_at IS NULL",
+        &[&user_id.0],
+    )
+    .await?;
+    let updated = tx
         .execute(
-            "UPDATE device_sessions
-             SET revoked_at = CURRENT_TIMESTAMP
-             WHERE user_id = $1 AND revoked_at IS NULL",
+            "UPDATE device_sessions SET revoked_at=clock_timestamp()
+                WHERE user_id=$1 AND revoked_at IS NULL",
             &[&user_id.0],
         )
         .await?;
+    tx.commit().await?;
     Ok(updated)
 }
 
@@ -424,11 +493,11 @@ pub async fn list_device_sessions(
     }
     match status {
         Some(DeviceSessionStatus::Active) => {
-            query.and_raw("s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP");
+            query.and_raw("s.revoked_at IS NULL AND s.expires_at > clock_timestamp()");
         }
         Some(DeviceSessionStatus::Revoked) => query.and_raw("s.revoked_at IS NOT NULL"),
         Some(DeviceSessionStatus::Expired) => {
-            query.and_raw("s.revoked_at IS NULL AND s.expires_at <= CURRENT_TIMESTAMP");
+            query.and_raw("s.revoked_at IS NULL AND s.expires_at <= clock_timestamp()");
         }
         None => {}
     }
@@ -469,7 +538,7 @@ pub async fn revoke_device_session_by_id(db: &AnkhDb, id: DeviceSessionId) -> Re
     let updated = db
         .client
         .execute(
-            "UPDATE device_sessions SET revoked_at = CURRENT_TIMESTAMP
+            "UPDATE device_sessions SET revoked_at = clock_timestamp()
              WHERE id = $1 AND revoked_at IS NULL",
             &[&id.0],
         )
@@ -480,17 +549,4 @@ pub async fn revoke_device_session_by_id(db: &AnkhDb, id: DeviceSessionId) -> Re
     }
 
     Ok(())
-}
-
-/// Remove expired or consumed device auth grants.
-async fn delete_expired_device_auth_grants(db: &AnkhDb) -> Result<u64> {
-    let deleted = db
-        .client
-        .execute(
-            "DELETE FROM device_auth_grants
-             WHERE expires_at <= CURRENT_TIMESTAMP OR consumed_at IS NOT NULL",
-            &[],
-        )
-        .await?;
-    Ok(deleted)
 }

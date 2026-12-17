@@ -76,6 +76,17 @@ pub(super) async fn doctor(Extension(state): Extension<AnkhWebState>) -> Reply {
     let branding = mail.branding();
     let mut result = json!({"host":host(&state).unwrap_or_default(),"origin":mail.link_url(""),"public_link_origin":mail.link_url(""),"product":branding.app_name,
  "schema_version":version,"transport":mail.topic_transport(),"sender":branding.sender,"test_user_id":cfg.test_user_id,"min_interval_ms":cfg.min_interval_ms,"max_attempts":cfg.max_attempts,"missing":blockers(&state),"mode":"off","revision":0});
+    if version >= Some(5) {
+        result["paused"] = json!(
+            db.client()
+                .query_one(
+                    "SELECT coalesce((SELECT paused FROM worker_control WHERE id=1),true)",
+                    &[]
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        );
+    }
     if version >= Some(4) {
         result["open_work"] = db
             .client()
@@ -93,7 +104,7 @@ pub(super) async fn doctor(Extension(state): Extension<AnkhWebState>) -> Reply {
         result["test_user_active"] = json!(
             db.client()
                 .query_opt(
-                    "SELECT FROM users WHERE id=$1 AND account_state='active'",
+                    "SELECT FROM account_standing WHERE id=$1 AND account_state='active'",
                     &[&id]
                 )
                 .await?
@@ -480,6 +491,7 @@ pub(super) async fn step(
         },
     )
     .await?;
+    let waiting = matches!(&claim, Claim::Wait);
     let (recipient_id, outcome, submitted) = match claim {
         Claim::Send(mail) => (
             Some(mail.recipient),
@@ -501,8 +513,8 @@ pub(super) async fn step(
         recipient_id,
         outcome,
         submitted,
-        pending: row.try_get(0)?,
+        pending: waiting || row.try_get::<_, bool>(0)?,
         next_claim_at: Some(row.try_get::<_, DateTime<Utc>>(1)?.to_rfc3339()),
-        wait_ms: row.try_get::<_, i64>(2)? as u64,
+        wait_ms: (row.try_get::<_, i64>(2)? as u64).max(u64::from(waiting)),
     }))
 }

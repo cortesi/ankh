@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ts_rs::TS;
 
+use crate::AccountStateKind;
+
 /// Platform identifier for generic device sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, TS)]
 #[ts(type = "string")]
@@ -79,14 +81,14 @@ impl<'de> Deserialize<'de> for DevicePlatform {
 /// Lightweight user info returned from auth endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct UserInfo {
+    /// Stable ID of the displayed account.
+    pub id: String,
     /// User's unique username.
     pub username: String,
     /// User email address.
     pub email: String,
-    /// Whether the email has been verified.
-    pub email_verified: bool,
-    /// Whether the account is currently waitlisted.
-    pub waitlisted: bool,
+    /// Current verification, waitlist and suspension state.
+    pub state: AccountStateKind,
 }
 
 /// Response body for the current auth identity endpoint.
@@ -109,6 +111,10 @@ pub struct SignupRequest {
     pub invite_token: Option<String>,
     /// Optional organization invite token.
     pub org_invite_token: Option<String>,
+    /// Key of the waitlist question shown on the form.
+    pub question_key: Option<String>,
+    /// Answer to the waitlist question.
+    pub answer: Option<String>,
 }
 
 /// Request body for user login.
@@ -125,9 +131,63 @@ pub struct LoginRequest {
 pub struct WaitlistStatusResponse {
     /// Whether waitlist mode is currently enabled.
     pub waitlist_enabled: bool,
+    /// Current question when waitlisting applies.
+    pub question: Option<SignupQuestion>,
 }
 
-/// Request body for email verification.
+/// Delivery progress and server-enforced wait before requesting another link.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct VerificationStatus {
+    /// Latest delivery state, or verified once the link has been redeemed.
+    pub state: String,
+    /// Whole seconds until a new request is allowed.
+    pub resend_after_seconds: u32,
+}
+
+/// Waitlist question shown at signup.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct SignupQuestion {
+    /// Stable identifier.
+    pub key: String,
+    /// Question text.
+    pub prompt: String,
+    /// Optional explanation.
+    pub help: Option<String>,
+    /// Maximum number of Unicode code points.
+    pub limit: u32,
+    /// Whether the form requires a nonempty answer.
+    pub required: bool,
+}
+
+/// Current answer or a replacement for the same question.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct SignupAnswer {
+    /// Key of the displayed question.
+    pub question_key: String,
+    /// Empty to clear an optional answer.
+    pub answer: String,
+}
+
+/// Verify the email address and optionally resume the initiating browser tab.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct VerifyEmailRequest {
+    /// Single-use verification token.
+    pub token: String,
+    /// Opaque action ID from the tab that requested verification.
+    #[ts(optional = nullable)]
+    pub request: Option<String>,
+}
+
+/// Result of verifying an address. The browser must still obtain confirmation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, TS)]
+pub struct VerifyEmailResponse {
+    /// True when the current browser session belongs to the verified account.
+    pub matched_session: bool,
+    /// Local confirmation page in the initiating browser, if still available.
+    pub next_step: Option<String>,
+}
+
+/// Token for an invitation or address change.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 pub struct VerificationRequest {
     /// Raw verification token.
@@ -255,18 +315,6 @@ pub struct DeviceSessionInfo {
     pub expires_at: String,
 }
 
-/// Response body for minting a device session from an authenticated web
-/// session.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
-pub struct CreateDeviceSessionResponse {
-    /// Raw bearer token returned once.
-    pub token: String,
-    /// Device label associated with the session.
-    pub device_name: String,
-    /// When the token expires.
-    pub expires_at: String,
-}
-
 /// Query parameters for the browser device authorization flow.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct DeviceAuthorizationRequest {
@@ -282,15 +330,43 @@ pub struct DeviceAuthorizationRequest {
     pub platform: DevicePlatform,
 }
 
-/// Device authorization grant details returned internally by services.
+/// Browser-bound request to accept an organization invitation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct PendingInvitation {
+    /// Opaque reference to the pending action.
+    pub request: String,
+}
+
+/// Current display and confirmation data for a pending device request.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct DeviceAuthorizationDetails {
+    /// Display name supplied by the application.
+    pub device_name: String,
+    /// Platform supplied by the application.
+    pub platform: DevicePlatform,
+    /// Current browser account, if signed in.
+    pub account: Option<UserInfo>,
+    /// Whether the account has exhausted its device slots.
+    pub at_limit: bool,
+    /// Proof bound to this request and the current eligible web session.
+    pub confirmation: Option<String>,
+}
+
+/// Explicit approval of the displayed account and device.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfirmationRequest {
+    /// Opaque reference to the pending action.
+    pub request: String,
+    /// Proof from the most recent display of the request.
+    pub confirmation: String,
+}
+
+/// Server-generated destination after device approval.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct DeviceAuthorizationResponse {
-    /// Raw one-time authorization code.
-    pub code: String,
     /// Loopback callback URL.
     pub callback_url: String,
-    /// When the grant expires.
-    pub expires_at: DateTime<Utc>,
 }
 
 /// Request body for exchanging a device authorization code.
@@ -305,6 +381,10 @@ pub struct DeviceTokenRequest {
 /// Response body for a device authorization token exchange.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct DeviceTokenResponse {
+    /// Identifier of the issued device session.
+    pub session_id: String,
+    /// Account authenticated by the exchange.
+    pub account: UserInfo,
     /// Raw bearer token returned once.
     pub token: String,
     /// Human-readable device name.
@@ -364,10 +444,14 @@ mod tests {
     fn waitlist_status_response_serializes_object_envelope() {
         let payload = WaitlistStatusResponse {
             waitlist_enabled: true,
+            question: None,
         };
         let serialized = serde_json::to_value(&payload).expect("serialize waitlist status");
 
-        assert_eq!(serialized, json!({ "waitlist_enabled": true }));
+        assert_eq!(
+            serialized,
+            json!({ "waitlist_enabled": true, "question":null })
+        );
         assert_eq!(
             serde_json::from_value::<WaitlistStatusResponse>(serialized)
                 .expect("deserialize waitlist status"),

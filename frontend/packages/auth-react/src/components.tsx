@@ -1,5 +1,24 @@
-import type { DeviceSessionInfo, InviteInfo, MemberInfo, OrgInfo } from "@ankh/types";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { isVerified, isWaitlisted } from "./standing";
+import {
+  useCleanLink,
+  invitePath,
+  resume,
+  rememberRequest,
+  forgetRequest,
+  pendingRequest,
+} from "./links";
+import { answerError, SignupQuestionField } from "./question";
+import type {
+  UserInfo,
+  WaitlistStatusResponse,
+  VerificationStatus,
+  VerifyEmailResponse,
+  DeviceSessionInfo,
+  InviteInfo,
+  MemberInfo,
+  OrgInfo,
+} from "@ankh/types";
+import { useEffect, useState, useRef, type FormEvent, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import {
@@ -24,9 +43,9 @@ import {
   TableRow,
 } from "@ankh/ui";
 
-import { type AnkhApi, asMessage } from "./api";
+import { ApiError, type AnkhApi, asMessage } from "./api";
 import { useOptionalAuth } from "./auth-context";
-import { useAnkhApi, useAuth, useCurrentOrg } from "./context";
+import { useAnkhApi, useAuth, useCurrentOrg, notifySessionChange } from "./context";
 import {
   ORG_DISPLAY_NAME_MAX_LENGTH,
   normalizeName,
@@ -79,24 +98,57 @@ export interface NewOrgFormProps {
 }
 
 export interface SignupPageProps extends SharedPageProps {
+  initialEmail?: string;
+  waitlistTitle?: string;
+  waitlistDescription?: ReactNode;
+  onComplete?: (user: UserInfo) => string;
+
   /** Namespace names that the product reserves beyond Ankh's shared list. */
   reservedNames?: readonly string[];
 }
 
 export interface VerificationBannerProps {
+  resendId?: string;
   className?: string;
   notify?: Notify;
 }
 
-const verificationRequests = new WeakMap<AnkhApi, Map<string, Promise<"success" | "error">>>();
+type VerificationResult = "idle" | "error" | "unavailable" | VerifyEmailResponse;
+const verificationRequests = new WeakMap<AnkhApi, Map<string, Promise<VerificationResult>>>();
 
-function getVerificationRequests(api: AnkhApi) {
-  let requests = verificationRequests.get(api);
-  if (!requests) {
-    requests = new Map<string, Promise<"success" | "error">>();
-    verificationRequests.set(api, requests);
+function verify(api: AnkhApi, token: string, refresh?: () => Promise<void>) {
+  let inFlight = verificationRequests.get(api);
+  if (!inFlight) {
+    inFlight = new Map();
+    verificationRequests.set(api, inFlight);
   }
-  return requests;
+  const existing = inFlight.get(token);
+  if (existing) return existing;
+  const request = pendingRequest();
+  const result = api.auth
+    .verifyEmail({ token, request })
+    .then(
+      async (response) => {
+        notifySessionChange();
+        await refresh?.();
+        const next = response.next_step;
+        const shouldResume =
+          request &&
+          pendingRequest() === request &&
+          response.matched_session &&
+          (next === invitePath(request) ||
+            next === "/authorize-device?request=" + encodeURIComponent(request));
+        if (request && response.matched_session) forgetRequest(request);
+        return { ...response, next_step: shouldResume ? next : null };
+      },
+      (caught) =>
+        caught instanceof ApiError && caught.status === 503
+          ? ("unavailable" as const)
+          : ("error" as const),
+    )
+    .finally(() => inFlight.delete(token));
+  inFlight.set(token, result);
+  return result;
 }
 
 export function DefaultFrame({ children, description, title }: FrameProps) {
@@ -119,9 +171,9 @@ export function LoginPage({
   resolveRedirect = defaultResolveRedirect(dashboardPath, loginPath),
   signupPath = "/signup",
 }: SharedPageProps) {
-  const { login, user } = useAuth();
+  const { login, user, isLoading } = useAuth();
   const location = useLocation();
-  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
   const [searchParams] = useSearchParams();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -162,15 +214,14 @@ export function LoginPage({
               return;
             }
             setError(null);
+            if (busy || isLoading) return;
+            setBusy(true);
             try {
               await login(email, password);
-              if (isServerPath(destination)) {
-                window.location.assign(destination);
-              } else {
-                navigate(destination);
-              }
             } catch (caught) {
               setError(asMessage(caught));
+            } finally {
+              setBusy(false);
             }
           }}
         >
@@ -196,11 +247,19 @@ export function LoginPage({
               />
             </Field>
           </FieldGroup>
-          <Button id="login-submit" type="submit">
+          <Button id="login-submit" disabled={busy || isLoading} type="submit">
             Log in
           </Button>
           <nav className="ankh-auth-links">
-            <Link to={signupPath}>Need an account?</Link>
+            <Link
+              to={
+                destination.startsWith("/accept-org-invite?")
+                  ? destination
+                  : resume(signupPath, destination)
+              }
+            >
+              Need an account?
+            </Link>
             <Link to={forgotPasswordPath}>Forgot password?</Link>
           </nav>
         </form>
@@ -209,103 +268,177 @@ export function LoginPage({
   });
 }
 
-export function SignupPage({
-  dashboardPath = "/dashboard",
-  frame = DefaultFrame,
-  loginPath = "/login",
-  reservedNames = [],
-}: SignupPageProps) {
-  const api = useAnkhApi();
-  const { signup, user } = useAuth();
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const [waitlistEnabled, setWaitlistEnabled] = useState(false);
+function useRegistration({ reservedNames = [], initialEmail = "" }: SignupPageProps) {
+  const { auth } = useAnkhApi();
+  const { signup, isLoading } = useAuth();
+  const [params] = useSearchParams();
+  const [status, setStatus] = useState<WaitlistStatusResponse | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [failed, setFailed] = useState(false);
   const [username, setUsername] = useState("");
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [answer, setAnswer] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [waitlistedEmail, setWaitlistedEmail] = useState<string | null>(null);
-
+  const [busy, setBusy] = useState(false);
+  const [created, setCreated] = useState<UserInfo | null>(null);
+  const invite = params.get("invite");
+  const organization = params.get("organization");
+  const waiting = !!status?.waitlist_enabled && !invite && !organization;
+  const question = waiting ? (status?.question ?? null) : null;
   useEffect(() => {
     let current = true;
-    void api.auth
-      .getWaitlistStatus()
-      .then((enabled) => {
+    void auth.getWaitlistStatus().then(
+      (result) => {
         if (current) {
-          setWaitlistEnabled(enabled);
+          setStatus(result);
+          setFailed(false);
         }
-      })
-      .catch(() => {
+      },
+      (caught) => {
         if (current) {
-          setWaitlistEnabled(false);
+          setFailed(true);
+          setError(asMessage(caught));
         }
-      });
+      },
+    );
     return () => {
       current = false;
     };
-  }, [api]);
+  }, [auth, retry]);
+  function reload() {
+    setFailed(false);
+    setStatus(null);
+    setRetry((i) => i + 1);
+  }
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !status || isLoading) return;
+    const problems = [
+      ["signup-email", validateEmail(email)],
+      ["signup-username", validateUsername(username, reservedNames)],
+      ["signup-password", validatePassword(password)],
+      ["signup-confirm-password", password !== confirmPassword ? "Passwords do not match" : null],
+      ["signup-note", answerError(question, answer)],
+    ] as const;
+    for (const [field, problem] of problems) {
+      if (problem) {
+        document.getElementById(field)?.focus();
+        setError(problem);
+        return;
+      }
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const account = await signup({
+        username: normalizeName(username),
+        email: email.trim().toLowerCase(),
+        password,
+        invite_token: invite,
+        org_invite_token: organization,
+        question_key: question?.key ?? null,
+        answer: question ? answer.trim() : null,
+      });
+      if (organization) forgetRequest(organization);
+      setCreated(account);
+    } catch (caught) {
+      setError(asMessage(caught));
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+  return {
+    username,
+    setUsername,
+    email,
+    setEmail,
+    password,
+    setPassword,
+    confirmPassword,
+    setConfirmPassword,
+    answer,
+    setAnswer,
+    error,
+    busy: busy || !status || isLoading,
+    failed,
+    waiting,
+    question,
+    created,
+    submit,
+    reload,
+    organization,
+  };
+}
 
-  if (waitlistedEmail) {
+export function SignupPage(props: SignupPageProps) {
+  const {
+    dashboardPath = "/dashboard",
+    frame = DefaultFrame,
+    loginPath = "/login",
+    waitlistTitle,
+    waitlistDescription,
+    onComplete,
+  } = props;
+  const { user } = useAuth();
+  const [params] = useSearchParams();
+  useCleanLink();
+  const controller = useRegistration(props);
+  const {
+    email,
+    setEmail,
+    username,
+    setUsername,
+    password,
+    setPassword,
+    confirmPassword,
+    setConfirmPassword,
+    waiting,
+    question,
+    created,
+    organization,
+  } = controller;
+  const redirect = resolveSafeRedirect(params.get("redirect"), "", loginPath);
+  if (
+    [params.has("invite"), params.has("org_invite"), params.has("organization")].filter(Boolean)
+      .length > 1
+  )
     return frame({
-      title: "Check your email",
-      children: <WaitlistConfirmEmail email={waitlistedEmail} />,
+      title: "Conflicting invitations",
+      children: <Alert variant="error">Open one invitation at a time.</Alert>,
     });
+  if (params.has("org_invite")) return <AcceptOrgInvitePage {...props} />;
+  if (created || user) {
+    const account = user ?? created!;
+    if (!created && organization) return <Navigate replace to={invitePath(organization)} />;
+    if (!redirect && !onComplete && created && isWaitlisted(account) && !isVerified(account))
+      return frame({
+        title: "Check your email",
+        children: <WaitlistConfirmEmail email={account.email} />,
+      });
+    const path = redirect || onComplete?.(account) || dashboardPath;
+    return isServerPath(path) ? <ServerRedirect to={path} /> : <Navigate replace to={path} />;
   }
-
-  if (user) {
-    return <Navigate replace to={dashboardPath} />;
-  }
-
-  const inviteToken = searchParams.get("invite");
-  const orgInviteToken = searchParams.get("org_invite");
-
+  const loginTarget = organization ? invitePath(organization) : redirect;
   return frame({
-    title: "Create account",
+    title: waiting && waitlistTitle ? waitlistTitle : "Create account",
+    description: waiting ? waitlistDescription : null,
     children: (
       <>
-        {waitlistEnabled && !inviteToken ? (
+        {waiting && !waitlistDescription ? (
           <Alert>
             Signups are waitlisted right now. Create an account and confirm your email to join the
-            waitlist. We'll email you when your spot is ready.
+            waitlist. We will email you when your spot is ready.
           </Alert>
         ) : null}
-        <Notice error={error} />
-        <form
-          className="ankh-form"
-          noValidate
-          onSubmit={async (event) => {
-            event.preventDefault();
-            const emailError = validateEmail(email);
-            const usernameError = validateUsername(username, reservedNames);
-            const passwordError = validatePassword(password);
-            if (emailError || usernameError || passwordError) {
-              setError(emailError ?? usernameError ?? passwordError);
-              return;
-            }
-            if (password !== confirmPassword) {
-              setError("Passwords do not match");
-              return;
-            }
-            setError(null);
-            try {
-              const nextUser = await signup(
-                normalizeName(username),
-                email.trim().toLowerCase(),
-                password,
-                inviteToken,
-                orgInviteToken,
-              );
-              if (nextUser.waitlisted && !nextUser.email_verified) {
-                setWaitlistedEmail(nextUser.email);
-                return;
-              }
-              navigate(dashboardPath);
-            } catch (caught) {
-              setError(asMessage(caught));
-            }
-          }}
-        >
+        {organization ? (
+          <Alert>Creating an account accepts your organization invitation.</Alert>
+        ) : null}
+        <Notice error={controller.error} />
+        {controller.failed ? <Button onClick={controller.reload}>Retry</Button> : null}
+        <form className="ankh-form" noValidate onSubmit={controller.submit}>
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="signup-email">Email</FieldLabel>
@@ -336,7 +469,7 @@ export function SignupPage({
                 type="password"
                 value={password}
               />
-              <FieldDescription>Use at least 8 characters.</FieldDescription>
+              <FieldDescription>Use at least 15 characters.</FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor="signup-confirm-password">Confirm password</FieldLabel>
@@ -348,12 +481,21 @@ export function SignupPage({
                 value={confirmPassword}
               />
             </Field>
+            {question ? (
+              <SignupQuestionField
+                question={question}
+                value={controller.answer}
+                onChange={controller.setAnswer}
+              />
+            ) : null}
           </FieldGroup>
-          <Button id="signup-submit" type="submit">
-            Sign up
+          <Button id="signup-submit" disabled={controller.busy} type="submit">
+            {waiting && waitlistTitle ? waitlistTitle : "Sign up"}
           </Button>
           <nav className="ankh-auth-links">
-            <Link to={loginPath}>Already have an account?</Link>
+            <Link to={loginTarget ? resume(loginPath, loginTarget) : loginPath}>
+              Already have an account?
+            </Link>
           </nav>
         </form>
       </>
@@ -424,11 +566,15 @@ export function ForgotPasswordPage({
 
 export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }: SharedPageProps) {
   const api = useAnkhApi();
+  useCleanLink();
   const { clearAuthState } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const token = searchParams.get("token") ?? "";
-  const [tokenState, setTokenState] = useState<"checking" | "valid" | "invalid">("checking");
+  const [retry, setRetry] = useState(0);
+  const [tokenState, setTokenState] = useState<"checking" | "valid" | "invalid" | "unavailable">(
+    "checking",
+  );
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -448,15 +594,16 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
           setTokenState(valid ? "valid" : "invalid");
         }
       })
-      .catch(() => {
+      .catch((caught) => {
         if (current) {
-          setTokenState("invalid");
+          setTokenState("unavailable");
+          setError(asMessage(caught));
         }
       });
     return () => {
       current = false;
     };
-  }, [api, token]);
+  }, [api, token, retry]);
 
   return frame({
     title: "Reset password",
@@ -464,6 +611,10 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
       tokenState === "checking" ? (
         <Alert>
           <Spinner /> Checking reset link...
+        </Alert>
+      ) : tokenState === "unavailable" ? (
+        <Alert variant="error">
+          {error} <Button onClick={() => setRetry((i) => i + 1)}>Retry</Button>
         </Alert>
       ) : tokenState === "invalid" ? (
         <>
@@ -507,6 +658,7 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
                   value={password}
                 />
               </Field>
+              <FieldDescription>Use at least 15 characters.</FieldDescription>
               <Field>
                 <FieldLabel htmlFor="reset-confirm-password">Confirm password</FieldLabel>
                 <Input
@@ -528,6 +680,7 @@ export function ResetPasswordPage({ frame = DefaultFrame, loginPath = "/login" }
 }
 
 export interface WaitlistConfirmEmailProps {
+  resendId?: string;
   className?: string;
   /** Address that the verification mail went to. */
   email: string;
@@ -538,81 +691,77 @@ export interface WaitlistConfirmEmailProps {
  * Tell a waitlisted account that is not verified to confirm its email address,
  * after which it is on the waitlist, and offer a resend of the mail.
  */
-export function WaitlistConfirmEmail({ className, email, notify }: WaitlistConfirmEmailProps) {
+export function WaitlistConfirmEmail({
+  className,
+  email,
+  notify,
+  resendId,
+}: WaitlistConfirmEmailProps) {
   return (
     <div className={className} id="waitlist-confirm-email">
       <p>
-        We sent a confirmation link to <strong>{email}</strong>. Check your email and confirm your
-        address. Your account is then on the waitlist, and we'll email you when it's ready.
+        Check <strong>{email}</strong> for a confirmation link. Confirm your address. Your account
+        is then on the waitlist, and we'll email you when it's ready.
       </p>
-      <VerificationBanner notify={notify} />
+      <VerificationBanner notify={notify} resendId={resendId} />
     </div>
   );
 }
 
-export function VerifyEmailPage({
+export function VerifyEmailPage(props: SharedPageProps & { waitlistPath?: string }) {
+  const location = useLocation();
+  useCleanLink();
+  return <Verification key={location.key} {...props} />;
+}
+
+function Verification({
   dashboardPath = "/dashboard",
   frame = DefaultFrame,
-}: SharedPageProps) {
+  waitlistPath,
+}: SharedPageProps & { waitlistPath?: string }) {
   const api = useAnkhApi();
   const auth = useOptionalAuth();
-  const refreshAuth = auth?.refresh;
-  const [searchParams] = useSearchParams();
-  const [status, setStatus] = useState<"idle" | "success" | "error">("idle");
-  const token = searchParams.get("token");
-
+  const refresh = auth?.refresh;
+  const [params] = useSearchParams();
+  const token = params.get("token");
+  const [retry, setRetry] = useState(0);
+  const [status, setStatus] = useState<VerificationResult>(token ? "idle" : "error");
   useEffect(() => {
-    if (!token) {
-      setStatus("error");
-      return;
-    }
+    if (!token) return;
     let current = true;
     setStatus("idle");
-    const requests = getVerificationRequests(api);
-    let request = requests.get(token);
-    if (!request) {
-      const created: Promise<"success" | "error"> = api.auth
-        .verifyEmail(token)
-        .then(async () => {
-          try {
-            await refreshAuth?.();
-          } catch {
-            // Verification already succeeded; leave auth refresh errors non-fatal.
-          }
-          return "success" as const;
-        })
-        .catch(() => {
-          if (requests.get(token) === created) {
-            requests.delete(token);
-          }
-          return "error" as const;
-        });
-      requests.set(token, created);
-      request = created;
-    }
-    void request.then((nextStatus) => {
-      if (current) {
-        setStatus(nextStatus);
-      }
+    void verify(api, token, refresh).then((result) => {
+      if (current) setStatus(result);
     });
     return () => {
       current = false;
     };
-  }, [api, refreshAuth, token]);
-
+  }, [api, refresh, token, retry]);
+  const waiting = typeof status === "object" && status.matched_session && isWaitlisted(auth?.user);
+  if (typeof status === "object" && status.next_step)
+    return <Navigate replace to={status.next_step} />;
+  if (waiting && waitlistPath && isVerified(auth?.user))
+    return <Navigate replace to={waitlistPath} />;
   return frame({
     title: "Verify email",
     children: (
       <>
-        {status === "success" ? (
+        {typeof status === "object" ? (
           <>
             <Alert variant="success">Your email has been verified.</Alert>
-            {auth?.user?.waitlisted ? (
+            {!status.matched_session ? (
+              <p>Return to the browser where you started to continue.</p>
+            ) : waiting ? (
               <Alert id="verify-email-waitlisted">
                 You're on the waitlist. We'll email you when your account is ready.
               </Alert>
             ) : null}
           </>
+        ) : status === "unavailable" ? (
+          <Alert variant="error">
+            Service temporarily unavailable.{" "}
+            <Button onClick={() => setRetry((i) => i + 1)}>Retry</Button>
+          </Alert>
         ) : status === "error" ? (
           <Alert variant="error">This verification link is invalid or expired.</Alert>
         ) : (
@@ -626,32 +775,115 @@ export function VerifyEmailPage({
   });
 }
 
-export function VerificationBanner({ className, notify }: VerificationBannerProps) {
-  const api = useAnkhApi();
-  const [error, setError] = useState<string | null>(null);
+export function Waitlist({
+  frame = DefaultFrame,
+  resendId,
+}: {
+  frame?: FrameComponent;
+  resendId?: string;
+}) {
+  const { user } = useAuth();
+  if (!user || !isWaitlisted(user)) return null;
+  const Frame = frame;
+  return (
+    <Frame title={isVerified(user) ? "You're on the waitlist" : "Check your email"}>
+      {isVerified(user) ? (
+        <p>
+          We will email <strong>{user.email}</strong> when your account is ready.
+        </p>
+      ) : (
+        <WaitlistConfirmEmail className="ankh-form" email={user.email} resendId={resendId} />
+      )}
+    </Frame>
+  );
+}
 
+const verificationCopy: Record<string, string> = {
+  queued: "Your verification email is queued.",
+  running: "Your verification email is being sent.",
+  accepted: "Check your inbox for a verification link.",
+  quarantined: "We could not send the last verification email.",
+  uncertain: "Delivery is uncertain. Check your inbox before requesting another link.",
+  cancelled: "The last verification request was canceled.",
+  expired: "Your last verification link expired.",
+  verified: "Your email has been verified.",
+};
+
+export function VerificationBanner({
+  className,
+  notify,
+  resendId = "resend-verification-button",
+}: VerificationBannerProps) {
+  const { auth } = useAnkhApi();
+  const id = useOptionalAuth()?.user?.id;
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<VerificationStatus>();
+  useEffect(() => {
+    let current = true;
+    void auth.verificationStatus(id).then(
+      (result) => {
+        if (current) setStatus(result);
+      },
+      (caught) => {
+        if (current) setError(asMessage(caught));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [auth, id, attempt]);
+  const cooldown = status?.resend_after_seconds ?? 0;
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = window.setTimeout(
+      () => setStatus((value) => value && { ...value, resend_after_seconds: 0 }),
+      cooldown * 1000,
+    );
+    return () => window.clearTimeout(timer);
+  }, [cooldown]);
+  function check() {
+    setStatus(undefined);
+    setError("");
+    setAttempt((i) => i + 1);
+  }
+  const verified = status?.state === "verified";
   return (
     <Alert className={className}>
-      <span>Your email is not verified yet.</span>
-      <Button
-        id="resend-verification-button"
-        onClick={async () => {
-          try {
-            await api.auth.resendVerification();
-            setError(null);
-            notify?.("Verification email sent.", "success");
-          } catch (caught) {
-            const message = asMessage(caught);
-            setError(message);
-            notify?.(message, "error");
-          }
-        }}
-        size="sm"
-        variant="ghost"
-      >
-        Resend verification email
-      </Button>
-      {error ? <span>{error}</span> : null}
+      {!verified ? <span>Your email is not verified yet. </span> : null}
+      {status ? <span>{verificationCopy[status.state]} </span> : null}
+      {cooldown > 0 ? <span>Wait before requesting another email. </span> : null}
+      {!verified ? (
+        <Button
+          id={resendId}
+          disabled={busy || !status || cooldown > 0}
+          onClick={async () => {
+            if (busy || cooldown > 0 || !status) return;
+            setBusy(true);
+            try {
+              await auth.resendVerification(id);
+              notify?.("Verification email requested.", "success");
+              check();
+            } catch (caught) {
+              const message = asMessage(caught);
+              setError(message);
+              notify?.(message, "error");
+            } finally {
+              setBusy(false);
+            }
+          }}
+          size="sm"
+          variant="ghost"
+        >
+          Resend verification email
+        </Button>
+      ) : null}
+      {error ? (
+        <span role="alert">
+          {error} <Button onClick={check}>Check again</Button>
+        </span>
+      ) : null}
     </Alert>
   );
 }
@@ -660,71 +892,114 @@ export function AcceptOrgInvitePage({
   frame = DefaultFrame,
   loginPath = "/login",
   signupPath = "/signup",
+  dashboardPath,
 }: SharedPageProps) {
-  const api = useAnkhApi();
-  const { user } = useAuth();
+  const { orgs } = useAnkhApi();
+  const { user, isLoading, logout } = useAuth();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const token = searchParams.get("token") ?? "";
-  const [details, setDetails] = useState<string | null>(null);
+  const [params] = useSearchParams();
+  useCleanLink();
+  const token = params.get("token") ?? params.get("org_invite");
+  const request = params.get("request");
+  const [inviteInfo, setInviteInfo] = useState<{ request: string; name: string } | null>(null);
+  const details = inviteInfo?.request === request ? inviteInfo.name : null;
   const [error, setError] = useState<string | null>(null);
-
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const pending = useRef<{ token: string; result: ReturnType<typeof orgs.beginOrgInvite> } | null>(
+    null,
+  );
   useEffect(() => {
-    setDetails(null);
-    if (!token) {
-      setError("This invite link is invalid or expired.");
-      return;
-    }
-    let current = true;
+    setInviteInfo(null);
     setError(null);
-    void api.orgs
-      .getOrgInviteDetails(token)
-      .then((invite) => {
+    let current = true;
+    async function read() {
+      try {
+        if (token) {
+          if (pending.current?.token !== token)
+            pending.current = { token, result: orgs.beginOrgInvite(token) };
+          const start = await pending.current.result;
+          if (current) void navigate(invitePath(start.request), { replace: true });
+        } else if (request) {
+          const invite = await orgs.getOrgInviteDetails(request);
+          if (current) setInviteInfo({ request, name: invite.org_display_name ?? invite.org_name });
+        } else setError("This invite link is invalid or expired.");
+      } catch (caught) {
         if (current) {
-          setDetails(invite.org_display_name ?? invite.org_name);
-        }
-      })
-      .catch((caught) => {
-        if (current) {
+          pending.current = null;
           setError(asMessage(caught));
         }
-      });
+      }
+    }
+    void read();
     return () => {
       current = false;
     };
-  }, [api, token]);
-
+  }, [orgs, request, token, navigate, retry]);
+  useEffect(() => {
+    if (request && !token && details && user && !isVerified(user)) rememberRequest(request);
+  }, [request, token, details, user]);
   return frame({
     title: "Organization invite",
     children: (
       <>
-        {details ? <p>You were invited to join {details}.</p> : null}
         <Notice error={error} />
-        {!token ? null : !user ? (
-          <nav className="ankh-auth-links">
-            <Link
-              to={`${loginPath}?redirect=${encodeURIComponent(`/accept-org-invite?token=${token}`)}`}
-            >
-              Log in
-            </Link>
-            <Link to={`${signupPath}?org_invite=${encodeURIComponent(token)}`}>Create account</Link>
-          </nav>
-        ) : (
-          <Button
-            id="accept-org-invite"
-            onClick={async () => {
-              setError(null);
-              try {
-                const org = await api.orgs.acceptOrgInvite(token);
-                navigate(`/orgs/${org.id}`);
-              } catch (caught) {
-                setError(asMessage(caught));
-              }
-            }}
-          >
-            Accept invite
-          </Button>
-        )}
+        {error && !details && (token || request) ? (
+          <Button onClick={() => setRetry((i) => i + 1)}>Retry</Button>
+        ) : null}
+        {request && details && !isLoading ? (
+          <>
+            <p>You were invited to join {details}.</p>
+            {user ? (
+              <>
+                <p>Signed in as {user.email}.</p>
+                <Button
+                  disabled={busy}
+                  id="accept-org-invite"
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const org = await orgs.acceptOrgInvite(request, user.id);
+                      forgetRequest(request);
+                      void navigate(
+                        isWaitlisted(user) || dashboardPath
+                          ? (dashboardPath ?? "/dashboard")
+                          : `/orgs/${org.id}`,
+                        { replace: true },
+                      );
+                    } catch (caught) {
+                      setError(asMessage(caught));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Accept invite
+                </Button>
+                <Button
+                  disabled={busy}
+                  variant="secondary"
+                  onClick={() =>
+                    void logout().then(
+                      () => forgetRequest(request),
+                      () => {},
+                    )
+                  }
+                >
+                  Switch account
+                </Button>
+              </>
+            ) : (
+              <nav className="ankh-auth-links">
+                <Link to={resume(loginPath, invitePath(request))}>Log in</Link>
+                <Link to={signupPath + "?organization=" + encodeURIComponent(request)}>
+                  Create account
+                </Link>
+              </nav>
+            )}
+          </>
+        ) : null}
+        {!error && !details ? <Spinner /> : null}
       </>
     ),
   });
@@ -990,13 +1265,19 @@ export function DeviceSessionsPanel({
   notify,
 }: DeviceSessionsPanelProps) {
   const api = useAnkhApi();
-  const [sessions, setSessions] = useState<DeviceSessionInfo[]>([]);
+  const userId = useOptionalAuth()?.user?.id;
+  const [sessions, setSessions] = useState<DeviceSessionInfo[] | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
+    setSessions(null);
+    setError(null);
     void api.deviceSessions
-      .listDeviceSessions()
+      .listDeviceSessions(userId)
       .then((nextSessions) => {
         if (current) {
           setSessions(nextSessions);
@@ -1005,67 +1286,71 @@ export function DeviceSessionsPanel({
       })
       .catch((caught) => {
         if (current) {
-          setSessions([]);
           setError(asMessage(caught));
         }
       });
     return () => {
       current = false;
     };
-  }, [api]);
+  }, [api, userId, attempt]);
 
   return (
-    <Card className={className}>
-      <CardContent>
-        <Notice error={error} />
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Device</TableHead>
-              <TableHead>Platform</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Last used</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {sessions.length === 0 ? (
-              <EmptyRow colSpan={5}>{emptyMessage}</EmptyRow>
-            ) : (
-              sessions.map((session) => (
-                <TableRow key={session.id}>
-                  <TableCell>{session.device_name}</TableCell>
-                  <TableCell>{session.platform}</TableCell>
-                  <TableCell>{session.status}</TableCell>
-                  <TableCell>{formatDate(session.last_used_at)}</TableCell>
-                  <TableCell>
-                    <Button
-                      onClick={async () => {
-                        try {
-                          await api.deviceSessions.revokeDeviceSession(session.id);
-                          setSessions((current) =>
-                            current.filter((item) => item.id !== session.id),
-                          );
-                          setError(null);
-                          notify?.(`Revoked ${session.device_name}.`, "success");
-                        } catch (caught) {
-                          const message = asMessage(caught);
-                          setError(message);
-                          notify?.(message, "error");
-                        }
-                      }}
-                      variant="destructive"
-                    >
-                      Revoke
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </CardContent>
-    </Card>
+    <div className={className}>
+      <Notice error={error} success={message} />
+      {sessions ? (
+        <ul className="ankh-form" aria-label="Device sessions">
+          {sessions.length === 0 ? (
+            <li>{emptyMessage}</li>
+          ) : (
+            sessions.map((session) => (
+              <li key={session.id} className="ankh-field">
+                <strong>{session.device_name}</strong>
+                <p>
+                  {session.platform} · {session.status}
+                </p>
+                <p>
+                  Last used{" "}
+                  <time dateTime={session.last_used_at}>{formatDate(session.last_used_at)}</time>
+                </p>
+                <p>
+                  Expires{" "}
+                  <time dateTime={session.expires_at}>{formatDate(session.expires_at)}</time>
+                </p>
+                <Button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setMessage("");
+                    try {
+                      await api.deviceSessions.revokeDeviceSession(session.id, userId);
+                      setSessions(
+                        (current) => current?.filter((item) => item.id !== session.id) ?? null,
+                      );
+                      setError(null);
+                      if (notify) notify(`Revoked ${session.device_name}.`, "success");
+                      else setMessage(`Revoked ${session.device_name}.`);
+                    } catch (caught) {
+                      const message = asMessage(caught);
+                      setError(message);
+                      notify?.(message, "error");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  variant="destructive"
+                >
+                  Revoke
+                </Button>
+              </li>
+            ))
+          )}
+        </ul>
+      ) : error ? (
+        <Button onClick={() => setAttempt((n) => n + 1)}>Retry</Button>
+      ) : (
+        <Spinner />
+      )}
+    </div>
   );
 }
 

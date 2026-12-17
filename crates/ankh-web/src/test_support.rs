@@ -1,8 +1,8 @@
 //! In-process web harness helpers for Ankh router tests.
 
-use axum::{Extension, Router};
+use axum::{Extension, Router, middleware::from_fn};
 
-use crate::AnkhWebState;
+use crate::{AnkhWebState, builder, trace_request};
 
 /// In-process Ankh public router harness.
 #[derive(Clone)]
@@ -17,10 +17,9 @@ impl TestAppHarness {
     /// Build a harness around a caller-supplied state object.
     #[must_use]
     pub fn new(state: AnkhWebState) -> Self {
-        let router = Router::new()
-            .merge(crate::router())
-            .merge(crate::admin_router())
-            .layer(Extension(state.clone()));
+        let router = builder::routes(&state, "test", false)
+            .layer(Extension(state.clone()))
+            .layer(from_fn(trace_request));
         Self { router, state }
     }
 

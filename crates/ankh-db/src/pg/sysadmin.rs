@@ -4,16 +4,22 @@ use std::time::Duration;
 
 use ankh_constants::ADMIN_LIST_MAX_LIMIT;
 use chrono::{DateTime, Utc};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
-    AnkhDb, Error, Result, SysadminId, SysadminInfo, hash_secret, make_cursor, verify_password,
+    AnkhDb, Error, PasswordHashing, Result, SysadminId, SysadminInfo, hash_secret, make_cursor,
+    password::validate_password,
 };
 
 /// Creates a new sysadmin account with the given email and password.
 pub async fn add_sysadmin(db: &AnkhDb, email: &str, password: &str) -> Result<SysadminId> {
-    let password_hash = db.hash_password(password)?;
+    if db.config.password_hashing.is_production() {
+        validate_password(password)
+            .map_err(|message| Error::PermissionDenied(message.to_owned()))?;
+    }
+    let password_hash = db.config.password_hashing.hash(password).await?;
     let row = db
         .client
         .query_opt(
@@ -39,7 +45,11 @@ pub async fn add_sysadmin(db: &AnkhDb, email: &str, password: &str) -> Result<Sy
 /// One transaction stores the new hash, updates `updated_at`, and revokes
 /// each token of the sysadmin, so a session of the old password ends with it.
 pub async fn set_sysadmin_password(db: &mut AnkhDb, email: &str, password: &str) -> Result<()> {
-    let password_hash = db.hash_password(password)?;
+    if db.config.password_hashing.is_production() {
+        validate_password(password)
+            .map_err(|message| Error::PermissionDenied(message.to_owned()))?;
+    }
+    let password_hash = db.config.password_hashing.hash(password).await?;
     let tx = db.client.transaction().await?;
 
     let row = tx
@@ -74,62 +84,75 @@ pub async fn sysadmin_login(
     password: &str,
     ttl: Duration,
 ) -> Result<(String, SysadminInfo)> {
+    let row = credentials(db, email).await?;
+    let proof = verify(&db.config.password_hashing, row, email, password).await?;
+    issue(db, proof, ttl).await
+}
+
+/// Fetch a private login snapshot.
+pub async fn credentials(db: &AnkhDb, email: &str) -> Result<Option<Row>> {
+    Ok(db
+        .client
+        .query_opt(
+            "SELECT id,password_hash,disabled_at IS NOT NULL FROM sysadmins WHERE email=$1",
+            &[&email],
+        )
+        .await?)
+}
+
+/// Keep hash material out of account models and diagnostics.
+pub async fn verify(
+    hashing: &PasswordHashing,
+    row: Option<Row>,
+    email: &str,
+    password: &str,
+) -> Result<Row> {
+    hashing
+        .verify(password, row.as_ref().map(|r| r.get(1)))
+        .await?;
+    let row = row.ok_or(Error::InvalidCredentials)?;
+    if row.get(2) {
+        return Err(Error::SysadminDisabled(email.to_owned()));
+    }
+    Ok(row)
+}
+
+/// Updating the operator serializes token issuance with password rotation.
+pub async fn issue(db: &AnkhDb, proof: Row, ttl: Duration) -> Result<(String, SysadminInfo)> {
+    let token = Uuid::new_v4().to_string();
+    let seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
     let row = db
         .client
         .query_opt(
-            "SELECT id, password_hash, created_at, last_login_at, disabled_at
-         FROM sysadmins
-         WHERE email = $1",
-            &[&email],
+            "WITH eligible AS (
+           UPDATE sysadmins SET last_login_at=clock_timestamp()
+           WHERE id=$1 AND password_hash=$2 AND disabled_at IS NULL
+           RETURNING id,email,created_at,last_login_at
+         ), issued AS (
+           INSERT INTO sysadmin_tokens (sysadmin_id,token_hash,expires_at)
+           SELECT id,$3,last_login_at+$4::bigint*interval '1 second' FROM eligible
+           RETURNING sysadmin_id
+         )
+         SELECT id,email,created_at,last_login_at FROM eligible JOIN issued ON id=sysadmin_id",
+            &[
+                &proof.get::<_, Uuid>(0),
+                &proof.get::<_, &str>(1),
+                &hash_secret(&token),
+                &seconds,
+            ],
         )
-        .await?;
-
-    let row = match row {
-        Some(row) => row,
-        None => return Err(Error::InvalidCredentials),
-    };
-
-    let id: uuid::Uuid = row.get(0);
-    let password_hash: String = row.get(1);
-    let created_at: DateTime<Utc> = row.get(2);
-    let disabled_at: Option<DateTime<Utc>> = row.get(4);
-
-    verify_password(password, &password_hash)?;
-
-    if disabled_at.is_some() {
-        return Err(Error::SysadminDisabled(email.to_owned()));
-    }
-
-    // Update last_login_at
-    db.client
-        .execute(
-            "UPDATE sysadmins SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1",
-            &[&id],
-        )
-        .await?;
-
-    // Generate token
-    let token = Uuid::new_v4().to_string();
-    let token_hash = hash_secret(&token);
-    let ttl_seconds: i64 = ttl.as_secs().try_into().unwrap_or(i64::MAX);
-
-    db.client
-        .execute(
-            "INSERT INTO sysadmin_tokens (sysadmin_id, token_hash, expires_at)
-         VALUES ($1, $2, CURRENT_TIMESTAMP + ($3::BIGINT * INTERVAL '1 second'))",
-            &[&id, &token_hash, &ttl_seconds],
-        )
-        .await?;
-
-    let sysadmin_info = SysadminInfo {
-        id: SysadminId(id),
-        email: email.to_owned(),
-        created_at,
-        last_login_at: Some(Utc::now()),
-        disabled_at: None,
-    };
-
-    Ok((token, sysadmin_info))
+        .await?
+        .ok_or(Error::InvalidCredentials)?;
+    Ok((
+        token,
+        SysadminInfo {
+            id: SysadminId(row.get(0)),
+            email: row.get(1),
+            created_at: row.get(2),
+            last_login_at: row.get(3),
+            disabled_at: None,
+        },
+    ))
 }
 
 /// Validates a sysadmin token and returns the sysadmin info.

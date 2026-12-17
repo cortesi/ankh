@@ -13,6 +13,12 @@ use crate::AccountState;
 /// Session metadata stored in the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    /// Stable identifier of this session.
+    pub id: SessionId,
+    /// Stable identifier of the account.
+    pub user_id: UserId,
+    /// Account state at lookup.
+    pub state: AccountState,
     /// Owning user email.
     pub email: String,
     /// Creation timestamp.
@@ -158,8 +164,8 @@ pub struct NamespaceStatusUpdate {
     pub name: String,
     /// Whether the namespace is suspended after the update.
     pub suspended: bool,
-    /// Namespace generation after the update.
-    pub r#gen: i64,
+    /// Stable namespace ID.
+    pub id: NamespaceId,
 }
 
 /// Detailed user information for admin viewing.
@@ -249,8 +255,7 @@ pub struct OrgDetail {
     pub created_by: Option<UserId>,
     /// Namespace status for edge and admin views.
     pub namespace_status: String,
-    /// Edge-visible namespace generation.
-    pub namespace_gen: i64,
+
     /// When the organization was created.
     pub created_at: DateTime<Utc>,
     /// When the organization was last updated.

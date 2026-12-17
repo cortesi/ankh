@@ -38,11 +38,12 @@ import {
   validateUsername,
 } from "./validation";
 
+const VERIFIED = { next_step: null, matched_session: true };
 const USER: UserInfo = {
+  id: "alice",
   username: "alice",
   email: "alice@example.com",
-  email_verified: true,
-  waitlisted: false,
+  state: "active",
 };
 
 const ORG: OrgInfo = {
@@ -69,14 +70,16 @@ interface ApiOverrides {
 
 function createMockApi(overrides: ApiOverrides = {}): AnkhApi {
   const api: AnkhApi = {
+    ...createAnkhApi(),
     emailTopics: { list: vi.fn(), update: vi.fn() },
     auth: {
       signup: vi.fn(async () => USER),
       login: vi.fn(async () => USER),
       logout: vi.fn(async () => undefined),
       getCurrentUser: vi.fn(async () => ({ user: null })),
-      getWaitlistStatus: vi.fn(async () => false),
-      verifyEmail: vi.fn(async () => undefined),
+      getWaitlistStatus: vi.fn(async () => ({ waitlist_enabled: false, question: null })),
+      verifyEmail: vi.fn(async () => VERIFIED),
+      verificationStatus: vi.fn(async () => ({ state: "unknown", resend_after_seconds: 0 })),
       resendVerification: vi.fn(async () => undefined),
       requestPasswordReset: vi.fn(async () => undefined),
       validateResetToken: vi.fn(async () => true),
@@ -102,6 +105,7 @@ function createMockApi(overrides: ApiOverrides = {}): AnkhApi {
         expires_at: "2026-01-02T00:00:00Z",
       })),
       cancelInvite: vi.fn(async () => undefined),
+      beginOrgInvite: vi.fn(async (token) => ({ request: token })),
       getOrgInviteDetails: vi.fn(async () => ({
         org_name: ORG.name,
         org_display_name: ORG.display_name,
@@ -116,7 +120,7 @@ function createMockApi(overrides: ApiOverrides = {}): AnkhApi {
   };
 
   return {
-    emailTopics: api.emailTopics,
+    ...api,
     auth: { ...api.auth, ...overrides.auth },
     orgs: { ...api.orgs, ...overrides.orgs },
     deviceSessions: { ...api.deviceSessions, ...overrides.deviceSessions },
@@ -541,16 +545,16 @@ describe("@ankh/auth-react", () => {
 
     expect(await screen.findByText(USER.email)).toBeInTheDocument();
     fireEvent.change(await screen.findByLabelText("New password"), {
-      target: { value: "password456" },
+      target: { value: "a new long password" },
     });
     fireEvent.change(screen.getByLabelText("Confirm password"), {
-      target: { value: "password456" },
+      target: { value: "a new long password" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save new password" }));
 
     expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
     expect(screen.queryByText("App route")).not.toBeInTheDocument();
-    expect(resetPassword).toHaveBeenCalledWith("reset-token", "password456");
+    expect(resetPassword).toHaveBeenCalledWith("reset-token", "a new long password");
   });
 
   it("resets token validation state and ignores stale responses when reset token changes", async () => {
@@ -713,11 +717,11 @@ describe("@ankh/auth-react", () => {
     expect(await screen.findByText("You were invited to join Test Org.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Accept invite" }));
     expect(await screen.findByText("Org route")).toBeInTheDocument();
-    expect(api.orgs.acceptOrgInvite).toHaveBeenCalledWith("invite-token");
+    expect(api.orgs.acceptOrgInvite).toHaveBeenCalledWith("invite-token", USER.id);
   });
 
   it("deduplicates email verification requests", async () => {
-    const verifyEmail = vi.fn(async () => undefined);
+    const verifyEmail = vi.fn(async () => VERIFIED);
     const api = createMockApi({
       auth: {
         verifyEmail,
@@ -740,13 +744,13 @@ describe("@ankh/auth-react", () => {
 
   it("ignores stale email verification responses when the token changes", async () => {
     let rejectStale!: (reason?: unknown) => void;
-    const stalePromise = new Promise<void>((_resolve, reject) => {
+    const stalePromise = new Promise<typeof VERIFIED>((_resolve, reject) => {
       rejectStale = reject;
     });
     const api = createMockApi({
       auth: {
-        verifyEmail: vi.fn((token: string) =>
-          token === "stale-verify-token" ? stalePromise : Promise.resolve(),
+        verifyEmail: vi.fn(({ token }: { token: string }) =>
+          token === "stale-verify-token" ? stalePromise : Promise.resolve(VERIFIED),
         ),
       },
     });
@@ -783,10 +787,11 @@ describe("@ankh/auth-react", () => {
   it("refreshes auth state after verifying email so verified status updates", async () => {
     let verified = false;
     const getCurrentUser = vi.fn(async () => ({
-      user: { ...USER, email_verified: verified },
+      user: { ...USER, state: verified ? "active" : "unverified" },
     }));
     const verifyEmail = vi.fn(async () => {
       verified = true;
+      return VERIFIED;
     });
     const api = createMockApi({
       auth: {
@@ -797,7 +802,7 @@ describe("@ankh/auth-react", () => {
 
     function DashboardProbe() {
       const { user } = useAuth();
-      return <p>{user?.email_verified ? "verified" : "unverified"}</p>;
+      return <p>{user?.state === "active" ? "verified" : "unverified"}</p>;
     }
 
     renderWithAuth(
@@ -820,10 +825,11 @@ describe("@ankh/auth-react", () => {
   it("tells a waitlisted account that it is on the waitlist after verification", async () => {
     let verified = false;
     const getCurrentUser = vi.fn(async () => ({
-      user: { ...USER, email_verified: verified, waitlisted: true },
+      user: { ...USER, state: verified ? "verified_waitlisted" : "unverified_waitlisted" },
     }));
     const verifyEmail = vi.fn(async () => {
       verified = true;
+      return VERIFIED;
     });
     const api = createMockApi({ auth: { getCurrentUser, verifyEmail } });
 
@@ -844,7 +850,7 @@ describe("@ankh/auth-react", () => {
   });
 
   it("verifies email without AuthProvider when mounted under AnkhApiProvider", async () => {
-    const verifyEmail = vi.fn(async () => undefined);
+    const verifyEmail = vi.fn(async () => VERIFIED);
     const api = createMockApi({
       auth: {
         verifyEmail,
@@ -872,6 +878,7 @@ describe("@ankh/auth-react", () => {
       if (attempts === 1) {
         throw new Error("Temporary network error");
       }
+      return VERIFIED;
     });
     const api1 = createMockApi({
       auth: {
@@ -907,7 +914,7 @@ describe("@ankh/auth-react", () => {
     expect(verifyEmail1).toHaveBeenCalledTimes(2);
 
     cleanup();
-    const verifyEmail2 = vi.fn(async () => undefined);
+    const verifyEmail2 = vi.fn(async () => VERIFIED);
     const api2 = createMockApi({
       auth: {
         verifyEmail: verifyEmail2,
@@ -940,10 +947,13 @@ describe("@ankh/auth-react", () => {
       </AnkhApiProvider>,
     );
 
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Resend verification email" })).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Resend verification email" }));
 
     await waitFor(() => expect(resendVerification).toHaveBeenCalledOnce());
-    expect(notify).toHaveBeenCalledWith("Verification email sent.", "success");
+    expect(notify).toHaveBeenCalledWith("Verification email requested.", "success");
   });
 
   it("loads, invites, removes, and cancels organization members", async () => {
@@ -1010,7 +1020,7 @@ describe("@ankh/auth-react", () => {
     expect(await screen.findByText("Desktop")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(screen.queryByText("Desktop")).not.toBeInTheDocument());
-    expect(api.deviceSessions.revokeDeviceSession).toHaveBeenCalledWith("device-1");
+    expect(api.deviceSessions.revokeDeviceSession).toHaveBeenCalledWith("device-1", undefined);
   });
 
   it("surfaces errors when accepting an org invite fails", async () => {
@@ -1388,10 +1398,10 @@ describe("@ankh/auth-react", () => {
       target: { value: "carol" },
     });
     fireEvent.change(screen.getByLabelText("Password"), {
-      target: { value: "password123" },
+      target: { value: "a secure long password" },
     });
     fireEvent.change(screen.getByLabelText("Confirm password"), {
-      target: { value: "password123" },
+      target: { value: "a secure long password" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
 
@@ -1403,13 +1413,16 @@ describe("@ankh/auth-react", () => {
     const waitlisted = {
       ...USER,
       email: "carol@example.com",
-      email_verified: false,
-      waitlisted: true,
+      state: "unverified_waitlisted",
     };
     const signup = vi.fn(async () => waitlisted);
     const resendVerification = vi.fn(async () => undefined);
     const api = createMockApi({
-      auth: { getWaitlistStatus: vi.fn(async () => true), resendVerification, signup },
+      auth: {
+        getWaitlistStatus: vi.fn(async () => ({ waitlist_enabled: true, question: null })),
+        resendVerification,
+        signup,
+      },
     });
     renderWithAuth(
       <Routes>
@@ -1429,16 +1442,19 @@ describe("@ankh/auth-react", () => {
       target: { value: "carol" },
     });
     fireEvent.change(screen.getByLabelText("Password"), {
-      target: { value: "password123" },
+      target: { value: "a secure long password" },
     });
     fireEvent.change(screen.getByLabelText("Confirm password"), {
-      target: { value: "password123" },
+      target: { value: "a secure long password" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
 
     expect(await screen.findByRole("heading", { name: "Check your email" })).toBeInTheDocument();
     expect(screen.getByText(/Your account is then on the waitlist/)).toBeInTheDocument();
     expect(screen.queryByText("App route")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Resend verification email" })).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Resend verification email" }));
     await waitFor(() => expect(resendVerification).toHaveBeenCalledTimes(1));
   });
@@ -1549,8 +1565,8 @@ describe("@ankh/auth-react", () => {
       .mockResolvedValueOnce({ waitlist_enabled: false });
     const api = createAnkhApi(request as never);
 
-    expect(await api.auth.getWaitlistStatus()).toBe(true);
-    expect(await api.auth.getWaitlistStatus()).toBe(false);
+    expect((await api.auth.getWaitlistStatus()).waitlist_enabled).toBe(true);
+    expect((await api.auth.getWaitlistStatus()).waitlist_enabled).toBe(false);
     expect(request).toHaveBeenNthCalledWith(1, "/api/v1/auth/waitlist-status");
     expect(request).toHaveBeenNthCalledWith(2, "/api/v1/auth/waitlist-status");
   });

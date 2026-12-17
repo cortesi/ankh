@@ -26,6 +26,62 @@ pub fn run_status(command: &mut Command, label: &str) -> XtaskResult {
     ensure_success(status, label)
 }
 
+/// Exercise the private probe in a disposable deployment smoke test.
+/// Seed a passwordless operator and pause workers only in the test database.
+pub fn check_private_container(
+    docker: fn() -> Command,
+    pg: &str,
+    database: &str,
+    server: &str,
+) -> XtaskResult {
+    let sql = "WITH namespace AS (
+        INSERT INTO namespaces (name,kind) VALUES ('probe-operator','user') RETURNING id
+    ) INSERT INTO users (id,namespace_id,email,kind,verified_at,waitlisted)
+      SELECT 'a7980b78-9cfe-44ea-be56-29f4a4f178ad',id,'probe@example.test','operator_test',now(),false
+      FROM namespace;
+      UPDATE worker_control SET paused=true WHERE id=1;";
+    run_status(
+        docker().args([
+            "exec",
+            pg,
+            "psql",
+            "-X",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            database,
+            "-c",
+            sql,
+        ]),
+        "prepare private probe fixture",
+    )?;
+    for (id, valid) in [
+        ("00000000-0000-0000-0000-000000000000", false),
+        ("a7980b78-9cfe-44ea-be56-29f4a4f178ad", true),
+    ] {
+        let result = docker()
+            .args([
+                "exec",
+                "-e",
+                &format!("ANKH_OPERATOR_TEST_ID={id}"),
+                server,
+                "/app/private-check",
+            ])
+            .output()?;
+        let expected = if valid { "ANKH_PRIVATE_OK\n" } else { "" };
+        if result.status.success() != valid
+            || result.stdout != expected.as_bytes()
+            || !result.stderr.is_empty()
+        {
+            return Err("unexpected private probe status or output".into());
+        }
+    }
+    println!("PASS private readiness and operator checks");
+    Ok(())
+}
+
 /// Execute `cargo` in `workspace_root` with optional passthrough arguments.
 pub fn exec_cargo(
     workspace_root: &Path,

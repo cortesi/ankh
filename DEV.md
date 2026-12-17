@@ -98,13 +98,14 @@ Ankh is developed as a sibling checkout beside its consumers:
 
 ```text
 ../ankh
-../pinpoint
 ../restless
 ../verber-mono/site
 ```
 
-`pinpoint` is a module: it adds the bug reporter to each leaf on top of Ankh
-(see "Module Contract" in `docs/contracts.md`).
+[Pinpoint](docs/pinpoint.md) lives in this workspace. Enable `reports` to run
+the report tests in `ankh-db`, `ankh-web`, and `ankh-cli`. Ncode enables all
+features by default. To check the client builds, run
+`cargo check --target wasm32-unknown-unknown -p pinpoint-types -p pinpoint-redact -p pinpoint-egui`.
 
 Until the API is stable enough for pinned Git revisions, Restless and Verber
 consume Ankh through Rust path dependencies and frontend `file:` dependencies.
@@ -119,10 +120,29 @@ a change:
 - Remember that `ankh-types` DTO changes force each leaf to regenerate its
   checked-in `generated.d.ts` (the leaves prepend Ankh's shared declarations to
   their own product declarations).
-- Run `cargo xtask check-siblings`, which runs each present leaf's and module's own
-  `ncode tidy` and `ncode test` gates (Rust, generated-TypeScript
-  freshness, and frontend) against this Ankh working tree. Missing siblings are
-  skipped with a note.
+- Run `cargo xtask check-siblings` for local website checks. It skips absent checkouts.
+
+## Release qualification
+
+Prepare CEF on a supported host as described in `../verber-mono/DEV.md`.
+
+```sh
+(cd ../verber-mono && cargo xtask cef setup)
+ncode tidy
+ncode test
+cargo xtask check-siblings --strict
+```
+
+Strict mode checks Restless, then Verber's `site`, `libs/box` and `products/privacy/box`.
+It verifies the Cargo and frontend paths, starts the site test database and loads the
+CEF environment for native tests. Each Verber project runs `ncode tidy --check` and
+`ncode test`. A missing prerequisite or project fails qualification.
+
+Each service image includes `/app/private-check`. Use ECS Exec while workers are paused.
+Set `ANKH_OPERATOR_TEST_ID` in the task definition to the designated operator UUID.
+The command prints `ANKH_PRIVATE_OK` only after the local readiness check, runtime
+database checks, pause and account checks pass. Check the image digest separately
+against the release manifest through ECS. The command never sends mail or events.
 
 ## Continuous integration
 
