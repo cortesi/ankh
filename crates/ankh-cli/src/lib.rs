@@ -7,7 +7,7 @@ mod client;
 mod config;
 mod error;
 mod output;
-
+mod updates;
 pub use cli::{
     AuthCommand, CommonCommand, CommonRuntime, DeviceSessionsCommand, GlobalArgs, ListArgs,
     OrgInvitesCommand, OrgMembersCommand, OrgsCommand, ProductInfo, SessionsCommand,
@@ -20,6 +20,7 @@ pub use client::{
 pub use config::{Config, Profile};
 pub use error::{Error, Result};
 pub use output::{Format, Render, info, print_cursor};
+pub use updates::{ModeCommand, UpdatesCommand};
 
 #[cfg(test)]
 mod tests {

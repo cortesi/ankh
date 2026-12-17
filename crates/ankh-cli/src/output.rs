@@ -318,7 +318,7 @@ pub fn info(quiet: bool, msg: &str) {
 /// Print a verbose message if verbose mode is enabled.
 pub fn verbose(verbose: bool, msg: &str) {
     if verbose {
-        println!("{msg}");
+        eprintln!("{msg}");
     }
 }
 

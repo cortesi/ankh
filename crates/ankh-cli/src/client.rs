@@ -10,7 +10,7 @@ use ankh_types::admin::{
     SettingsResponse, TransferOwnershipRequest, UpdateOrgRequest, UserDetail, UserTargetRequest,
     WaitlistSettingsRequest, WhoamiResponse,
 };
-use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect, retry};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::from_str as parse_json;
 
@@ -84,15 +84,31 @@ impl AdminClient {
         req
     }
 
+    /// Disable automatic replays before sending mail or changing preferences.
+    pub(super) fn for_updates(mut self) -> Result<Self> {
+        self.client = Client::builder()
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .build()?;
+        Ok(self)
+    }
+
     /// Execute a request and parse the JSON response.
     pub async fn execute<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let response = req.send().await?;
+        // An update response can include account data or private message
+        // content.
+        let sensitive = response.url().path().contains("/admin/v1/updates/");
         let status = response.status();
         let body = response.text().await?;
 
         if status.is_success() {
             let parsed = parse_json::<T>(&body).map_err(|err| {
-                Error::InvalidResponse(format!("{} (body: {})", err, truncate_body(&body)))
+                if sensitive {
+                    Error::InvalidResponse("invalid updates payload".into())
+                } else {
+                    Error::InvalidResponse(format!("{} (body: {})", err, truncate_body(&body)))
+                }
             })?;
             Ok(parsed)
         } else {

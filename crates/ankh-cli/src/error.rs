@@ -4,6 +4,7 @@ use std::{io, result};
 
 use thiserror::Error;
 use toml::{de, ser};
+use uuid::Uuid;
 
 /// CLI error type.
 #[derive(Error, Debug)]
@@ -38,6 +39,14 @@ pub enum Error {
         /// Error message from API.
         message: String,
     },
+
+    /// A send ended with unfinished work.
+    #[error("incomplete: inspect the release with updates show {0}")]
+    Incomplete(Uuid),
+
+    /// The operator supplied incompatible arguments.
+    #[error("invalid_input: {0}")]
+    InvalidInput(&'static str),
 
     /// IO error.
     #[error("io error: {0}")]

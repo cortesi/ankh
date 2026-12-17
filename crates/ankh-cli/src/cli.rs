@@ -21,6 +21,7 @@ use crate::{
     config::Config,
     error::Result,
     output::{self, Format, Render},
+    updates,
 };
 
 /// Product-specific CLI configuration supplied by leaf CLIs.
@@ -182,6 +183,12 @@ impl Deref for CommonRuntime {
 /// Common top-level commands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum CommonCommand {
+    /// Manage email topics and releases.
+    Updates {
+        /// Operation to perform.
+        #[command(subcommand)]
+        command: updates::UpdatesCommand,
+    },
     /// Authentication commands.
     Auth {
         /// Subcommand to run.
@@ -540,6 +547,7 @@ pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> Resul
         CommonCommand::DeviceSessions { command } => run_device_sessions(&runtime, command).await,
         CommonCommand::Sysadmins { command } => run_sysadmins(&runtime, command).await,
         CommonCommand::Settings { command } => run_settings(&runtime, command).await,
+        CommonCommand::Updates { command } => updates::run(&runtime, command).await,
         CommonCommand::Orgs { command } => run_orgs(&runtime, command).await,
     }
 }
@@ -857,7 +865,7 @@ async fn cmd_users_remove(runtime: &CommonRuntime, id: &str, skip_confirm: bool)
 }
 
 /// Build a user target from an email address or a user ID.
-fn user_target(target: &str) -> UserTargetRequest {
+pub fn user_target(target: &str) -> UserTargetRequest {
     if target.contains('@') {
         UserTargetRequest {
             id: None,
