@@ -5,6 +5,7 @@
 mod account;
 pub mod delivery;
 mod error;
+mod migration;
 mod models;
 mod pg;
 mod pool;
@@ -28,6 +29,7 @@ pub use ankh_types::{
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 pub use error::{AccountError, Error, Result};
+pub use migration::{grant_app_privileges, migrate_identity, restrict_app_privileges};
 pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
     DeviceAuthGrantRequest, DeviceSession, DeviceSessionStatus, DeviceSessionSummary,

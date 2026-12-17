@@ -28,6 +28,9 @@ pub enum Error {
     /// produces them.
     #[error("invalid account state: {0}")]
     InvalidWaitlistStatus(String),
+    /// The installed versions or settings do not permit an upgrade.
+    #[error("cannot migrate database: {0}")]
+    Migration(String),
     /// No schema version has been recorded yet.
     #[error("schema version not set")]
     SchemaVersionMissing,
