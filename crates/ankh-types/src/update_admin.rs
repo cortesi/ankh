@@ -7,6 +7,7 @@ use crate::admin::UserTargetRequest;
 
 /// Filters for update lists. Personal identifiers go in the request body.
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListQuery {
     /// Maximum number of records.
     pub limit: Option<i64>,
@@ -22,12 +23,47 @@ pub struct ListQuery {
     pub key: Option<String>,
     /// Select test recipients only.
     pub tests: Option<bool>,
-    /// Include account decisions.
+    /// Include retired topics.
+    pub all: Option<bool>,
+    /// Include membership periods.
     pub history: Option<bool>,
+}
+
+/// Add a permanent topic key.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicCreateRequest {
+    /// Permanent key.
+    pub key: String,
+    /// Display label.
+    pub label: String,
+}
+
+/// Correct a topic label without changing its purpose.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicEditRequest {
+    /// Replacement label.
+    pub label: String,
+}
+
+/// Inspect a complete destination list without reserving a submission.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DryRunRequest {
+    /// Either test or send.
+    pub operation: String,
+    /// Request ID for a marked copy.
+    pub request: Option<Uuid>,
+    /// Require this exact account as the sole destination.
+    pub only_user: Option<Uuid>,
+    /// Expected release key, if supplied.
+    pub confirm: Option<String>,
 }
 
 /// Change the mode for the current product.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeRequest {
     /// Requested mode.
     pub mode: String,
@@ -39,17 +75,17 @@ pub struct ModeRequest {
 
 /// Record a direct request from a verified account.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscribeRequest {
     /// Verified account identifier.
     pub user_id: Uuid,
     /// Topic key.
     pub topic: String,
-    /// Date of the request in YYYY-MM-DD form.
-    pub requested_on: Option<String>,
 }
 
 /// End a specific subscription.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnsubscribeRequest {
     /// Current account.
     pub user: UserTargetRequest,
@@ -63,6 +99,7 @@ pub struct UnsubscribeRequest {
 
 /// Freeze content and audience.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreviewRequest {
     /// Topic key.
     pub topic: String,
@@ -74,27 +111,49 @@ pub struct PreviewRequest {
     pub body: String,
     /// Existing draft to replace.
     pub replace: Option<Uuid>,
+    /// Create a users draft without any live audience.
+    #[serde(default)]
+    pub test_only: bool,
 }
 
 /// Filter a release by account.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecipientsRequest {
     /// Account ID or email.
     pub user: Option<UserTargetRequest>,
 }
 
-/// Confirm, discard or cancel a release.
+/// Discard or cancel a release.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ConfirmRequest {
+#[serde(deny_unknown_fields)]
+pub struct KeyRequest {
     /// Expected release key.
     pub confirm: String,
 }
 
+/// Confirm a reviewed release.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmRequest {
+    /// Expected release key.
+    pub confirm: String,
+    /// Checksum from the dry run.
+    pub review: String,
+    /// Require this exact account as the sole destination.
+    pub only_user: Option<Uuid>,
+}
+
 /// Send one test copy.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestRequest {
     /// Idempotency key.
     pub request: Uuid,
+    /// Checksum from the dry run.
+    pub review: String,
+    /// Require this exact account as the sole destination.
+    pub only_user: Option<Uuid>,
 }
 
 /// Result of a send confirmation.
@@ -110,11 +169,16 @@ pub struct ConfirmResponse {
 
 /// Process at most one subscriber.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepRequest {
     /// Expected release key.
     pub confirm: String,
     /// Control revision at confirmation.
     pub revision: i64,
+    /// Checksum from the dry run.
+    pub review: String,
+    /// Require this exact account as the sole destination.
+    pub only_user: Option<Uuid>,
 }
 
 /// Result of one delivery step.
@@ -136,6 +200,7 @@ pub struct StepResponse {
 
 /// Record evidence for an attempt or request a retry.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolveRequest {
     /// Provider outcome.
     pub outcome: Option<String>,
