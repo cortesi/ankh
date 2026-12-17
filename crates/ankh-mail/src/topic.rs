@@ -1,12 +1,10 @@
 //! Render one release and bind a personal unsubscribe link only for
 //! subscribers.
 
-use std::collections::HashMap;
-
 use pulldown_cmark::{Event, Parser, Tag, html};
 use url::Url;
 
-use super::{Email, Error, MailBranding, Result, apply_html_shell};
+use super::{Email, Error, MailBranding, Result};
 
 /// The outcome of one submission. Only a temporary rejection permits a retry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,7 +183,7 @@ impl TopicTemplate {
     }
 }
 
-/// Escape branding in text and quoted attribute contexts.
+/// Escape the topic label for the unsubscribe link.
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -225,7 +223,8 @@ fn render_markdown(markdown: &str) -> Result<String> {
     Ok(html_body)
 }
 
-/// Freeze a topic preview. The plain text retains the author's Markdown.
+/// Freeze the author's Markdown and its HTML rendering. Only optional
+/// topics add an unsubscribe link.
 pub fn render_topic(
     branding: &MailBranding,
     label: &str,
@@ -240,38 +239,24 @@ pub fn render_topic(
         return Err(Error::InvalidTemplate("missing body or topic label".into()));
     }
     let placeholder = format!("{}{MARKER}", link_prefix(branding)?);
-    let contact = &branding.support_address;
-    let sender = format!("{} ({})", branding.app_name, branding.sender);
-    let mut text_body = format!("{markdown}\n\n{sender}\nContact: {contact}\n");
-    let mut html = format!(
-        r#"{}<hr><p>{}<br>Contact: <a href="mailto:{contact}">{contact}</a>"#,
-        render_markdown(markdown)?,
-        escape(&sender),
-        contact = escape(contact)
-    );
+    let mut text_body = markdown.to_owned();
+    let mut html_body = render_markdown(markdown)?;
     if optional {
-        let reason = format!("You received this email as a member of {label}.");
         let action = format!("Unsubscribe from {label}");
-        text_body.push_str(&format!("{reason}\n{action}: {placeholder}\n"));
-        html.push_str(&format!(
-            r#"<br>{}<br><a href="{placeholder}">{}</a>"#,
-            escape(&reason),
+        if !text_body.ends_with('\n') {
+            text_body.push('\n');
+        }
+        text_body.push_str(&format!("\n{action}: {placeholder}\n"));
+        html_body.push_str(&format!(
+            r#"<p><a href="{placeholder}">{}</a></p>"#,
             escape(&action)
         ));
-    } else {
-        text_body.push_str(&format!("Account notice for {label}.\n"));
-        html.push_str(&format!("<br>Account notice for {}.", escape(label)));
     }
-    html.push_str("</p>");
-    let vars = HashMap::from([
-        ("app_name".into(), escape(&branding.app_name)),
-        ("support_address".into(), escape(contact)),
-    ]);
     let template = TopicTemplate {
         optional,
         subject: subject.into(),
         text_body,
-        html_body: apply_html_shell("topic", html, branding, &vars)?,
+        html_body,
     };
     template.validate_footer(&placeholder)?;
     Ok(template)

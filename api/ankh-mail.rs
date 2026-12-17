@@ -303,7 +303,8 @@ pub fn read_all_dev_mail(out_dir: &Path) -> crate::Result<Vec<Email>>;
 /// [`DevMailer::read_latest`].
 pub fn read_latest_dev_mail(out_dir: &Path) -> crate::Result<Option<Email>>;
 
-/// Freeze a topic preview. The plain text retains the author's Markdown.
+/// Freeze the author's Markdown and its HTML rendering. Only optional
+/// topics add an unsubscribe link.
 pub fn render_topic(
     branding: &MailBranding,
     label: &str,

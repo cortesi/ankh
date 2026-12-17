@@ -268,6 +268,11 @@ Use a unique release key, single-line subject and Markdown file. Use
 absolute HTTPS links without credentials. Images are unsupported. Raw
 HTML appears as text. Use `--body -` to read standard input.
 
+Include any signature or contact details in the Markdown. Ankh preserves
+the source as plain text and renders HTML without the account email layout.
+For optional topics, Ankh appends only the unsubscribe link. Account
+notices have no automatic footer.
+
 ```sh
 preview app-updates --key KEY --subject "PRODUCT VERSION" --body message.md
 show ID --part text
