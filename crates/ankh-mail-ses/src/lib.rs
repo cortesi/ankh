@@ -5,13 +5,16 @@
 //! It takes AWS credentials from the default provider chain: the environment,
 //! the shared config files, or the container credentials of an ECS task role.
 
-use ankh_mail::{Email, Error, Mailer, Result};
+use std::time::Duration;
+
+use ankh_mail::{Email, Error, Mailer, Result, TopicEmail, TopicOutcome};
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_sesv2::{
     Client,
-    config::Region,
+    config::{Region, retry::RetryConfig, timeout::TimeoutConfig},
     error::DisplayErrorContext,
-    types::{Body, Content, Destination, EmailContent, Message},
+    operation::send_email::SendEmailError,
+    types::{Body, Content, Destination, EmailContent, Message, MessageHeader},
 };
 
 /// The charset of each subject and body that SES receives.
@@ -42,6 +45,8 @@ impl SesConfig {
 pub struct SesMailer {
     /// SES v2 client.
     client: Client,
+    /// The release service owns retries and the attempt deadline.
+    topic_client: Client,
 }
 
 impl SesMailer {
@@ -62,20 +67,24 @@ impl SesMailer {
     fn from_sdk_config(config: &SdkConfig) -> Self {
         Self {
             client: Client::new(config),
+            topic_client: Client::from_conf(
+                aws_sdk_sesv2::Config::from(config)
+                    .to_builder()
+                    .retry_config(RetryConfig::disabled())
+                    .timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(Duration::from_secs(20))
+                            .build(),
+                    )
+                    .build(),
+            ),
         }
     }
 }
 
 impl Mailer for SesMailer {
     async fn send(&self, email: &Email) -> Result<()> {
-        let mut body = Body::builder().text(content(&email.text_body)?);
-        if let Some(html) = &email.html_body {
-            body = body.html(content(html)?);
-        }
-        let message = Message::builder()
-            .subject(content(&email.subject)?)
-            .body(body.build())
-            .build();
+        let message = simple_message(email, vec![])?;
         self.client
             .send_email()
             .from_email_address(&email.from)
@@ -86,6 +95,98 @@ impl Mailer for SesMailer {
             .map_err(|err| Error::Delivery(DisplayErrorContext(&err).to_string()))?;
         Ok(())
     }
+
+    fn topic_transport(&self) -> Option<&'static str> {
+        Some("ses")
+    }
+
+    async fn send_topic(&self, topic: &TopicEmail) -> TopicOutcome {
+        let email = topic.email();
+        let Ok(message) = topic_message(topic) else {
+            return TopicOutcome::Permanent("InvalidTopicMessage".into());
+        };
+        let result = self
+            .topic_client
+            .send_email()
+            .from_email_address(&email.from)
+            .feedback_forwarding_email_address(topic.feedback_address())
+            .destination(Destination::builder().to_addresses(&email.to).build())
+            .content(EmailContent::builder().simple(message).build())
+            .send()
+            .await;
+        match result {
+            Ok(response) => match response.message_id {
+                Some(id) if !id.trim().is_empty() => TopicOutcome::Accepted(id),
+                _ => TopicOutcome::Uncertain,
+            },
+            Err(err)
+                if err
+                    .raw_response()
+                    .is_some_and(|r| r.status().is_client_error()) =>
+            {
+                rejection(err.as_service_error())
+            }
+            Err(_) => TopicOutcome::Uncertain,
+        }
+    }
+}
+
+/// Only typed 4xx errors establish rejection. Never persist diagnostic text.
+fn rejection(error: Option<&SendEmailError>) -> TopicOutcome {
+    let code = match error {
+        Some(SendEmailError::TooManyRequestsException(_)) => {
+            return TopicOutcome::Temporary("TooManyRequestsException".into());
+        }
+        Some(SendEmailError::MessageRejected(_)) => "MessageRejected",
+        Some(SendEmailError::AccountSuspendedException(_)) => "AccountSuspendedException",
+        Some(SendEmailError::BadRequestException(_)) => "BadRequestException",
+        Some(SendEmailError::LimitExceededException(_)) => "LimitExceededException",
+        Some(SendEmailError::MailFromDomainNotVerifiedException(_)) => {
+            "MailFromDomainNotVerifiedException"
+        }
+        Some(SendEmailError::NotFoundException(_)) => "NotFoundException",
+        Some(SendEmailError::SendingPausedException(_)) => "SendingPausedException",
+        _ => return TopicOutcome::Uncertain,
+    };
+    TopicOutcome::Permanent(code.into())
+}
+
+/// Refuse development links and mismatched product addresses before submission.
+fn topic_message(topic: &TopicEmail) -> Result<Message> {
+    let headers = topic.headers();
+    if !headers[0].1.starts_with("<https://")
+        || !topic
+            .email()
+            .from
+            .strip_prefix("no-reply@")
+            .is_some_and(|domain| topic.feedback_address().strip_prefix("support@") == Some(domain))
+    {
+        return Err(Error::Delivery("invalid topic branding".into()));
+    }
+    let headers = headers
+        .into_iter()
+        .map(|(name, value)| {
+            MessageHeader::builder()
+                .name(name)
+                .value(value)
+                .build()
+                .map_err(|err| Error::Delivery(err.to_string()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    simple_message(topic.email(), headers)
+}
+
+/// Keep the account and topic encodings identical except for the list headers.
+fn simple_message(email: &Email, headers: Vec<MessageHeader>) -> Result<Message> {
+    let mut body = Body::builder().text(content(&email.text_body)?);
+    if let Some(html) = &email.html_body {
+        body = body.html(content(html)?);
+    }
+    Ok(Message::builder()
+        .set_headers((!headers.is_empty()).then_some(headers))
+        .subject(content(&email.subject)?)
+        .body(body.build())
+        .build())
 }
 
 /// Build one UTF-8 content part of a message.
@@ -101,6 +202,7 @@ fn content(data: &str) -> Result<Content> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use ankh_mail::{MailBranding, PublicBaseUrl, render_topic};
     use aws_config::SdkConfig;
     use aws_sdk_sesv2::config::{Credentials, SharedCredentialsProvider};
     use axum::{
@@ -111,7 +213,10 @@ mod tests {
         routing::post,
     };
     use serde_json::{Value, json};
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+        net::TcpListener,
+    };
 
     use super::*;
 
@@ -129,8 +234,10 @@ mod tests {
     struct Fake {
         /// Requests in arrival order.
         received: Arc<Mutex<Vec<Received>>>,
-        /// Whether the fake refuses each message.
-        reject: bool,
+        /// Status and code for a refusal.
+        rejection: Option<(StatusCode, &'static str)>,
+        /// Simulate an HTTP success without a provider receipt.
+        missing_id: bool,
     }
 
     /// Handle `POST /v2/email/outbound-emails`, the SES v2 `SendEmail` route.
@@ -145,10 +252,13 @@ mod tests {
             authorization,
             body,
         });
-        if fake.reject {
+        if fake.missing_id {
+            return Json(json!({})).into_response();
+        }
+        if let Some((status, code)) = fake.rejection {
             return (
-                StatusCode::BAD_REQUEST,
-                [("x-amzn-errortype", "MessageRejected")],
+                status,
+                [("x-amzn-errortype", code)],
                 Json(json!({"message": "Email address is not verified."})),
             )
                 .into_response();
@@ -247,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn reports_a_refusal_as_a_delivery_error() {
         let fake = Fake {
-            reject: true,
+            rejection: Some((StatusCode::BAD_REQUEST, "MessageRejected")),
             ..Fake::default()
         };
         let mailer = mailer(start_fake(fake.clone()).await);
@@ -260,5 +370,158 @@ mod tests {
         assert!(message.contains("MessageRejected"), "{message}");
         assert!(message.contains("not verified"), "{message}");
         assert_eq!(fake.received.lock().expect("fake lock").len(), 1);
+    }
+
+    /// Use distinct application origins for the two production sender pairs.
+    fn topic(domain: &str, test: bool) -> TopicEmail {
+        let brand = MailBranding::new(
+            "App",
+            PublicBaseUrl::new(format!("https://{domain}")).expect("base"),
+            format!("no-reply@{domain}"),
+            format!("support@{domain}"),
+        );
+        let url = brand.link_url("/api/v1/email/unsubscribe/SECRET");
+        render_topic(&brand, "App updates", "/app/settings", "News", "Latest")
+            .expect("template")
+            .message(&brand, "reader@example.test", &url, test)
+            .expect("message")
+    }
+
+    #[tokio::test]
+    async fn sends_one_message_with_product_feedback_and_both_list_headers() {
+        for domain in ["verber.ai", "restlessmurmur.com"] {
+            for test in [true, false] {
+                let fake = Fake::default();
+                let mailer = mailer(start_fake(fake.clone()).await);
+                let message = topic(domain, test);
+                assert_eq!(
+                    mailer.send_topic(&message).await,
+                    TopicOutcome::Accepted("fake-message-1".into())
+                );
+                let requests = fake.received.lock().expect("fake lock");
+                assert_eq!(requests.len(), 1);
+                let email = message.email();
+                assert_eq!(
+                    requests[0].body,
+                    json!({
+                        "FromEmailAddress":format!("no-reply@{domain}"),
+                        "FeedbackForwardingEmailAddress":format!("support@{domain}"),
+                        "Destination":{"ToAddresses":["reader@example.test"]},
+                        "Content":{"Simple":{
+                            "Subject":{"Charset":"UTF-8","Data":if test {"[TEST] News"} else {"News"}},
+                            "Body":{
+                                "Html":{"Charset":"UTF-8","Data":email.html_body},
+                                "Text":{"Charset":"UTF-8","Data":email.text_body}
+                            },
+                            "Headers":[
+                                {"Name":"List-Unsubscribe","Value":format!("<https://{domain}/api/v1/email/unsubscribe/SECRET>")},
+                                {"Name":"List-Unsubscribe-Post","Value":"List-Unsubscribe=One-Click"}
+                            ]
+                        }}
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_only_typed_rejections_without_sdk_retries() {
+        for (rejection, expected) in [
+            (
+                Some((StatusCode::TOO_MANY_REQUESTS, "TooManyRequestsException")),
+                TopicOutcome::Temporary("TooManyRequestsException".into()),
+            ),
+            (
+                Some((StatusCode::BAD_REQUEST, "MessageRejected")),
+                TopicOutcome::Permanent("MessageRejected".into()),
+            ),
+            (
+                Some((StatusCode::BAD_REQUEST, "Other")),
+                TopicOutcome::Uncertain,
+            ),
+            (
+                Some((StatusCode::SERVICE_UNAVAILABLE, "TooManyRequestsException")),
+                TopicOutcome::Uncertain,
+            ),
+            (None, TopicOutcome::Uncertain),
+        ] {
+            let fake = Fake {
+                rejection,
+                missing_id: rejection.is_none(),
+                ..Fake::default()
+            };
+            let mailer = mailer(start_fake(fake.clone()).await);
+            assert_eq!(
+                mailer.send_topic(&topic("example.test", false)).await,
+                expected,
+                "{rejection:?}"
+            );
+            assert_eq!(fake.received.lock().expect("fake lock").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_response_is_uncertain_and_never_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("local");
+        let mailer = mailer(format!("http://{}", listener.local_addr().expect("local")));
+        let fake = Fake::default();
+        let received = fake.received.clone();
+        // Read the entire signed POST before closing without a status line.
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.expect("connection");
+                let mut reader = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.expect("header"), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().expect("length"));
+                    }
+                }
+                let mut bytes = vec![0; length.expect("length")];
+                reader.read_exact(&mut bytes).await.expect("body");
+                received.lock().expect("lock").push(Received {
+                    authorization: String::new(),
+                    body: serde_json::from_slice(&bytes).expect("body"),
+                });
+            }
+        });
+        assert_eq!(
+            mailer.send_topic(&topic("example.test", false)).await,
+            TopicOutcome::Uncertain
+        );
+        task.abort();
+        assert_eq!(fake.received.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refuses_local_links_and_cross_product_feedback_before_sending() {
+        let fake = Fake::default();
+        let mailer = mailer(start_fake(fake.clone()).await);
+        for (origin, support) in [
+            ("http://localhost:8080", "support@example.test"),
+            ("https://example.test", "support@other.test"),
+        ] {
+            let brand = MailBranding::new(
+                "Example",
+                PublicBaseUrl::new(origin).expect("base"),
+                "no-reply@example.test",
+                support,
+            );
+            let url = brand.link_url("/api/v1/email/unsubscribe/SECRET");
+            let topic = render_topic(&brand, "News", "/settings", "Release", "Details")
+                .expect("preview")
+                .message(&brand, "reader@example.test", &url, true)
+                .expect("message");
+            assert_eq!(
+                mailer.send_topic(&topic).await,
+                TopicOutcome::Permanent("InvalidTopicMessage".into())
+            );
+        }
+        assert!(fake.received.lock().expect("lock").is_empty());
     }
 }
