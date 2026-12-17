@@ -1,4 +1,5 @@
-//! Render a release once, then bind each message to one unsubscribe link.
+//! Render one release and bind a personal unsubscribe link only for
+//! subscribers.
 
 use std::collections::HashMap;
 
@@ -23,23 +24,25 @@ pub enum TopicOutcome {
 /// Stored preview, before substitution of the per-attempt unsubscribe link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TopicTemplate {
+    /// Only optional topics have an unsubscribe block.
+    pub optional: bool,
     /// Reviewed subject.
     pub subject: String,
-    /// Plain text with the placeholder URL.
+    /// Plain text with a placeholder for optional topics.
     pub text_body: String,
-    /// HTML with the placeholder URL.
+    /// HTML with a placeholder for optional topics.
     pub html_body: String,
 }
 
-/// One addressed message. The body and headers share the same secret URL.
+/// One addressed message. Subscriber bodies and headers share one secret URL.
 /// Do not expose message contents in diagnostics.
 pub struct TopicEmail {
-    /// Both bodies contain the recipient's unsubscribe URL.
+    /// The final subject and both bodies.
     email: Email,
     /// Product support address.
     feedback: String,
     /// Link for the one-click header.
-    unsubscribe_url: String,
+    unsubscribe_url: Option<String>,
 }
 
 impl TopicEmail {
@@ -53,12 +56,14 @@ impl TopicEmail {
         &self.feedback
     }
 
-    /// Both RFC 8058 headers.
-    pub fn headers(&self) -> [(&'static str, String); 2] {
-        [
-            ("List-Unsubscribe", format!("<{}>", self.unsubscribe_url)),
-            ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into()),
-        ]
+    /// Both RFC 8058 headers for subscribers, neither for tests or notices.
+    pub fn headers(&self) -> impl Iterator<Item = (&'static str, String)> {
+        self.unsubscribe_url.iter().flat_map(|url| {
+            [
+                ("List-Unsubscribe", format!("<{url}>")),
+                ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into()),
+            ]
+        })
     }
 }
 
@@ -111,7 +116,7 @@ impl TopicTemplate {
         &self,
         branding: &MailBranding,
         to: &str,
-        unsubscribe_url: &str,
+        unsubscribe_url: Option<&str>,
         test: bool,
     ) -> Result<TopicEmail> {
         check_subject(&self.subject)?;
@@ -120,19 +125,36 @@ impl TopicTemplate {
         }
         let prefix = link_prefix(branding)?;
         let placeholder = format!("{prefix}{MARKER}");
-        if !unsubscribe_url.strip_prefix(&prefix).is_some_and(|token| {
-            !token.is_empty()
-                && token != MARKER
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        }) || !self.has_placeholder(&placeholder)
-        {
-            return Err(Error::InvalidTemplate("invalid unsubscribe link".into()));
-        }
+        self.validate_footer(&placeholder)?;
+        let (text_body, html_body) = match (self.optional, test, unsubscribe_url) {
+            (true, false, Some(url))
+                if url.starts_with("https://")
+                    && url.strip_prefix(&prefix).is_some_and(|token| {
+                        !token.is_empty()
+                            && token != MARKER
+                            && token
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    }) =>
+            {
+                (
+                    self.text_body.replace(&placeholder, url),
+                    self.html_body.replace(&placeholder, url),
+                )
+            }
+            (true, true, None) => (
+                self.text_body.replace(&placeholder, "[disabled in test]"),
+                self.html_body.replace(
+                    &format!(r#"href="{placeholder}""#),
+                    r#"title="Disabled in test""#,
+                ),
+            ),
+            (false, _, None) => (self.text_body.clone(), self.html_body.clone()),
+            _ => return Err(Error::InvalidTemplate("invalid unsubscribe link".into())),
+        };
         Ok(TopicEmail {
             feedback: branding.support_address.clone(),
-            unsubscribe_url: unsubscribe_url.to_owned(),
+            unsubscribe_url: unsubscribe_url.map(str::to_owned),
             email: Email {
                 to: to.into(),
                 from: branding.sender.clone(),
@@ -141,17 +163,25 @@ impl TopicTemplate {
                 } else {
                     self.subject.clone()
                 },
-                text_body: self.text_body.replace(&placeholder, unsubscribe_url),
-                html_body: Some(self.html_body.replace(&placeholder, unsubscribe_url)),
+                text_body,
+                html_body: Some(html_body),
             },
         })
     }
 
     /// Prevent substitution into a link or text supplied by the author.
-    fn has_placeholder(&self, placeholder: &str) -> bool {
-        [&self.text_body, &self.html_body]
-            .iter()
-            .all(|body| body.matches(MARKER).count() == 1 && body.contains(placeholder))
+    fn validate_footer(&self, placeholder: &str) -> Result<()> {
+        let count = usize::from(self.optional);
+        let valid = [&self.text_body, &self.html_body].iter().all(|body| {
+            body.matches(MARKER).count() == count
+                && body.matches("/api/v1/email/unsubscribe/").count() == count
+        }) && (!self.optional
+            || (self.text_body.contains(placeholder)
+                && self.html_body.contains(&format!(r#"href="{placeholder}""#))));
+        if !valid {
+            return Err(Error::InvalidTemplate("invalid unsubscribe footer".into()));
+        }
+        Ok(())
     }
 }
 
@@ -199,49 +229,50 @@ fn render_markdown(markdown: &str) -> Result<String> {
 pub fn render_topic(
     branding: &MailBranding,
     label: &str,
-    settings_path: &str,
+    optional: bool,
     subject: &str,
     markdown: &str,
 ) -> Result<TopicTemplate> {
     check_subject(subject)?;
     check_address(&branding.sender)?;
     check_address(&branding.support_address)?;
-    if markdown.trim().is_empty() || label.trim().is_empty() || !settings_path.starts_with('/') {
-        return Err(Error::InvalidTemplate(
-            "missing body, topic label or settings path".into(),
-        ));
+    if markdown.trim().is_empty() || label.trim().is_empty() {
+        return Err(Error::InvalidTemplate("missing body or topic label".into()));
     }
     let placeholder = format!("{}{MARKER}", link_prefix(branding)?);
-    let settings = branding.link_url(settings_path);
     let contact = &branding.support_address;
     let sender = format!("{} ({})", branding.app_name, branding.sender);
-    let reason = format!("You received this email because you subscribed to {label}.");
-    let action = format!("Unsubscribe from {label}");
-    let text_body = format!(
-        "{markdown}\n\n{sender}\nContact: {contact}\n{reason}\nSettings: {settings}\n{action}: {placeholder}\n"
-    );
-    let html = format!(
-        r#"{}<hr><p>{}<br>Contact: <a href="mailto:{contact}">{contact}</a><br>{}<br><a href="{}">Settings</a><br><a href="{placeholder}">{}</a></p>"#,
+    let mut text_body = format!("{markdown}\n\n{sender}\nContact: {contact}\n");
+    let mut html = format!(
+        r#"{}<hr><p>{}<br>Contact: <a href="mailto:{contact}">{contact}</a>"#,
         render_markdown(markdown)?,
         escape(&sender),
-        escape(&reason),
-        escape(&settings),
-        escape(&action),
         contact = escape(contact)
     );
+    if optional {
+        let reason = format!("You received this email as a member of {label}.");
+        let action = format!("Unsubscribe from {label}");
+        text_body.push_str(&format!("{reason}\n{action}: {placeholder}\n"));
+        html.push_str(&format!(
+            r#"<br>{}<br><a href="{placeholder}">{}</a>"#,
+            escape(&reason),
+            escape(&action)
+        ));
+    } else {
+        text_body.push_str(&format!("Account notice for {label}.\n"));
+        html.push_str(&format!("<br>Account notice for {}.", escape(label)));
+    }
+    html.push_str("</p>");
     let vars = HashMap::from([
         ("app_name".into(), escape(&branding.app_name)),
         ("support_address".into(), escape(contact)),
     ]);
     let template = TopicTemplate {
+        optional,
         subject: subject.into(),
         text_body,
         html_body: apply_html_shell("topic", html, branding, &vars)?,
     };
-    if !template.has_placeholder(&placeholder) {
-        return Err(Error::InvalidTemplate(
-            "expected exactly one unsubscribe link".into(),
-        ));
-    }
+    template.validate_footer(&placeholder)?;
     Ok(template)
 }

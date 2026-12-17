@@ -473,7 +473,6 @@ impl Mailer for DevMailer {
     async fn send_topic(&self, message: &TopicEmail) -> TopicOutcome {
         let headers: String = message
             .headers()
-            .into_iter()
             .map(|(name, value)| format!("{name}: {value}\n"))
             .collect();
         match self.capture(message.email(), &headers) {
@@ -971,7 +970,7 @@ mod tests {
         super::render_topic(
             brand,
             "App updates",
-            "/app/settings",
+            true,
             "New version",
             "**Change** [details](https://example.test/news) <script>alert(1)</script>",
         )
@@ -990,12 +989,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let mailer = DevMailer::new(dir.path());
         let url = "https://example.test/api/v1/email/unsubscribe/SECRET";
-        let test = preview
-            .message(&brand, "a@example.test", url, true)
-            .expect("test");
-        assert_eq!(test.email().subject, "[TEST] New version");
+        let subscriber = preview
+            .message(&brand, "a@example.test", Some(url), false)
+            .expect("subscriber");
+        assert_eq!(subscriber.email().subject, "New version");
         assert!(!preview.text_body.contains("SECRET"));
-        let super::TopicOutcome::Accepted(id) = block_ready(mailer.send_topic(&test)) else {
+        let super::TopicOutcome::Accepted(id) = block_ready(mailer.send_topic(&subscriber)) else {
             panic!("missing receipt")
         };
         let raw = fs::read_to_string(dir.path().join(format!("{id}.txt"))).expect("text");
@@ -1003,17 +1002,17 @@ mod tests {
         assert!(headers.contains(&format!("List-Unsubscribe: <{url}>")));
         assert!(headers.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"));
         let captured = mailer.read_latest().expect("read").expect("captured");
-        assert_eq!(&captured, test.email());
+        assert_eq!(&captured, subscriber.email());
         for part in [
             &captured.text_body,
             captured.html_body.as_ref().expect("HTML"),
         ] {
+            assert!(!part.contains("/settings"));
             for value in [
                 "Example App",
                 "no-reply@example.test",
                 "support@example.test",
-                "you subscribed to App updates",
-                "https://example.test/app/settings",
+                "member of App updates",
                 "Unsubscribe from App updates",
                 url,
             ] {
@@ -1024,7 +1023,7 @@ mod tests {
             .message(
                 &brand,
                 "b@example.test",
-                &url.replace("SECRET", "OTHER"),
+                Some(&url.replace("SECRET", "OTHER")),
                 false,
             )
             .expect("release");
@@ -1040,10 +1039,10 @@ mod tests {
     #[test]
     fn reject_unsafe_previews_and_misbound_links() {
         let mut brand = branding();
-        assert!(super::render_topic(&brand, "News", "/settings", "News", "Hello").is_err());
+        assert!(super::render_topic(&brand, "News", true, "News", "Hello").is_err());
         brand.public_base_url = PublicBaseUrl::new("http://localhost:8080").expect("local");
         for subject in ["", "Hi\rBcc: x", "Hi\nBcc: x", "Hi\u{2028}Bcc: x"] {
-            assert!(super::render_topic(&brand, "News", "/settings", subject, "Hello").is_err());
+            assert!(super::render_topic(&brand, "News", true, subject, "Hello").is_err());
         }
         for body in [
             "",
@@ -1056,33 +1055,85 @@ mod tests {
             "ANKH_UNSUBSCRIBE_TOKEN",
         ] {
             assert!(
-                super::render_topic(&brand, "News", "/settings", "News", body).is_err(),
+                super::render_topic(&brand, "News", true, "News", body).is_err(),
                 "{body}"
             );
         }
+        let local = topic_template(&brand);
+        assert!(
+            local
+                .message(
+                    &brand,
+                    "a@example.test",
+                    Some("http://localhost:8080/api/v1/email/unsubscribe/fresh"),
+                    false
+                )
+                .is_err()
+        );
+        brand.public_base_url = PublicBaseUrl::new("https://example.test").expect("base");
         let preview = topic_template(&brand);
+        assert!(
+            preview
+                .message(&brand, "a@example.test", None, false)
+                .is_err()
+        );
         for url in [
             "",
-            "http://other/api/v1/email/unsubscribe/token",
-            "http://localhost:8080/api/v1/email/unsubscribe/",
-            "http://localhost:8080/api/v1/email/unsubscribe/abc\r\nBcc: x",
+            "https://other/api/v1/email/unsubscribe/token",
+            "https://example.test/api/v1/email/unsubscribe/",
+            "https://example.test/api/v1/email/unsubscribe/abc\r\nBcc: x",
         ] {
             assert!(
                 preview
-                    .message(&brand, "a@example.test", url, false)
+                    .message(&brand, "a@example.test", Some(url), false)
                     .is_err()
             );
         }
-        let url = "http://localhost:8080/api/v1/email/unsubscribe/fresh";
+        let url = "https://example.test/api/v1/email/unsubscribe/fresh";
         assert!(
             preview
-                .message(&brand, "a@example.test,b@example.test", url, false)
+                .message(&brand, "a@example.test,b@example.test", Some(url), false)
                 .is_err()
         );
         assert!(
             preview
-                .message(&brand, "a@example.test", url, false)
+                .message(&brand, "a@example.test", Some(url), false)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn notices_and_direct_tests_have_no_actionable_unsubscribe_link() {
+        let mut brand = branding();
+        brand.public_base_url = PublicBaseUrl::new("https://example.test").expect("base");
+        let to = "a@example.test";
+        for (optional, test) in [(true, true), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mailer = DevMailer::new(dir.path());
+            let label = if optional { "News" } else { "All users" };
+            let template = super::render_topic(&brand, label, optional, "Message", "Details")
+                .expect("preview");
+            let url = "https://example.test/api/v1/email/unsubscribe/SECRET";
+            assert!(template.message(&brand, to, Some(url), test).is_err());
+            let message = template.message(&brand, to, None, test).expect("message");
+            assert_eq!(
+                message.email().subject,
+                if test { "[TEST] Message" } else { "Message" }
+            );
+            let super::TopicOutcome::Accepted(id) = block_ready(mailer.send_topic(&message)) else {
+                panic!("receipt")
+            };
+            for ext in ["txt", "html"] {
+                let part =
+                    fs::read_to_string(dir.path().join(format!("{id}.{ext}"))).expect("read");
+                assert!(part.contains(label));
+                assert!(!part.contains("List-Unsubscribe"));
+                assert!(!part.contains("/api/v1/email/unsubscribe/"));
+                assert!(!part.contains("ANKH_UNSUBSCRIBE_TOKEN"));
+                assert!(!part.contains("/settings"));
+                assert_eq!(part.contains("Unsubscribe"), optional);
+                assert_eq!(part.to_lowercase().contains("disabled in test"), optional);
+            }
+        }
     }
 }

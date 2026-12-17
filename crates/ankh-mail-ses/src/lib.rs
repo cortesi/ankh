@@ -151,20 +151,18 @@ fn rejection(error: Option<&SendEmailError>) -> TopicOutcome {
     TopicOutcome::Permanent(code.into())
 }
 
-/// Refuse development links and mismatched product addresses before submission.
+/// Check the product addresses even when no list headers apply.
 fn topic_message(topic: &TopicEmail) -> Result<Message> {
-    let headers = topic.headers();
-    if !headers[0].1.starts_with("<https://")
-        || !topic
-            .email()
-            .from
-            .strip_prefix("no-reply@")
-            .is_some_and(|domain| topic.feedback_address().strip_prefix("support@") == Some(domain))
+    if !topic
+        .email()
+        .from
+        .strip_prefix("no-reply@")
+        .is_some_and(|domain| topic.feedback_address().strip_prefix("support@") == Some(domain))
     {
         return Err(Error::Delivery("invalid topic branding".into()));
     }
-    let headers = headers
-        .into_iter()
+    let headers = topic
+        .headers()
         .map(|(name, value)| {
             MessageHeader::builder()
                 .name(name)
@@ -373,7 +371,7 @@ mod tests {
     }
 
     /// Use distinct application origins for the two production sender pairs.
-    fn topic(domain: &str, test: bool) -> TopicEmail {
+    fn topic(domain: &str, optional: bool, test: bool) -> TopicEmail {
         let brand = MailBranding::new(
             "App",
             PublicBaseUrl::new(format!("https://{domain}")).expect("base"),
@@ -381,19 +379,30 @@ mod tests {
             format!("support@{domain}"),
         );
         let url = brand.link_url("/api/v1/email/unsubscribe/SECRET");
-        render_topic(&brand, "App updates", "/app/settings", "News", "Latest")
-            .expect("template")
-            .message(&brand, "reader@example.test", &url, test)
-            .expect("message")
+        render_topic(
+            &brand,
+            if optional { "App updates" } else { "All users" },
+            optional,
+            "News",
+            "Latest",
+        )
+        .expect("template")
+        .message(
+            &brand,
+            "reader@example.test",
+            (optional && !test).then_some(url.as_str()),
+            test,
+        )
+        .expect("message")
     }
 
     #[tokio::test]
-    async fn sends_one_message_with_product_feedback_and_both_list_headers() {
+    async fn sends_product_feedback_and_only_adds_list_headers_for_subscribers() {
         for domain in ["verber.ai", "restlessmurmur.com"] {
-            for test in [true, false] {
+            for (optional, test) in [(true, false), (true, true), (false, true), (false, false)] {
                 let fake = Fake::default();
                 let mailer = mailer(start_fake(fake.clone()).await);
-                let message = topic(domain, test);
+                let message = topic(domain, optional, test);
                 assert_eq!(
                     mailer.send_topic(&message).await,
                     TopicOutcome::Accepted("fake-message-1".into())
@@ -401,25 +410,32 @@ mod tests {
                 let requests = fake.received.lock().expect("fake lock");
                 assert_eq!(requests.len(), 1);
                 let email = message.email();
-                assert_eq!(
-                    requests[0].body,
-                    json!({
-                        "FromEmailAddress":format!("no-reply@{domain}"),
-                        "FeedbackForwardingEmailAddress":format!("support@{domain}"),
-                        "Destination":{"ToAddresses":["reader@example.test"]},
-                        "Content":{"Simple":{
-                            "Subject":{"Charset":"UTF-8","Data":if test {"[TEST] News"} else {"News"}},
-                            "Body":{
-                                "Html":{"Charset":"UTF-8","Data":email.html_body},
-                                "Text":{"Charset":"UTF-8","Data":email.text_body}
-                            },
-                            "Headers":[
-                                {"Name":"List-Unsubscribe","Value":format!("<https://{domain}/api/v1/email/unsubscribe/SECRET>")},
-                                {"Name":"List-Unsubscribe-Post","Value":"List-Unsubscribe=One-Click"}
-                            ]
-                        }}
-                    })
-                );
+                let mut expected = json!({
+                    "FromEmailAddress":format!("no-reply@{domain}"),
+                    "FeedbackForwardingEmailAddress":format!("support@{domain}"),
+                    "Destination":{"ToAddresses":["reader@example.test"]},
+                    "Content":{"Simple":{
+                        "Subject":{"Charset":"UTF-8","Data":if test {"[TEST] News"} else {"News"}},
+                        "Body":{
+                            "Html":{"Charset":"UTF-8","Data":email.html_body},
+                            "Text":{"Charset":"UTF-8","Data":email.text_body}
+                        }
+                    }}
+                });
+                if optional && !test {
+                    expected["Content"]["Simple"]["Headers"] = json!([
+                        {"Name":"List-Unsubscribe","Value":format!("<https://{domain}/api/v1/email/unsubscribe/SECRET>")},
+                        {"Name":"List-Unsubscribe-Post","Value":"List-Unsubscribe=One-Click"}
+                    ]);
+                } else {
+                    assert!(
+                        !requests[0]
+                            .body
+                            .to_string()
+                            .contains("/api/v1/email/unsubscribe/")
+                    );
+                }
+                assert_eq!(requests[0].body, expected);
             }
         }
     }
@@ -452,7 +468,7 @@ mod tests {
             };
             let mailer = mailer(start_fake(fake.clone()).await);
             assert_eq!(
-                mailer.send_topic(&topic("example.test", false)).await,
+                mailer.send_topic(&topic("example.test", true, false)).await,
                 expected,
                 "{rejection:?}"
             );
@@ -491,7 +507,7 @@ mod tests {
             }
         });
         assert_eq!(
-            mailer.send_topic(&topic("example.test", false)).await,
+            mailer.send_topic(&topic("example.test", true, false)).await,
             TopicOutcome::Uncertain
         );
         task.abort();
@@ -499,23 +515,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_local_links_and_cross_product_feedback_before_sending() {
+    async fn refuses_cross_product_feedback_with_and_without_list_headers() {
         let fake = Fake::default();
         let mailer = mailer(start_fake(fake.clone()).await);
-        for (origin, support) in [
-            ("http://localhost:8080", "support@example.test"),
-            ("https://example.test", "support@other.test"),
-        ] {
-            let brand = MailBranding::new(
-                "Example",
-                PublicBaseUrl::new(origin).expect("base"),
-                "no-reply@example.test",
-                support,
-            );
+        let brand = MailBranding::new(
+            "Example",
+            PublicBaseUrl::new("https://example.test").expect("base"),
+            "no-reply@example.test",
+            "support@other.test",
+        );
+        for (optional, test) in [(true, false), (true, true), (false, true), (false, false)] {
             let url = brand.link_url("/api/v1/email/unsubscribe/SECRET");
-            let topic = render_topic(&brand, "News", "/settings", "Release", "Details")
+            let topic = render_topic(&brand, "News", optional, "Release", "Details")
                 .expect("preview")
-                .message(&brand, "reader@example.test", &url, true)
+                .message(
+                    &brand,
+                    "reader@example.test",
+                    (optional && !test).then_some(url.as_str()),
+                    test,
+                )
                 .expect("message");
             assert_eq!(
                 mailer.send_topic(&topic).await,
