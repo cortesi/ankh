@@ -1,14 +1,12 @@
 # Ankh
 
-Ankh is the shared identity layer for Restless and Verber Web. It owns the
-common account, organization, session, device authorization, mail, admin, CLI,
-and auth UI substrate while each leaf product keeps its product routes, product
-tables, branding, and deployment shape.
+Restless Murmur and Verber embed Ankh for account management. Each product
+runs its own service and database. Ankh supplies registration, sign-in,
+account settings, organizations, operator tools, mail and optional bug reports.
 
-The shared crates and frontend packages are implemented and consumed by both
-leaf checkouts (`../restless` and `../verber-mono/site`) through Cargo `path` and
-frontend `file:` dependencies. `docs/contracts.md` is the authoritative contract
-for the shared surface and the sibling-checkout layout.
+Read the [integration contracts](docs/contracts.md) before changing a shared
+interface. See [operator commands](docs/operators.md) for account inspection,
+waitlist review and job recovery.
 
 Use `vadmin updates` or `rcli --profile prod updates` to manage email topics
 and inspect destinations before sending. See [Operate email updates](docs/email-updates.md)
@@ -19,7 +17,9 @@ for sender checks, release approval and recovery.
 - `ankh-types` — shared IDs and DTOs (and the TypeScript generation pipeline).
 - `ankh-names` — shared namespace name policies.
 - `ankh-constants` — identity/session/mail/admin defaults.
-- `ankh-db` — canonical identity schema and database methods.
+- `ankh-core` — account operations and product changes in one transaction.
+- `ankh-db` — Postgres schema, migrations, credential storage and job queues.
+- `ankh-client` — native browser sign-in, loopback callback and session client.
 - `ankh-mail` — transactional and topic mail rendering and delivery.
 - `ankh-mail-ses` — mail delivery through Amazon SES.
 - `ankh-web` — Axum routers, extractors, services, hooks, and audit surfaces.
