@@ -14,6 +14,7 @@ mod router;
 mod sessions;
 mod settings;
 mod sysadmins;
+mod updates;
 mod users;
 
 pub use audit::{

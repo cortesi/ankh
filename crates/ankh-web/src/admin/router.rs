@@ -10,6 +10,7 @@ use super::{auth, device_sessions, namespaces, orgs, sessions, settings, sysadmi
 /// Build the mountable Ankh admin router under `/admin/v1`.
 pub fn admin_router() -> Router {
     Router::new()
+        .nest("/admin/v1/updates", super::updates::router())
         .route("/admin/v1/auth/login", post(auth::login))
         .route("/admin/v1/sysadmins", get(sysadmins::list_sysadmins))
         .route("/admin/v1/sysadmins/me", get(sysadmins::whoami))

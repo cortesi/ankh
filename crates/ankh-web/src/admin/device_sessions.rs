@@ -197,7 +197,7 @@ pub async fn revoke_device_session(
     Path(id): Path<String>,
 ) -> AdminResult<impl IntoResponse> {
     let session_id = parse_device_session_id(id.as_str())?;
-    let result = async {
+    let result: AdminResult<_> = async {
         let db = state
             .db_pool()
             .get()

@@ -43,7 +43,7 @@ pub struct AdminError {
 
 impl AdminError {
     /// Create a new admin error.
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
