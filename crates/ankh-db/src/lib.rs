@@ -47,7 +47,7 @@ pub use models::{
 };
 pub use pg::{
     account::{AccountChange, Suspension, UserRef},
-    device::revoke_device_session_in,
+    device::{legacy_device_login, revoke_device_session_in},
     identity::{MethodChange, ProviderKey, change_method_in, issue_provider_session_in},
     namespace::set_namespace_suspended_in,
     org::{delete_org_in, lock_organization, queue_org_invite_in, remove_org_member_in},

@@ -9,10 +9,10 @@ use tokio_postgres::{GenericClient, Transaction};
 
 use super::{ListQuery, parse_cursor};
 use crate::{
-    AnkhDb, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant, DeviceAuthGrantId,
-    DeviceAuthGrantRequest, DevicePlatform, DeviceSession, DeviceSessionId, DeviceSessionStatus,
-    DeviceSessionSummary, Error, Result, SessionId, UserDetail, UserId, fill_random, hash_secret,
-    make_cursor,
+    AnkhDb, AnkhDbPool, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,
+    DeviceAuthGrantId, DeviceAuthGrantRequest, DevicePlatform, DeviceSession, DeviceSessionId,
+    DeviceSessionStatus, DeviceSessionSummary, Error, Result, SessionId, UserDetail, UserId,
+    fill_random, hash_secret, make_cursor, operations,
     pg::user::{USER_DETAIL_COLUMNS, user_detail_from_row},
 };
 
@@ -259,6 +259,35 @@ async fn consume(tx: &Transaction<'_>, code_hash: &str, verifier: &str) -> Resul
         .ok_or_else(|| Error::DeviceAuthGrantExpired(code_hash.into()))?;
     grant.consumed_at = Some(row.get(0));
     Ok(grant)
+}
+
+/// Sign in an installed password-based device client. Recheck the proof and
+/// standing under the same lock that serializes password resets and issuance.
+pub async fn legacy_device_login(
+    pool: &AnkhDbPool,
+    identifier: &str,
+    password: &str,
+    name: &str,
+    platform: &DevicePlatform,
+    limit: Option<u32>,
+) -> Result<(CreatedDeviceSession, String)> {
+    let proof = operations::verify(pool, identifier, password).await?;
+    let mut db = pool.get().await?;
+    let tx = db.client_mut().transaction().await?;
+    let user = operations::lock_proof(&tx, proof).await?;
+    require_active(&user)?;
+    let created = insert_device(
+        &tx,
+        user.id,
+        name,
+        platform,
+        DEVICE_SESSION_TTL,
+        limit,
+        "legacy_password",
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((created, user.email))
 }
 
 /// Create a device session for the supplied user.

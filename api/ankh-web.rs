@@ -839,6 +839,10 @@ pub fn email_settings_router_for_topics<S: 'static + Clone + Send + Sync>(
 /// Emit an audit event and record best-effort failures on shared state.
 pub async fn emit_admin_audit(state: &AnkhWebState, event: AdminAuditEvent);
 
+/// Mount only while installed clients need password sign-in. The default
+/// Ankh router exposes only the browser authorization flow for devices.
+pub fn legacy_device_login_router() -> Router;
+
 /// Check the runtime grants, component versions, pause and designated operator.
 /// Return only status, even when credentials or connection settings are
 /// malformed.

@@ -1656,6 +1656,17 @@ pub async fn issue_provider_session_in(
     ttl: Duration,
 ) -> crate::Result<String>;
 
+/// Sign in an installed password-based device client. Recheck the proof and
+/// standing under the same lock that serializes password resets and issuance.
+pub async fn legacy_device_login(
+    pool: &AnkhDbPool,
+    identifier: &str,
+    password: &str,
+    name: &str,
+    platform: &DevicePlatform,
+    limit: Option<u32>,
+) -> crate::Result<(CreatedDeviceSession, String)>;
+
 /// Capture and lock the organization and its namespace for product cleanup.
 pub async fn lock_organization(
     tx: &Transaction<'_>,

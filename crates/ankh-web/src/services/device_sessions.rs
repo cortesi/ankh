@@ -170,6 +170,15 @@ fn valid_verifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
 }
 
+/// Bound the platform label stored with each session.
+pub fn validate_platform(platform: &str) -> ApiResult<()> {
+    if platform.is_empty() || platform.len() > 64 || !platform.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(ApiError::bad_request("Invalid platform"));
+    }
+    Ok(())
+}
+
 /// Check all caller-supplied parameters before storing a pending action.
 pub fn validate_authorization_request(request: &mut DeviceAuthorizationRequest) -> ApiResult<()> {
     if !valid_s256(&request.code_challenge) {
@@ -181,11 +190,7 @@ pub fn validate_authorization_request(request: &mut DeviceAuthorizationRequest) 
     {
         return Err(ApiError::bad_request("Invalid state"));
     }
-    let platform = request.platform.as_str();
-    if platform.is_empty() || platform.len() > 64 || !platform.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(ApiError::bad_request("Invalid platform"));
-    }
+    validate_platform(request.platform.as_str())?;
     if request.redirect_port == 0 {
         return Err(ApiError::bad_request("Invalid redirect port"));
     }

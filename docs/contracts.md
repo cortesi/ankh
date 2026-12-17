@@ -121,6 +121,12 @@ The [defaults](../crates/ankh-constants/src/lib.rs) give a browser session
 device request renews the device session for 90 days. Restless limits each
 account to ten active devices. Verber configures no device count limit.
 
+Verber alone mounts the [temporary device login router](../crates/ankh-web/src/legacy.rs).
+Installed Privacy Desktop builds use `POST /api/v1/device/login` after the one-time
+device reset. The route shares website login limits, requires an active account and
+issues a revocable device token. It accepts no browser origin and sets no cookie.
+Remove this router after the next desktop update and user notice.
+
 ## Operate mail and background work
 
 Account operations queue required mail. Check the delivery outcome before

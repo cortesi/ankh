@@ -94,19 +94,25 @@ pub async fn login(
     email: String,
     password: String,
 ) -> ApiResult<AuthSuccess> {
-    if email.len() > 512 {
-        return Err(bad_request(errors::INVALID_EMAIL));
-    }
-    let identifier = normalize_email(&email);
-    if identifier.contains('@') {
-        validate_email(&identifier).map_err(bad_request)?;
-    }
-    state.rate_limiters().check_login(&identifier)?;
+    let identifier = login_identifier(state, &email)?;
     Ok(state
         .accounts()
         .authenticate(&identifier, &password)
         .await?
         .into())
+}
+
+/// Browser and installed device clients share the same login limits.
+pub fn login_identifier(state: &AnkhWebState, email: &str) -> ApiResult<String> {
+    if email.len() > 512 {
+        return Err(bad_request(errors::INVALID_EMAIL));
+    }
+    let identifier = normalize_email(email);
+    if identifier.contains('@') {
+        validate_email(&identifier).map_err(bad_request)?;
+    }
+    state.rate_limiters().check_login(&identifier)?;
+    Ok(identifier)
 }
 
 /// Project the account consistently for signup, login and current-session

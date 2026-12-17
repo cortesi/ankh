@@ -15,6 +15,8 @@ pub mod dev_auth;
 mod errors;
 mod hooks;
 pub mod jobs;
+mod legacy;
+pub use legacy::legacy_device_login_router;
 mod mail;
 mod private_check;
 mod services;

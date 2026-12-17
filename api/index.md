@@ -117,7 +117,7 @@ Canonical Ankh identity database schema and query layer.
 - Binaries: ankh-bootstrap
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types, pinpoint-types (optional)
 - Workspace dependents: ankh-cli (dev), ankh-core, ankh-demo, ankh-testdata, ankh-web
-- Items: 304
+- Items: 305
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, serde_json, swc_common, tokio-postgres, uuid
 
 ## ankh-core
@@ -149,7 +149,7 @@ Shared Ankh web services, extractors, routers, hooks, and audit seams.
 - Declared features: dev-auth, reports
 - Workspace dependencies: ankh-constants, ankh-core, ankh-db, ankh-mail, ankh-names, ankh-testdata (optional), ankh-types, pinpoint-types (optional)
 - Workspace dependents: ankh-cli (dev), ankh-demo
-- Items: 139
+- Items: 140
 - Exposes: ankh-core, ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common, tokio-postgres, uuid
 
 ## ankh-demo
