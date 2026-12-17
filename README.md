@@ -10,6 +10,9 @@ leaf checkouts (`../restless` and `../verber-mono/verber-web`) through Cargo `pa
 frontend `file:` dependencies. `docs/contracts.md` is the authoritative contract
 for the shared surface and the sibling-checkout layout.
 
+See [Operate email updates](docs/email-updates.md) to qualify a sender, review
+a release, and recover an interrupted send.
+
 ## Crates
 
 - `ankh-types` — shared IDs and DTOs (and the TypeScript generation pipeline).
