@@ -8,6 +8,7 @@ mod email;
 mod ids;
 mod public;
 pub mod ts;
+pub mod update_admin;
 
 pub use account::{
     AccountRefusal, AccountStateKind, DeviceLoginAccount, DeviceLoginRequest, DeviceLoginResponse,
