@@ -79,6 +79,7 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "getrandom 0.4.3",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

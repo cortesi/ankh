@@ -238,7 +238,7 @@ impl Mailer for RecordingMailer {}
 /// Shorthand for mail operation results.
 pub type Result<T> = Result<T, Error>;
 
-/// One addressed message. The body and headers share the same secret URL.
+/// One addressed message. Subscriber bodies and headers share one secret URL.
 /// Do not expose message contents in diagnostics.
 pub struct TopicEmail {/* private fields */}
 
@@ -249,8 +249,8 @@ impl TopicEmail {
     /// Destination for bounce and complaint reports.
     pub fn feedback_address(&self) -> &str;
 
-    /// Both RFC 8058 headers.
-    pub fn headers(&self) -> [(&'static str, String); 2];
+    /// Both RFC 8058 headers for subscribers, neither for tests or notices.
+    pub fn headers(&self) -> impl Iterator<Item = (&'static str, String)>;
 }
 
 /// The outcome of one submission. Only a temporary rejection permits a retry.
@@ -269,11 +269,13 @@ pub enum TopicOutcome {
 /// Stored preview, before substitution of the per-attempt unsubscribe link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TopicTemplate {
+    /// Only optional topics have an unsubscribe block.
+    pub optional: bool,
     /// Reviewed subject.
     pub subject: String,
-    /// Plain text with the placeholder URL.
+    /// Plain text with a placeholder for optional topics.
     pub text_body: String,
-    /// HTML with the placeholder URL.
+    /// HTML with a placeholder for optional topics.
     pub html_body: String,
 }
 
@@ -283,7 +285,7 @@ impl TopicTemplate {
         &self,
         branding: &MailBranding,
         to: &str,
-        unsubscribe_url: &str,
+        unsubscribe_url: Option<&str>,
         test: bool,
     ) -> crate::Result<TopicEmail>;
 }
@@ -305,7 +307,7 @@ pub fn read_latest_dev_mail(out_dir: &Path) -> crate::Result<Option<Email>>;
 pub fn render_topic(
     branding: &MailBranding,
     label: &str,
-    settings_path: &str,
+    optional: bool,
     subject: &str,
     markdown: &str,
 ) -> crate::Result<TopicTemplate>;

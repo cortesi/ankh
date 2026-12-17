@@ -860,6 +860,45 @@ impl FromArgMatches for SysadminsCommand {}
 
 impl Subcommand for SysadminsCommand {}
 
+/// Manage permanent topic keys within one product.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum TopicCommand {
+    /// Create an empty optional topic.
+    Create {
+        /// Permanent topic key.
+        key: String,
+        /// Display label.
+        #[arg(long)]
+        label: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+    /// Correct the label without changing the topic's purpose.
+    Edit {
+        /// Existing topic key.
+        key: String,
+        /// New label.
+        #[arg(long)]
+        label: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+    /// Retire a key permanently. The key cannot be reused.
+    Delete {
+        /// Existing topic key.
+        key: String,
+        /// Exact host from doctor.
+        #[arg(long, value_name = "HOST")]
+        confirm: String,
+    },
+}
+
+impl FromArgMatches for TopicCommand {}
+
+impl Subcommand for TopicCommand {}
+
 /// Manage email subscriptions and releases.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub enum UpdatesCommand {
@@ -871,10 +910,20 @@ pub enum UpdatesCommand {
     },
     /// Inspect configuration and mode without sending mail.
     Doctor,
-    /// List topics or inspect one topic.
+    /// Create, edit or permanently retire an optional topic.
+    Topic {
+        /// Catalog operation.
+        #[command(subcommand)]
+        command: TopicCommand,
+    },
+    /// List active topics or inspect one key, including retired keys.
     Topics {
         /// Topic key.
+        #[arg(value_name = "KEY")]
         topic: Option<String>,
+        /// Include retired keys in the list.
+        #[arg(long, conflicts_with = "topic")]
+        all: bool,
         /// Page through the results.
         #[command(flatten)]
         page: ListArgs,
@@ -886,7 +935,7 @@ pub enum UpdatesCommand {
         /// Topic key.
         #[arg(long)]
         topic: Option<String>,
-        /// Include the decision history.
+        /// Include past and current membership periods.
         #[arg(long)]
         history: bool,
         /// Page through the results.
@@ -913,9 +962,6 @@ pub enum UpdatesCommand {
         user_uuid: Uuid,
         /// Topic key.
         topic: String,
-        /// Date of the direct request (YYYY-MM-DD).
-        #[arg(long)]
-        requested_on: Option<String>,
     },
     /// End the named subscription.
     Unsubscribe {
@@ -961,6 +1007,9 @@ pub enum UpdatesCommand {
         /// Existing draft UUID to replace.
         #[arg(long)]
         replace: Option<Uuid>,
+        /// Freeze no live recipients for a marked check of the users topic.
+        #[arg(long)]
+        test_only: bool,
     },
     /// Inspect a draft or release.
     Show {
@@ -982,20 +1031,40 @@ pub enum UpdatesCommand {
     Test {
         /// Draft or release UUID.
         id: Uuid,
-        /// Reuse a test request UUID.
+        /// Use the same request UUID for review and submission.
         #[arg(long)]
-        request: Option<Uuid>,
+        request: Uuid,
+        /// Inspect all destinations without submitting mail.
+        #[arg(long, conflicts_with = "review")]
+        dry_run: bool,
+        /// SHA-256 checksum from the dry run.
+        #[arg(long, required_unless_present = "dry_run", value_name = "HASH")]
+        review: Option<String>,
+        /// Require this account as the sole destination. Never filter the
+        /// audience.
+        #[arg(long, value_name = "UUID")]
+        only_user: Option<Uuid>,
     },
-    /// Confirm or resume a release.
+    /// Confirm or resume a release after reviewing its destinations.
     Send {
         /// Draft or release UUID.
         id: Uuid,
         /// Exact release key.
-        #[arg(long)]
-        confirm: String,
+        #[arg(long, required_unless_present = "dry_run")]
+        confirm: Option<String>,
         /// Stop after this many submissions.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         max_messages: Option<NonZeroU64>,
+        /// Inspect all destinations without submitting mail.
+        #[arg(long, conflicts_with = "review")]
+        dry_run: bool,
+        /// SHA-256 checksum from the dry run.
+        #[arg(long, required_unless_present = "dry_run", value_name = "HASH")]
+        review: Option<String>,
+        /// Require this account as the sole destination. Never filter the
+        /// audience.
+        #[arg(long, value_name = "UUID")]
+        only_user: Option<Uuid>,
     },
     /// Stop a confirmed release permanently.
     Cancel {

@@ -24,7 +24,7 @@ const DEFAULT_POSTGRES_PORT: u16 = 55_435;
 /// `ankh_db::test_support::POSTGRES_PORT_ENV_VAR`).
 const POSTGRES_PORT_ENV_VAR: &str = "ANKH_TEST_PG_PORT";
 /// Current Ankh schema version (mirrors `ankh_db::ANKH_SCHEMA_VERSION`).
-const ANKH_SCHEMA_VERSION: i32 = 3;
+const ANKH_SCHEMA_VERSION: i32 = 4;
 /// Local Ankh test database name.
 const TEST_DATABASE_NAME: &str = "ankh-test";
 /// Relative path to local Postgres data.
@@ -35,7 +35,7 @@ const POSTGRES_SOCKET_RELATIVE_PATH: &str = "tmp/run";
 const POSTGRES_LOG_RELATIVE_PATH: &str = "tmp/logs/postgres.log";
 /// SQL used to reset the local Ankh test database.
 const DROP_TABLES_SQL: &str = "DROP TABLE IF EXISTS email_deleted_counts, email_attempts, email_recipients, \
-     email_releases, email_dispatch_control, email_decisions, email_subscriptions, org_invites, org_members, organizations, sysadmin_tokens, sysadmins, \
+     email_releases, email_dispatch_control, email_decisions, email_subscriptions, email_topics, org_invites, org_members, organizations, sysadmin_tokens, sysadmins, \
      invites, tokens, sessions, device_sessions, device_auth_grants, users, namespaces, \
      ankh_settings, ankh_schema_version CASCADE";
 
@@ -321,7 +321,12 @@ fn run_db(command: &DbCommand) -> Result<(), Box<dyn Error>> {
 /// SQL statements that initialize Ankh schema version and singleton settings.
 fn bootstrap_init_sql() -> String {
     format!(
-        "INSERT INTO ankh_schema_version (version) VALUES ({ANKH_SCHEMA_VERSION})          ON CONFLICT (version) DO NOTHING;
+        "WITH first_install AS (
+            INSERT INTO ankh_schema_version (version) VALUES ({ANKH_SCHEMA_VERSION})
+            ON CONFLICT (version) DO NOTHING RETURNING version
+         )
+         INSERT INTO email_topics (key,label) SELECT key,label FROM first_install
+         CROSS JOIN (VALUES ('app-updates','App updates'),('demo-news','Demo news')) AS topics(key,label);
          INSERT INTO ankh_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;"
     )
 }

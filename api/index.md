@@ -52,7 +52,7 @@ Shared API payload and identifier types for Ankh services.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli, ankh-db, ankh-testdata, ankh-web
-- Items: 345
+- Items: 349
 - Exposes: chrono, serde_core, swc_common, ts-rs, uuid
 
 ## ankh-cli
@@ -63,7 +63,7 @@ Shared command-line administration plumbing for Ankh consumers.
 - Workspace dependencies: ankh-types
 - Workspace dependents: none
 - Unnameable: crate::output::RenderTable
-- Items: 90
+- Items: 91
 - Exposes: ankh-types, chrono, clap_builder, http, inquire, reqwest, serde_core, serde_json, swc_common, toml, uuid
 
 ## ankh-db
@@ -73,8 +73,8 @@ Canonical Ankh identity database schema and query layer.
 - Publish: crates.io
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-testdata, ankh-web
-- Items: 202
-- Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, swc_common, tokio-postgres, uuid
+- Items: 210
+- Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, serde_json, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata
 
@@ -104,7 +104,7 @@ Library backing the local Ankh demo server.
 - Binaries: ankh-demo
 - Workspace dependencies: ankh-db, ankh-mail, ankh-testdata, ankh-web
 - Workspace dependents: none
-- Items: 6
+- Items: 5
 - Exposes: ankh-db, ankh-testdata, ankh-web, axum
 
 ## ankh-xtask

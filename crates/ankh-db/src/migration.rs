@@ -131,7 +131,7 @@ async fn installed_version(client: &Client) -> Result<Option<i32>> {
 
 /// Development bootstrap can also attach a fresh product to an Ankh test
 /// database.
-pub(crate) async fn initialize(client: &Client, topics: &[TopicSeed]) -> Result<()> {
+pub async fn initialize(client: &Client, topics: &[TopicSeed]) -> Result<()> {
     let version = installed_version(client).await?;
     if version.is_some_and(|v| v != ANKH_SCHEMA_VERSION) {
         return Err(Error::Migration(

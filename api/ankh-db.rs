@@ -20,14 +20,15 @@ pub use ankh_types::{
     NamespaceKind, OrgId, OrgInviteId, OrgRole, SessionId, SysadminId, UserId,
 };
 use ankh_types::{
-    EmailTopic, EmailTopicPreference, EmailTopicsResponse, InactiveState, UpdateEmailTopicRequest,
+    EmailTopicPreference, EmailTopicsResponse, InactiveState, UpdateEmailTopicRequest,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
+use serde_json::Value;
 use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
 /// Current Ankh schema version inserted by [`crate::AnkhDb::initialize`].
-pub const ANKH_SCHEMA_VERSION: i32 = 3;
+pub const ANKH_SCHEMA_VERSION: i32 = 4;
 
 /// Stored password hash of an account without a password.
 ///
@@ -341,6 +342,9 @@ impl AnkhDb {
     /// Apply schema and initialize the database for Ankh identity operations.
     pub async fn bootstrap(&self) -> crate::Result<()>;
 
+    /// Bootstrap a development database with its initial product catalog.
+    pub async fn bootstrap_with_topics(&self, topics: &[TopicSeed]) -> crate::Result<()>;
+
     /// Cancel an organization invite belonging to `org_id`.
     pub async fn cancel_org_invite(
         &self,
@@ -530,6 +534,9 @@ impl AnkhDb {
 
     /// Initialize Ankh identity metadata on a raw Postgres client.
     pub async fn initialize_client(client: &Client) -> crate::Result<()>;
+
+    /// Initialize the product catalog on first installation.
+    pub async fn initialize_with_topics(&self, topics: &[TopicSeed]) -> crate::Result<()>;
 
     /// Return whether a user's email has been verified.
     pub async fn is_email_verified(&self, email: &str) -> crate::Result<bool>;
@@ -752,6 +759,8 @@ impl AnkhDb {
 /// Configuration attached to an Ankh database handle.
 #[derive(Clone, Default, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct AnkhDbConfig {
+    /// Optional membership to open only when a new account is inserted.
+    pub initial_topic: Option<String>,
     /// Password hashing configuration for newly created credentials.
     pub password_hashing: PasswordHashing,
     /// Namespace validation policy for user and organization names.
@@ -1386,6 +1395,20 @@ impl TokenKind {
     pub fn as_str(self) -> &'static str;
 }
 
+/// A reviewed topic in the product migration. The running service reads the
+/// catalog.
+#[derive(Clone, Copy, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub struct TopicSeed {
+    /// Permanent topic key.
+    pub key: &'static str,
+    /// Initial display label.
+    pub label: &'static str,
+    /// Preserve a historical key without offering new subscriptions.
+    pub retired: bool,
+    /// Enroll accounts with no prior membership during the upgrade only.
+    pub default: bool,
+}
+
 /// Detailed user information for admin viewing.
 #[derive(
     Clone, Debug, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
@@ -1474,6 +1497,9 @@ pub fn create_pg_pool_with_max_size_and_config(
     config: AnkhDbConfig,
 ) -> crate::Result<AnkhDbPool>;
 
+/// Record version 4 last. A retry leaves the existing version record intact.
+pub async fn finish_identity(tx: &Transaction<'_>) -> crate::Result<()>;
+
 /// Grant runtime access to the current and future tables of a product.
 /// Apply the shared restrictions before the caller adds product restrictions.
 pub async fn grant_app_privileges(tx: &Transaction<'_>, role: &str) -> crate::Result<()>;
@@ -1489,13 +1515,17 @@ pub fn hash_secret(secret: &str) -> String;
 #[must_use]
 pub fn make_cursor(time: &DateTime<Utc>, id: &Uuid) -> String;
 
-/// Check all three versions before writing. Return true if the caller must
-/// install Pinpoint and the product schema in this transaction.
+/// Check all three versions before writing. On true install Pinpoint and the
+/// product schema. Always call [finish_identity] after applying grants.
 pub async fn migrate_identity(
     tx: &Transaction<'_>,
     pinpoint: i32,
     product: i32,
+    topics: &[TopicSeed],
 ) -> crate::Result<bool>;
+
+/// Upgrade an Ankh-only installation. Call [finish_identity] before commit.
+pub async fn migrate_standalone(tx: &Transaction<'_>, topics: &[TopicSeed]) -> crate::Result<()>;
 
 /// Protect versions, subscription history and frozen messages. Account
 /// deletion removes dependent records through foreign keys.
@@ -1524,9 +1554,9 @@ pub mod delivery {
     //!
     //! Control serializes rate reservations and mode changes. Release locks
     //! serialize transitions from draft to confirmed or discarded and from
-    //! confirmed to cancelled. Acquire these locks before user, subscription,
-    //! recipient and attempt locks. Keep release keys stable so deletion can
-    //! record anonymous counts under a key-share lock.
+    //! confirmed to cancelled. Acquire these locks after topic locks and before
+    //! user, subscription, recipient and attempt locks. Keep release keys stable so
+    //! deletion can record anonymous counts under a key-share lock.
     //!
     //! A committed claim is the only authorization to submit. The caller owns
     //! submission and completion through shutdown. A lost result leaves the
@@ -1595,8 +1625,10 @@ pub mod delivery {
         pub html_template: &'a str,
         /// Sender at preview.
         pub sender: &'a str,
-        /// Exclude this operator.
-        pub test_user: Option<Uuid>,
+        /// Current label used to render the templates.
+        pub label: &'a str,
+        /// Freeze no live recipients for a marked account notice check.
+        pub test_only: bool,
         /// Only replace this exact draft.
         pub replace: Option<Uuid>,
     }
@@ -1684,13 +1716,37 @@ pub mod delivery {
         },
     }
 
+    /// Client confirmation of a displayed selection.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Review<'a> {
+        /// Trusted product host.
+        pub host: &'a str,
+        /// SHA-256 checksum shown by the dry run.
+        pub hash: &'a str,
+        /// Require exactly this account.
+        pub only_user: Option<Uuid>,
+    }
+
+    /// Scope of an inspection. A request ID selects a direct test.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Selection<'a> {
+        /// Trusted product host.
+        pub host: &'a str,
+        /// Test request ID.
+        pub request: Option<Uuid>,
+        /// Require exactly this account.
+        pub only_user: Option<Uuid>,
+        /// Configured direct test account.
+        pub test_user: Option<Uuid>,
+        /// Confirmed key for live selections.
+        pub key: Option<&'a str>,
+    }
+
     /// Application configuration for each new submission.
     #[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
     pub struct Settings {
-        /// Current catalog keys.
-        pub topics: Vec<String>,
-        /// Operator account excluded from subscriber sends.
-        pub test_user: Uuid,
+        /// Destination for direct tests only.
+        pub test_user: Option<Uuid>,
         /// Configured sender.
         pub sender: String,
         /// Shared rate limit.
@@ -1716,16 +1772,19 @@ pub mod delivery {
         id: Uuid,
         request: Request<'_>,
         settings: &Settings,
-        digest: &[u8],
+        digest: Option<&[u8]>,
+        review: Review<'_>,
     ) -> Result<Claim, crate::delivery::Error>;
 
-    /// Confirm the frozen audience once or continue the same release.
+    /// Confirm exactly the rows reviewed in this transaction. Never repeat
+    /// selection during the transition, even if eligibility changes.
     pub async fn confirm(
         db: &mut Client,
         actor: Uuid,
         id: Uuid,
         key: &str,
         settings: &Settings,
+        review: Review<'_>,
     ) -> Result<Confirmation, crate::delivery::Error>;
 
     /// Free the exact draft key, even if a test has expired.
@@ -1735,6 +1794,15 @@ pub mod delivery {
         id: Uuid,
         key: &str,
     ) -> Result<(), crate::delivery::Error>;
+
+    /// Read the complete selection in one read-only snapshot. No rate slot,
+    /// token, test or approval record is created.
+    pub async fn dry_run(
+        db: &mut Client,
+        actor: Uuid,
+        id: Uuid,
+        selection: Selection<'_>,
+    ) -> Result<Value, crate::delivery::Error>;
 
     /// Match provider results by attempt, including after expiry and cancellation.
     pub async fn finish(
@@ -1827,13 +1895,14 @@ pub mod test_support {
     #[must_use]
     pub fn default_postgres_port() -> u16;
 
-    /// Run the production migrator on a new database and on a populated Ankh 2
-    /// installation with each waitlist setting. Use the product test server.
+    /// Run the production migrator on a new database and on populated Ankh 2
+    /// and 3 installations with each waitlist setting. Use the product test server.
     pub async fn rehearse_upgrade<E: Display>(
         port: u16,
         pinpoint_schema: &str,
         product_schema: &str,
         seed: &str,
+        topics: &[TopicSeed],
         migrate: impl AsyncFn(&mut Client, &str) -> Result<(), E>,
     ) -> crate::Result<()>;
 
@@ -1862,11 +1931,11 @@ pub mod test_support {
 }
 
 pub mod topics {
-    //! Serialize consent changes on the account, then the subscription, then
-    //! pending mail. A new opt-in gets a fresh subscription ID. No old link can
-    //! affect it.
+    //! Lock the topic before the account for enrollment. Account locks serialize
+    //! membership changes, including a first join with no subscription to lock.
+    //! Closing a period invalidates all its links and skips pending deliveries.
 
-    /// A refused change leaves the consent history untouched.
+    /// A refused change leaves the membership history untouched.
     #[derive(
         Debug,
         Display,
@@ -1875,14 +1944,13 @@ pub mod topics {
         swc_common::sync::single::Sync,
     )]
     pub enum TopicError {
-        /// The account no longer exists.
-        #[error("account not found")]
+        /// No matching account or topic.
+        #[error("account or topic not found")]
         Missing,
-        /// The displayed state has changed or an opt-out precludes direct
-        /// enrollment.
+        /// The membership changed or the requested transition is unavailable.
         #[error("reload the account and verify the latest choice")]
         Conflict,
-        /// Only a verified address can subscribe.
+        /// Only a verified address can subscribe manually.
         #[error("verify the account before subscribing")]
         Unverified,
         /// Storage failure.
@@ -1892,34 +1960,32 @@ pub mod topics {
 
     impl From<tokio_postgres::Error> for TopicError {}
 
-    /// Derive account identity from a session email. Never accept a user ID for
-    /// this read.
+    /// Read only the active keys the product offers. No account lock is needed for
+    /// this single snapshot.
     pub async fn preferences(
-        db: &mut AnkhDb,
+        db: &AnkhDb,
         email: &str,
-        topics: &[EmailTopic],
+        keys: &[String],
     ) -> Result<EmailTopicsResponse, TopicError>;
 
-    /// Save only a choice made for this session's address, account, text and
-    /// revision.
+    /// Select the owner from the session. Check the displayed account and period
+    /// under lock.
     pub async fn save(
         db: &mut AnkhDb,
         email: &str,
-        topic: &EmailTopic,
+        key: &str,
         input: &UpdateEmailTopicRequest,
     ) -> Result<EmailTopicPreference, TopicError>;
 
-    /// Record a verified user's direct request without overriding any later
-    /// opt-out.
+    /// An admin may enroll a verified account once. Only the owner may rejoin.
     pub async fn subscribe(
         db: &mut AnkhDb,
         user_id: Uuid,
         topic: &str,
         actor: Uuid,
-        requested_on: Option<NaiveDate>,
     ) -> Result<Uuid, TopicError>;
 
-    /// End only the named subscription on the specified user and topic.
+    /// An admin may close only the named period, including after retirement.
     pub async fn unsubscribe(
         db: &mut AnkhDb,
         user_id: Uuid,
@@ -1928,7 +1994,6 @@ pub mod topics {
         actor: Uuid,
     ) -> Result<bool, TopicError>;
 
-    /// End the subscription that authorized this submission, even if its topic
-    /// retired.
+    /// Follow only the attempt's original subscription, including after retirement.
     pub async fn unsubscribe_link(db: &mut AnkhDb, digest: &[u8]) -> Result<(), TopicError>;
 }

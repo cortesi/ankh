@@ -18,7 +18,7 @@ use std::{
 
 use ankh_db::{AnkhDbPool, DeviceSession, Session, SysadminInfo, topics::TopicError};
 use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
-use ankh_types::{DeviceSessionId, EmailTopic, NamespaceId, SysadminId, UserId};
+use ankh_types::{DeviceSessionId, NamespaceId, SysadminId, UserId};
 use axum::{HeaderMap, Next, Request, Response, Router};
 use axum_core::{extract::FromRequestParts, response::into_response::IntoResponse};
 use chrono::{DateTime, Utc};
@@ -190,7 +190,7 @@ pub type AdminResult<T> = Result<T, AdminError>;
     swc_common::sync::single::Sync,
 )]
 pub struct AnkhWebConfig {
-    /// Optional email topics and dispatch settings.
+    /// Email dispatch settings.
     pub updates: UpdatesConfig,
     /// Cookie behavior.
     pub cookie: CookieConfig,
@@ -618,8 +618,7 @@ where
     type Rejection = AdminError;
 }
 
-/// A product's topics and limits. Without an operator account the service
-/// cannot send.
+/// Deployment settings for the mail transport and operator checks.
 #[derive(
     Clone,
     Debug,
@@ -630,43 +629,34 @@ where
     swc_common::sync::single::Sync,
 )]
 pub struct UpdatesConfig {
-    /// Display in this order. Empty catalogs disable enrollment.
-    pub topics: Vec<EmailTopic>,
-    /// Product-local operator account, excluded from subscriber mail.
+    /// Product-local operator account for test messages.
     pub test_user_id: Option<Uuid>,
     /// Minimum time between any two submissions in this database.
     pub min_interval_ms: i64,
     /// Total submissions allowed per subscriber and release.
     pub max_attempts: i32,
-    /// Product-local path for the account preferences link.
-    pub settings_path: String,
 }
 
 impl UpdatesConfig {
-    /// Read the deployment limits and optional test account for a single
-    /// product topic.
-    pub fn app_updates(description: &str, settings_path: &str) -> Result<Self, UpdatesConfigError>;
-
-    /// Reject duplicate keys and missing consent text before serving a request.
-    pub fn validate(&self) -> Result<(), UpdatesConfigError>;
+    /// Missing or malformed settings disable dispatch and leave account mail
+    /// available.
+    #[must_use]
+    pub fn from_env() -> Self;
 }
-
-/// The caller supplied an invalid catalog or deployment setting.
-#[derive(
-    Debug,
-    Display,
-    std::error::Error,
-    swc_common::sync::single::Send,
-    swc_common::sync::single::Sync,
-)]
-#[error("invalid email updates setting: {0}")]
-pub struct UpdatesConfigError(_);
 
 /// Build the mountable Ankh admin router under `/admin/v1`.
 pub fn admin_router() -> Router;
 
 /// Extract a bearer token from request headers.
 pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError>;
+
+/// Mount settings for the single optional key chosen by the product.
+pub fn email_settings_router<S: 'static + Clone + Send + Sync>(key: &str) -> Router<S>;
+
+/// Mount settings for explicit product keys. The demo offers two.
+pub fn email_settings_router_for_topics<S: 'static + Clone + Send + Sync>(
+    keys: &[&str],
+) -> Router<S>;
 
 /// Emit an audit event and record best-effort failures on shared state.
 pub async fn emit_admin_audit(state: &AnkhWebState, event: AdminAuditEvent);

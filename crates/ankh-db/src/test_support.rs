@@ -327,6 +327,29 @@ pub async fn rehearse_upgrade<E: Display>(
     result
 }
 
+/// Add schema 3 membership and delivery fixtures.
+async fn seed_history(client: &Client, waitlist: bool) -> Result<()> {
+    client
+        .batch_execute(include_str!("../sql/email_v3.sql"))
+        .await?;
+    client
+        .batch_execute("INSERT INTO ankh_schema_version VALUES (3)")
+        .await?;
+    client
+        .execute(
+            "INSERT INTO ankh_settings (id,waitlist_enabled) VALUES (1,$1)",
+            &[&waitlist],
+        )
+        .await?;
+    client
+        .batch_execute(include_str!("../sql/upgrade_history.sql"))
+        .await?;
+    client
+        .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
+        .await?;
+    Ok(())
+}
+
 /// Compare a new install with two upgrades and check the old credentials.
 async fn run_upgrade<E: Display>(
     fresh: FreshDb,
@@ -365,24 +388,7 @@ async fn run_upgrade<E: Display>(
         let client = db.client_mut();
         seed_upgrade(client, &role, pinpoint_schema, product_schema, seed).await?;
         if history {
-            client
-                .batch_execute(include_str!("../sql/email_v3.sql"))
-                .await?;
-            client
-                .batch_execute("INSERT INTO ankh_schema_version VALUES (3)")
-                .await?;
-            client
-                .execute(
-                    "INSERT INTO ankh_settings (id,waitlist_enabled) VALUES (1,$1)",
-                    &[&waitlist],
-                )
-                .await?;
-            client
-                .batch_execute(include_str!("../sql/upgrade_history.sql"))
-                .await?;
-            client
-                .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
-                .await?;
+            seed_history(client, waitlist).await?;
             reject_invalid_history(client, &role, &migrate).await?;
         } else {
             exercise_failures(client, &role, waitlist, &migrate).await?;

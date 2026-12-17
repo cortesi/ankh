@@ -45,11 +45,15 @@ async fn lock_topic(
 
 /// Account snapshot held until the membership write commits.
 struct Owner {
+    /// Stable account identifier.
     id: Uuid,
+    /// Current email address.
     address: String,
+    /// Whether the account has verified the address.
     verified: bool,
 }
 
+/// Lock the account before reading membership.
 async fn owner(tx: &Transaction<'_>, id: Uuid) -> Result<Owner, TopicError> {
     let row = tx
         .query_opt(
@@ -158,8 +162,11 @@ async fn join(
 
 /// Who closed this period.
 enum End {
+    /// The account holder used a product form.
     User,
+    /// A system administrator ended the subscription.
     Admin(Uuid),
+    /// A recipient used the unsubscribe token.
     Link,
 }
 

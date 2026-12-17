@@ -19,7 +19,7 @@ use std::{error::Error, path::PathBuf};
 
 use ankh_db::AnkhDbPool;
 use ankh_testdata::SeededIdentityIds;
-use ankh_web::{AnkhWebState, UpdatesConfig, UpdatesConfigError};
+use ankh_web::{AnkhWebState, UpdatesConfig};
 use axum::Router;
 
 /// Database that `cargo xtask db start` provisions and the demo connects to.
@@ -44,9 +44,6 @@ pub fn build_app(
     mail_dir: impl Into<PathBuf>,
     updates: UpdatesConfig,
 ) -> Result<(Router, AnkhWebState), Box<dyn Error>>;
-
-/// Load the demo catalog and deployment settings.
-pub fn demo_updates() -> Result<UpdatesConfig, UpdatesConfigError>;
 
 /// Directory the built `@ankh/demo-web` bundle is emitted to (see its
 /// `vite.config.ts`).

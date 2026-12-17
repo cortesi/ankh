@@ -15,8 +15,8 @@ use ankh_db::AnkhDbPool;
 use ankh_mail::{DevMailer, MailBranding, MailCatalog, PublicBaseUrl};
 use ankh_testdata::{ADMIN, ALICE, BOB, DEFAULT_ORG, MAIL, SeededIdentityIds};
 use ankh_web::{
-    AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, UpdatesConfigError,
-    admin_router, router,
+    AnkhWebConfig, AnkhWebState, CookieConfig, MailState, UpdatesConfig, admin_router,
+    email_settings_router_for_topics, router,
 };
 use axum::{Extension, Router};
 use tower_http::services::{ServeDir, ServeFile};
@@ -26,17 +26,6 @@ pub const DEMO_DATABASE: &str = "ankh-test";
 /// Directory the demo writes [`DevMailer`] artifacts into, relative to the
 /// working directory.
 pub const MAIL_OUT_DIR: &str = "tmp/mail";
-
-/// Load the demo catalog and deployment settings.
-pub fn demo_updates() -> Result<UpdatesConfig, UpdatesConfigError> {
-    let mut updates = UpdatesConfig::app_updates("Send me Ankh demo updates.", "/")?;
-    let mut second = updates.topics[0].clone();
-    second.key = "demo-news".into();
-    second.label = "Demo news".into();
-    second.description = "Send me news about the demo.".into();
-    updates.topics.push(second);
-    Ok(updates)
-}
 
 /// Build the merged public + admin router wired to demo-friendly state, with
 /// the built `@ankh/demo-web` single-page app served as the fallback.
@@ -57,6 +46,10 @@ pub fn build_app(
     let app = Router::new()
         .merge(router())
         .merge(admin_router())
+        .merge(email_settings_router_for_topics(&[
+            "app-updates",
+            "demo-news",
+        ]))
         .fallback_service(spa_service())
         .layer(Extension(state.clone()));
     Ok((app, state))

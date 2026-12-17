@@ -194,7 +194,7 @@ pub(super) async fn eligible(
 }
 
 /// Arrays, strings, integers and nulls have one canonical representation.
-fn checksum(value: Value) -> String {
+fn checksum(value: &Value) -> String {
     let mut out = String::with_capacity(64);
     for byte in Sha256::digest(value.to_string().as_bytes()) {
         write!(out, "{byte:02x}").expect("writing to String");
@@ -205,7 +205,7 @@ fn checksum(value: Value) -> String {
 /// Bind each pending recipient to its latest confirmation. Resolving a
 /// retry clears this value, so a standalone step cannot claim it.
 pub(super) fn marker(actor: Uuid, revision: i64, review: Review<'_>) -> String {
-    checksum(json!([
+    checksum(&json!([
         review.host,
         actor.to_string(),
         revision,
@@ -225,7 +225,7 @@ fn hash(
 ) -> String {
     let fields =
         ["subject", "markdown", "text_template", "html_template"].map(|k| row.get::<_, &str>(k));
-    let content = checksum(json!(fields));
+    let content = checksum(&json!(fields));
     let list: Vec<_> = targets
         .iter()
         .filter(|t| t.reason.is_none())
@@ -238,7 +238,7 @@ fn hash(
             ])
         })
         .collect();
-    checksum(json!([
+    checksum(&json!([
         host,
         if request.is_some() { "test" } else { "send" },
         actor.to_string(),

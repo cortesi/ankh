@@ -28,40 +28,31 @@ export type UserId = string;
 
 export type DevicePlatform = string;
 
-export type EmailTopic = {
+export type EmailMembership = { "state": "never" } | {
+  "state": "active";
   /**
-   * Stable key within the application.
+   * Subscription UUID.
    */
-  key: string;
+  id: string;
+} | {
+  "state": "ended";
   /**
-   * Short name of the topic.
+   * Subscription UUID.
    */
-  label: string;
-  /**
-   * Consent text beside the checkbox.
-   */
-  description: string;
-  /**
-   * Identifies the displayed consent text.
-   */
-  consent_version: string;
+  id: string;
 };
 
 export type EmailTopicPreference = {
   /**
-   * The current catalog entry.
+   * Permanent topic key.
    */
-  topic: EmailTopic;
+  key: string;
   /**
-   * Whether the account subscribes at its current address.
+   * State to return with the next edit.
    */
-  subscribed: boolean;
+  membership: EmailMembership;
   /**
-   * Revision of the latest choice, or zero before the first choice.
-   */
-  revision: number;
-  /**
-   * An active subscription still refers to an earlier address.
+   * An open subscription still refers to an earlier address.
    */
   address_mismatch: boolean;
 };
@@ -80,7 +71,7 @@ export type EmailTopicsResponse = {
    */
   verified: boolean;
   /**
-   * Preferences in catalog order.
+   * Preferences in key order.
    */
   topics: Array<EmailTopicPreference>;
 };
@@ -99,13 +90,9 @@ export type UpdateEmailTopicRequest = {
    */
   subscribed: boolean;
   /**
-   * Revision shown on the form.
+   * Latest period when the product displayed this choice.
    */
-  expected_revision: number;
-  /**
-   * Version of the displayed consent text.
-   */
-  consent_version: string;
+  observed: EmailMembership;
 };
 
 export type UserInfo = {

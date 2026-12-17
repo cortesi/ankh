@@ -39,7 +39,12 @@ export function Dashboard() {
         </CardContent>
       </Card>
 
-      <EmailSettings />
+      <EmailSettings
+        topics={{
+          "app-updates": { label: "App updates", description: "Send me Ankh demo updates." },
+          "demo-news": { label: "Demo news", description: "Send me news about the demo." },
+        }}
+      />
 
       <Card>
         <CardHeader>

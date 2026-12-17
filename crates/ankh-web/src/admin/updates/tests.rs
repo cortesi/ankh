@@ -333,8 +333,8 @@ impl Client {
         );
     }
 
-    /// Confirm once, submit one message and verify all public reports.
-    async fn send(&self, subscriber: Uuid) {
+    /// Verify that the old mode revision cannot be reused.
+    async fn enable_live(&self) {
         let doctor = self.call("doctor", Value::Null, 200).await;
         assert_eq!(doctor["mode"], "off");
         let mode = json!({"mode":"live","revision":0,"confirm":"example.com"});
@@ -343,6 +343,11 @@ impl Client {
             self.call("mode", mode, 409).await["error"]["code"],
             "revision_conflict"
         );
+    }
+
+    /// Confirm once, submit one message and verify all public reports.
+    async fn send(&self, subscriber: Uuid) {
+        self.enable_live().await;
         let draft = self
             .call(
                 "releases/preview",

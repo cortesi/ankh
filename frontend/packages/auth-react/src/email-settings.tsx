@@ -14,6 +14,8 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { ApiError, asMessage } from "./api";
 import { useAnkhApi } from "./context";
 
+type Offers = Readonly<Record<string, { label: string; description: string }>>;
+
 type Choice = {
   preference: EmailTopicPreference;
   checked: boolean;
@@ -21,15 +23,20 @@ type Choice = {
 };
 
 function initialChoice(preference: EmailTopicPreference): Choice {
-  return { preference, checked: preference.subscribed };
+  return {
+    preference,
+    checked: !preference.address_mismatch && preference.membership.state === "active",
+  };
 }
 
 function changed({ preference, checked }: Choice) {
   // A checked mismatch requests removal of the previous subscription.
-  return preference.address_mismatch ? checked : checked !== preference.subscribed;
+  return preference.address_mismatch
+    ? checked
+    : checked !== (preference.membership.state === "active");
 }
 
-export function EmailSettings() {
+export function EmailSettings({ topics }: { topics: Offers }) {
   const { emailTopics } = useAnkhApi();
   const [reload, setReload] = useState(0);
   const [result, setResult] = useState<EmailTopicsResponse | Error | null>(null);
@@ -61,15 +68,25 @@ export function EmailSettings() {
         {result.message} <Button onClick={refresh}>Retry</Button>
       </Alert>
     );
-  if (!result.topics.length) return null;
-  return <EmailForm settings={result} refresh={refresh} reloaded={reload > 0} />;
+  const visible = result.topics.filter(({ key }) => Object.hasOwn(topics, key));
+  if (!visible.length) return null;
+  return (
+    <EmailForm
+      topics={topics}
+      settings={{ ...result, topics: visible }}
+      refresh={refresh}
+      reloaded={reload > 0}
+    />
+  );
 }
 
 function EmailForm({
+  topics,
   settings,
   refresh,
   reloaded,
 }: {
+  topics: Offers;
   settings: EmailTopicsResponse;
   refresh: () => void;
   reloaded: boolean;
@@ -89,14 +106,13 @@ function EmailForm({
     const next = [...choices];
     for (const [index, choice] of choices.entries()) {
       if (!changed(choice)) continue;
-      const { topic, revision, address_mismatch } = choice.preference;
+      const { key, membership, address_mismatch } = choice.preference;
       try {
         next[index] = initialChoice(
-          await emailTopics.update(topic.key, {
+          await emailTopics.update(key, {
             user_id: settings.user_id,
             email: settings.email,
-            expected_revision: revision,
-            consent_version: topic.consent_version,
+            observed: membership,
             subscribed: !address_mismatch && choice.checked,
           }),
         );
@@ -130,10 +146,13 @@ function EmailForm({
               <Alert>Verify your email address to subscribe. You can still unsubscribe.</Alert>
             )}
             {choices.map(({ preference, checked, error }, index) => {
-              const { topic, address_mismatch, subscribed } = preference;
+              const { key, address_mismatch, membership } = preference;
+              const subscribed = membership.state === "active";
+              const topic = topics[key];
+              if (!topic) return null;
               const errorId = `${prefix}-error-${index}`;
               return (
-                <Field key={topic.key}>
+                <Field key={key}>
                   <strong>{topic.label}</strong>
                   <FieldLabel>
                     <input

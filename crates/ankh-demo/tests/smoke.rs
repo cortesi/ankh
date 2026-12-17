@@ -12,7 +12,7 @@ mod tests {
     use std::{fs, path::Path};
 
     use ankh_db::{Result as DbResult, test_support::with_fresh_db};
-    use ankh_demo::{MAIL_OUT_DIR, build_app, demo_updates};
+    use ankh_demo::{MAIL_OUT_DIR, build_app};
     use ankh_mail::read_all_dev_mail;
     use ankh_testdata::{
         ADMIN, ALICE, ALICE_SESSION_TOKEN, BOB, BOB_SESSION_TOKEN, SESSION_TTL, seed_identities,
@@ -45,7 +45,7 @@ mod tests {
                 fresh.pool().clone(),
                 "http://127.0.0.1:8080",
                 mail_path.clone(),
-                demo_updates().unwrap(),
+                ankh_web::UpdatesConfig::from_env(),
             )
             .expect("build demo app");
 
@@ -126,7 +126,7 @@ mod tests {
         .await
     }
 
-    const ORIGIN: &str = "http://127.0.0.1:8080";
+    const ORIGIN: &str = "https://demo.example.test";
 
     async fn json_response(app: &Router, request: Request<Body>) -> Value {
         let response = app.clone().oneshot(request).await.unwrap();
@@ -147,6 +147,9 @@ mod tests {
             &format!("/admin/v1/updates/{path}"),
             &body.to_string(),
         );
+        request
+            .headers_mut()
+            .insert("X-Confirm-Host", "demo.example.test".parse().unwrap());
         request.headers_mut().insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
@@ -162,21 +165,22 @@ mod tests {
         let data = json_response(app, request).await;
         let topics = data["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 2);
-        assert_eq!(topics[0]["topic"]["key"], "app-updates");
-        assert_eq!(topics[1]["topic"]["key"], "demo-news");
+        assert_eq!(topics[0]["key"], "app-updates");
+        assert_eq!(topics[1]["key"], "demo-news");
         [
-            topics[0]["subscribed"].as_bool().unwrap(),
-            topics[1]["subscribed"].as_bool().unwrap(),
+            topics[0]["membership"]["state"] == "active",
+            topics[1]["membership"]["state"] == "active",
         ]
     }
 
-    /// Dispatch only to the demo's disk mailer. Alice is the excluded operator.
-    async fn release(app: &Router, token: &str) {
+    /// Dispatch only to the demo's disk mailer. Only the operator is subscribed
+    /// to this release.
+    async fn release(app: &Router, token: &str, owner: Value) {
         admin(
             app,
             token,
             "mode",
-            json!({"mode":"live","revision":0,"confirm":"127.0.0.1:8080"}),
+            json!({"mode":"live","revision":0,"confirm":"demo.example.test"}),
         )
         .await;
         let draft = admin(
@@ -190,18 +194,28 @@ mod tests {
         .await;
         assert_eq!(draft["audience_size"], 1);
         let path = format!("releases/{}", draft["id"].as_str().unwrap());
+        let review = admin(
+            app,
+            token,
+            &format!("{path}/dry-run"),
+            json!({"operation":"send","confirm":"one","only_user":owner}),
+        )
+        .await;
+        assert_eq!(review["recipients"][0]["user_id"], owner);
+        assert_eq!(review["recipients"][0]["address"], BOB.email);
+        assert_eq!(review["recipients"].as_array().unwrap().len(), 1);
         let confirm = admin(
             app,
             token,
             &format!("{path}/confirm"),
-            json!({"confirm":"one"}),
+            json!({"confirm":"one","review":review["review"],"only_user":owner}),
         )
         .await;
         let step = admin(
             app,
             token,
             &format!("{path}/step"),
-            json!({"confirm":"one","revision":confirm["revision"]}),
+            json!({"confirm":"one","revision":confirm["revision"],"review":review["review"],"only_user":owner}),
         )
         .await;
         assert_eq!(step["submitted"], true);
@@ -247,7 +261,7 @@ mod tests {
             let link = reset
                 .text_body
                 .lines()
-                .find(|line| line.starts_with("http://127.0.0.1:8080/reset-password?token="))
+                .find(|line| line.starts_with("https://demo.example.test/reset-password?token="))
                 .unwrap();
             assert!(reset.html_body.as_ref().unwrap().contains(link));
         }
@@ -257,7 +271,7 @@ mod tests {
                 let artifact = fs::read_to_string(path).unwrap();
                 if artifact.contains("Subject: First release") {
                     assert!(artifact.contains(
-                        "List-Unsubscribe: <http://127.0.0.1:8080/api/v1/email/unsubscribe/"
+                        "List-Unsubscribe: <https://demo.example.test/api/v1/email/unsubscribe/"
                     ));
                     assert!(artifact.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"));
                 } else {
@@ -275,20 +289,20 @@ mod tests {
         with_fresh_db(seed_identities, |fresh| async move {
             let db = fresh.get().await?;
             db.mark_email_verified(BOB.email).await?;
+            db.client().batch_execute("INSERT INTO email_topics(key,label) VALUES ('app-updates','App updates'),('demo-news','Demo news')").await?;
             let alice = db.get_user_by_email(ALICE.email).await?.id.0;
             let bob = db.get_user_by_email(BOB.email).await?.id.0;
             let (token, _) = db
                 .sysadmin_login(ADMIN.email, ADMIN.password, SESSION_TTL)
                 .await?;
             drop(db);
-            let mut updates = demo_updates().unwrap();
-            updates.test_user_id = Some(alice);
+            let mut updates = ankh_web::UpdatesConfig::from_env();
+            updates.test_user_id = Some(bob);
             updates.max_attempts = 3;
             updates.min_interval_ms = 1;
             let (app, state) =
                 build_app(fresh.pool().clone(), ORIGIN, mail.clone(), updates).unwrap();
-            for user_id in [alice, bob] {
-                for topic in ["app-updates", "demo-news"] {
+            for (user_id,topic) in [(bob,"app-updates"),(alice,"demo-news"),(bob,"demo-news")] {
                     admin(
                         &app,
                         &token,
@@ -296,10 +310,9 @@ mod tests {
                         json!({"topic":topic,"user_id":user_id}),
                     )
                     .await;
-                }
             }
             assert_eq!(choices(&app, BOB_SESSION_TOKEN).await, [true, true]);
-            release(&app, &token).await;
+            release(&app, &token,json!(bob)).await;
             let request = Request::post(unsubscribe_path(&mail))
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from("List-Unsubscribe=One-Click"))
@@ -309,7 +322,7 @@ mod tests {
                 StatusCode::OK
             );
             assert_eq!(choices(&app, BOB_SESSION_TOKEN).await, [false, true]);
-            assert_eq!(choices(&app, ALICE_SESSION_TOKEN).await, [true, true]);
+            assert_eq!(choices(&app, ALICE_SESSION_TOKEN).await, [false, true]);
             check_resets(&app, &mail).await;
             state.drain_updates().await;
             Ok(())
