@@ -532,12 +532,14 @@ async fn verify_ledger(client: &Client) -> Result<()> {
         "SELECT to_regclass('ankh_schema_version') IS NULL
             AND to_regclass('schema_version') IS NULL AND to_regclass('pinpoint_schema_version') IS NULL
             AND (SELECT paused FROM worker_control WHERE id=1)
-            AND count(*)=6 AND bool_and(CASE component
-                WHEN 'ankh' THEN version IN (4,5)
-                WHEN 'pinpoint' THEN version IN (1,2)
-                WHEN 'verber' THEN version IN (3,4) AND to_regclass('privacy_access') IS NOT NULL
-                WHEN 'restless' THEN version IN (26,27) AND to_regclass('namespace_policy') IS NOT NULL
-                ELSE false END)
+            AND (to_regclass('privacy_access') IS NOT NULL OR to_regclass('namespace_policy') IS NOT NULL)
+            AND array_agg(component || ':' || version ORDER BY component,version) =
+                ARRAY['ankh:4','ankh:5','pinpoint:1','pinpoint:2'] ||
+                CASE
+                    WHEN to_regclass('privacy_access') IS NOT NULL THEN ARRAY['verber:3','verber:4']
+                    WHEN to_regclass('usage_channels') IS NOT NULL THEN ARRAY['restless:26','restless:27','restless:28']
+                    ELSE ARRAY['restless:26','restless:27']
+                END
          FROM schema_migrations",&[]).await?.get(0), "wrong component history or worker pause")
 }
 
