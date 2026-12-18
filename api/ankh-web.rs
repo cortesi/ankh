@@ -2,7 +2,7 @@
 //
 // Package: ankh-web
 // Publish: crates.io
-// Declared features: dev-auth, reports
+// Declared features: dev-auth, provider-fixtures, reports
 // Workspace dependencies: ankh-constants, ankh-core, ankh-db, ankh-mail, ankh-names, ankh-testdata (optional), ankh-types, pinpoint-types (optional)
 // Workspace dependents: ankh-cli (dev), ankh-demo
 
@@ -25,7 +25,7 @@ use ankh_db::{
 };
 use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
 use ankh_types::{DeviceSessionId, InactiveState, NamespaceId, SignupQuestion, SysadminId, UserId};
-use axum::{Extension, HeaderMap, Next, Request, Response, Router};
+use axum::{Extension, HeaderMap, Next, Request, Response, Router, State};
 use axum_core::{extract::FromRequestParts, response::into_response::IntoResponse};
 use chrono::{DateTime, Utc};
 use tokio_postgres::transaction::Transaction;
@@ -229,6 +229,15 @@ impl AnkhBuilder {
 
     /// Verify the product ledger and runtime grants before accepting requests.
     pub fn migration(self, migration: Migration<'static>) -> Self;
+
+    /// Register a confidential OAuth client for this product's public origin.
+    pub fn provider(self, provider: &str, client_id: &str, client_secret: &str) -> Self;
+
+    /// Pin configured clients to the registered callback origin.
+    pub fn provider_origin(self, expected: &'static str) -> Self;
+
+    /// Read optional product credentials, rejecting partial configurations.
+    pub fn providers_from_env(self) -> Result<Self, BuildError>;
 
     /// Offer these topics in signed-in settings.
     pub fn topics(self, topics: &[&'static str]) -> Self;
@@ -827,6 +836,10 @@ pub async fn browser_protection(
     request: Request,
     next: Next,
 ) -> Response;
+
+/// Redirect browser navigation from www to the configured HTTPS origin
+/// before a session cookie is issued. Never forward an OAuth callback.
+pub async fn canonical_host(__arg0: State<String>, request: Request, next: Next) -> Response;
 
 /// Mount settings for the single optional key chosen by the product.
 pub fn email_settings_router<S: 'static + Clone + Send + Sync>(key: &str) -> Router<S>;

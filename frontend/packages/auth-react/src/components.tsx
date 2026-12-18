@@ -1,3 +1,4 @@
+import { SensitiveAction } from "./sensitive";
 import { isVerified, isWaitlisted } from "./standing";
 import {
   useCleanLink,
@@ -7,6 +8,8 @@ import {
   forgetRequest,
   pendingRequest,
 } from "./links";
+import { ProviderButtons, ProviderReturn, ProviderError, ProviderInvitation } from "./providers";
+import { RecoveryForm } from "./recovery";
 import { answerError, SignupQuestionField } from "./question";
 import type {
   UserInfo,
@@ -168,9 +171,10 @@ export function LoginPage({
   forgotPasswordPath = "/forgot-password",
   frame = DefaultFrame,
   loginPath = "/login",
+  reservedNames,
   resolveRedirect = defaultResolveRedirect(dashboardPath, loginPath),
   signupPath = "/signup",
-}: SharedPageProps) {
+}: SharedPageProps & { reservedNames?: readonly string[] }) {
   const { login, user, isLoading } = useAuth();
   const location = useLocation();
   const [busy, setBusy] = useState(false);
@@ -185,6 +189,39 @@ export function LoginPage({
     loginPath,
   );
 
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const invitation = fragment.get("provider_invitation");
+  if (invitation)
+    return frame({
+      title: "Test sign-in",
+      children: <ProviderInvitation token={invitation} loginPath={loginPath} />,
+    });
+  const flow = fragment.get("provider_flow") ?? searchParams.get("provider_flow");
+  const token = fragment.get("provider_verify");
+  if (flow || token)
+    return frame({
+      title: "Confirm your account",
+      children: (
+        <ProviderReturn
+          key={location.key}
+          id={flow ?? ""}
+          token={token}
+          loginPath={loginPath}
+          reservedNames={reservedNames}
+        />
+      ),
+    });
+  const failure = searchParams.get("provider_error");
+  if (failure && user)
+    return frame({
+      title: "Sign-in request failed",
+      children: (
+        <>
+          <ProviderError reason={failure} />
+          <Link to={loginPath}>Continue</Link>
+        </>
+      ),
+    });
   if (user) {
     return isServerPath(destination) ? (
       <ServerRedirect to={destination} />
@@ -193,11 +230,23 @@ export function LoginPage({
     );
   }
 
+  if (searchParams.has("recover"))
+    return frame({
+      title: "Recover your account",
+      children: (
+        <>
+          <RecoveryForm />
+          <Link to={loginPath}>Return to sign in</Link>
+        </>
+      ),
+    });
   return frame({
     title: "Sign in",
     description: "Use your email or username to continue.",
     children: (
       <>
+        {failure ? <ProviderError reason={failure} /> : null}
+        <ProviderButtons intent="login" destination={destination} />
         <Notice error={error} />
         <form
           className="ankh-form"
@@ -261,6 +310,7 @@ export function LoginPage({
               Need an account?
             </Link>
             <Link to={forgotPasswordPath}>Forgot password?</Link>
+            <Link to={resume(loginPath, destination) + "&recover=1"}>Use a recovery code</Link>
           </nav>
         </form>
       </>
@@ -436,6 +486,14 @@ export function SignupPage(props: SignupPageProps) {
         {organization ? (
           <Alert>Creating an account accepts your organization invitation.</Alert>
         ) : null}
+        {!controller.failed && (
+          <ProviderButtons
+            intent="signup"
+            destination={loginTarget || dashboardPath}
+            invite={params.get("invite")}
+            organization={organization}
+          />
+        )}
         <Notice error={controller.error} />
         {controller.failed ? <Button onClick={controller.reload}>Retry</Button> : null}
         <form className="ankh-form" noValidate onSubmit={controller.submit}>
@@ -1265,7 +1323,8 @@ export function DeviceSessionsPanel({
   notify,
 }: DeviceSessionsPanelProps) {
   const api = useAnkhApi();
-  const userId = useOptionalAuth()?.user?.id;
+  const currentUser = useOptionalAuth()?.user;
+  const userId = currentUser?.id;
   const [sessions, setSessions] = useState<DeviceSessionInfo[] | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -1316,31 +1375,54 @@ export function DeviceSessionsPanel({
                   Expires{" "}
                   <time dateTime={session.expires_at}>{formatDate(session.expires_at)}</time>
                 </p>
-                <Button
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setMessage("");
-                    try {
-                      await api.deviceSessions.revokeDeviceSession(session.id, userId);
-                      setSessions(
-                        (current) => current?.filter((item) => item.id !== session.id) ?? null,
+                {currentUser ? (
+                  <SensitiveAction
+                    user={currentUser}
+                    target={"device:" + session.id}
+                    destructive
+                    label="Revoke"
+                    apply={async (code) => {
+                      await api.deviceSessions.revokeDeviceSession(
+                        session.id,
+                        currentUser.id,
+                        code ? { code } : undefined,
                       );
-                      setError(null);
-                      if (notify) notify(`Revoked ${session.device_name}.`, "success");
-                      else setMessage(`Revoked ${session.device_name}.`);
-                    } catch (caught) {
-                      const message = asMessage(caught);
-                      setError(message);
-                      notify?.(message, "error");
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                  variant="destructive"
-                >
-                  Revoke
-                </Button>
+                      setSessions(
+                        (items) => items?.filter((item) => item.id !== session.id) ?? null,
+                      );
+                      const text = "Revoked " + session.device_name + ".";
+                      if (notify) notify(text, "success");
+                      else setMessage(text);
+                      return "";
+                    }}
+                  />
+                ) : (
+                  <Button
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      setMessage("");
+                      try {
+                        await api.deviceSessions.revokeDeviceSession(session.id, userId);
+                        setSessions(
+                          (current) => current?.filter((item) => item.id !== session.id) ?? null,
+                        );
+                        setError(null);
+                        if (notify) notify(`Revoked ${session.device_name}.`, "success");
+                        else setMessage(`Revoked ${session.device_name}.`);
+                      } catch (caught) {
+                        const message = asMessage(caught);
+                        setError(message);
+                        notify?.(message, "error");
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    variant="destructive"
+                  >
+                    Revoke
+                  </Button>
+                )}
               </li>
             ))
           )}

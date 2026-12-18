@@ -1,8 +1,11 @@
 //! Product configuration and router assembly.
 
-use std::sync::Arc;
+use std::{
+    env::{self, VarError},
+    sync::Arc,
+};
 
-use ankh_core::{DefaultAdapter, ProductAdapter};
+use ankh_core::{DefaultAdapter, ProductAdapter, provider_adapter::Adapter};
 #[cfg(feature = "reports")]
 use ankh_db::reports::SCHEMA_VERSION as REPORT_SCHEMA_VERSION;
 use ankh_db::{AnkhDbPool, Migration, jobs::Kind};
@@ -92,6 +95,8 @@ impl Ankh {
         AnkhBuilder {
             product,
             development: false,
+            providers: Vec::new(),
+            provider_origin: None,
             migration: None,
             config: AnkhWebConfig::default(),
             adapter: Arc::new(DefaultAdapter),
@@ -107,6 +112,10 @@ impl Ankh {
 /// Shared configuration for public, operator and worker interfaces.
 #[must_use]
 pub struct AnkhBuilder {
+    /// Provider names, client IDs and secrets awaiting origin validation.
+    providers: Vec<(String, String, String)>,
+    /// Expected origin from the product registration.
+    provider_origin: Option<&'static str>,
     /// Product identifier shown to authenticated operators.
     product: &'static str,
     /// Allow a local origin and development database credentials.
@@ -129,6 +138,39 @@ pub struct AnkhBuilder {
 }
 
 impl AnkhBuilder {
+    /// Pin configured clients to the registered callback origin.
+    pub fn provider_origin(mut self, expected: &'static str) -> Self {
+        self.provider_origin = Some(expected);
+        self
+    }
+
+    /// Register a confidential OAuth client for this product's public origin.
+    pub fn provider(mut self, provider: &str, client_id: &str, client_secret: &str) -> Self {
+        self.providers.push((
+            provider.to_owned(),
+            client_id.to_owned(),
+            client_secret.to_owned(),
+        ));
+        self
+    }
+
+    /// Read optional product credentials, rejecting partial configurations.
+    pub fn providers_from_env(mut self) -> Result<Self, BuildError> {
+        for name in ["GOOGLE", "GITHUB"] {
+            match (
+                env::var(format!("ANKH_{name}_CLIENT_ID")),
+                env::var(format!("ANKH_{name}_CLIENT_SECRET")),
+            ) {
+                (Err(VarError::NotPresent), Err(VarError::NotPresent)) => (),
+                (Ok(id), Ok(secret)) => {
+                    self = self.provider(&name.to_ascii_lowercase(), &id, &secret)
+                }
+                _ => return Err(BuildError::Setting("provider credentials")),
+            }
+        }
+        Ok(self)
+    }
+
     /// Permit a local HTTP origin and a database owned by the developer.
     /// Production enforces HTTPS and a restricted database role by default.
     pub fn development(mut self) -> Self {
@@ -178,6 +220,21 @@ impl AnkhBuilder {
     pub async fn build(self, pool: AnkhDbPool, mail: MailState) -> Result<Ankh, BuildError> {
         self.validate(&pool, &mail)?;
         let mut state = AnkhWebState::configured(pool, mail, self.config, self.adapter);
+        if !self.providers.is_empty()
+            && self
+                .provider_origin
+                .is_some_and(|expected| expected != state.origin())
+        {
+            return Err(BuildError::Setting("provider origin"));
+        }
+        for (name, id, secret) in self.providers {
+            if state.provider(&name).is_some() || id.trim().is_empty() || secret.trim().is_empty() {
+                return Err(BuildError::Setting("provider credentials"));
+            }
+            let adapter = Adapter::new(&name, &id, &secret, state.origin())
+                .map_err(|_| BuildError::Setting("provider client"))?;
+            state.providers.push(adapter);
+        }
         for handler in self.handlers {
             state = state.with_job_handler(handler);
         }
@@ -215,6 +272,17 @@ impl AnkhBuilder {
                     ankh_db::check_runtime(db.client()).await?;
                 }
             }
+        }
+        let controls = state
+            .accounts()
+            .provider_controls(None)
+            .await
+            .map_err(|_| BuildError::Setting("provider controls"))?;
+        if controls
+            .iter()
+            .any(|c| (c.sign_in || c.link || c.signup) && state.provider(&c.provider).is_none())
+        {
+            return Err(BuildError::Setting("missing enabled provider client"));
         }
         let router = routes(&state, self.product, reports);
         #[cfg(feature = "reports")]

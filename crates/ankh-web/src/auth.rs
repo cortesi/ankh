@@ -42,6 +42,13 @@ pub struct RateLimiters {
     login_by_email: DefaultKeyedRateLimiter<String>,
     /// Global login limiter.
     login_global: DefaultDirectRateLimiter,
+    /// Recovery has its own budgets so failed recovery cannot block normal
+    /// login.
+    recovery_by_identifier: DefaultKeyedRateLimiter<String>,
+    /// Source quota independent of identifier changes.
+    recovery_by_ip: DefaultKeyedRateLimiter<Option<IpAddr>>,
+    /// Instance-wide recovery budget.
+    recovery_global: DefaultDirectRateLimiter,
     /// Per-email signup limiter.
     signup_by_email: DefaultKeyedRateLimiter<String>,
     /// Global signup limiter.
@@ -75,6 +82,15 @@ impl RateLimiters {
         Self {
             login_by_email: RateLimiter::keyed(Quota::per_minute(config.user_login_per_minute)),
             login_global: RateLimiter::direct(Quota::per_minute(
+                config.user_login_global_per_minute,
+            )),
+            recovery_by_identifier: RateLimiter::keyed(Quota::per_minute(
+                config.user_login_per_minute,
+            )),
+            recovery_by_ip: RateLimiter::keyed(Quota::per_minute(
+                config.device_auth_exchange_per_minute,
+            )),
+            recovery_global: RateLimiter::direct(Quota::per_minute(
                 config.user_login_global_per_minute,
             )),
             signup_by_email: RateLimiter::keyed(Quota::per_hour(config.signup_per_hour)),
@@ -143,6 +159,23 @@ impl RateLimiters {
     /// Apply per-identifier and global login rate limits.
     pub fn check_login(&self, identifier: &str) -> Result<(), ApiError> {
         self.check_keyed_and_global(&self.login_by_email, &self.login_global, identifier)
+    }
+
+    /// Use the actual peer. Never trust arbitrary forwarded headers.
+    pub(crate) fn check_recovery(
+        &self,
+        identifier: &str,
+        ip: Option<IpAddr>,
+    ) -> Result<(), ApiError> {
+        self.maybe_prune_keyed(&self.recovery_by_ip);
+        self.recovery_by_ip
+            .check_key(&ip)
+            .map_err(|_| rate_limited())?;
+        self.check_keyed_and_global(
+            &self.recovery_by_identifier,
+            &self.recovery_global,
+            identifier,
+        )
     }
 
     /// Apply per-email and global signup rate limits.

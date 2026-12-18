@@ -7,7 +7,8 @@ use ankh_db::{
 
 use crate::{
     Accounts, Error, Namespace, Operator, ProductChange, Result, Revocation,
-    administration::check_operator, authorize,
+    administration::check_operator,
+    methods::{self, RevocationProof},
 };
 
 /// A browser can sign out a device on the same account. A device can only
@@ -29,10 +30,25 @@ impl Accounts {
         actor: DeviceActor<'_>,
         id: DeviceSessionId,
     ) -> Result<Revocation> {
+        self.revoke_device_with(actor, id, RevocationProof::Password)
+            .await
+    }
+
+    /// Require action-specific proof for a browser revoking a device.
+    pub async fn revoke_device_with(
+        &self,
+        actor: DeviceActor<'_>,
+        id: DeviceSessionId,
+        proof: RevocationProof<'_>,
+    ) -> Result<Revocation> {
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
         let user_id = match actor {
-            DeviceActor::Browser(session) => authorize(&tx, session, false).await?.id,
+            DeviceActor::Browser(session) => {
+                methods::authorize_revocation(&tx, session, proof, &format!("device:{}", id.0))
+                    .await?
+                    .id
+            }
             DeviceActor::Device(device) => {
                 if device.id != id {
                     return Err(Error::Unauthorized);

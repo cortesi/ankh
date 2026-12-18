@@ -13,8 +13,9 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 use crate::{
-    Accounts, Error, Result, Revocation, SignIn, authorize, normalize_email, validate_email,
-    validate_password,
+    Accounts, Error, Result, Revocation, SignIn, authorize,
+    methods::{self, RevocationProof},
+    normalize_email, provider_flow, validate_email, validate_password,
 };
 
 /// Purpose stored in a verification token.
@@ -67,6 +68,17 @@ impl Accounts {
     /// Require a live session of the same account and rotate the cookie on
     /// success.
     pub async fn reauthenticate(&self, session: &Session, password: &str) -> Result<String> {
+        self.reauthenticate_link(session, password, None).await
+    }
+
+    /// Rotate password proof and optionally preserve one bound link
+    /// confirmation.
+    pub async fn reauthenticate_link(
+        &self,
+        session: &Session,
+        password: &str,
+        pending: Option<(Uuid, &str)>,
+    ) -> Result<String> {
         let proof = operations::verify(&self.pool, &session.email, password).await?;
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
@@ -78,9 +90,20 @@ impl Accounts {
         {
             return Err(Error::Unauthorized);
         }
-        operations::remove_session(&tx, user.id, session.id).await?;
         let token =
             operations::issue_password_session_in(&tx, user.id, DEFAULT_SESSION_TTL).await?;
+        if let Some((id, binding)) = pending {
+            let new_id = SessionId(
+                tx.query_one(
+                    "SELECT id FROM sessions WHERE token_hash=$1 AND user_id=$2",
+                    &[&ankh_db::hash_secret(&token), &user.id.0],
+                )
+                .await?
+                .get(0),
+            );
+            provider_flow::rebind_link(&tx, session, id, binding, new_id).await?;
+        }
+        operations::remove_session(&tx, user.id, session.id).await?;
         self.audit(&tx, "user.reauthenticate", user.id).await?;
         tx.commit().await?;
         Ok(token)
@@ -247,11 +270,21 @@ impl Accounts {
         session: &Session,
         password: &str,
     ) -> Result<(String, Revocation)> {
+        self.change_password_with(session, password, None).await
+    }
+
+    /// Accept a recovery code instead of recent password proof.
+    pub async fn change_password_with(
+        &self,
+        session: &Session,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<(String, Revocation)> {
         validate_password(password).map_err(Error::Invalid)?;
         let hash = self.pool.config().password_hashing.hash(password).await?;
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
-        let user = authorize(&tx, session, true).await?;
+        let user = methods::authorize_change(&tx, session, code, false).await?;
         let revoked = self.replace_password(&tx, user.id, &hash).await?;
         let token =
             operations::issue_password_session_in(&tx, user.id, DEFAULT_SESSION_TTL).await?;
@@ -262,11 +295,21 @@ impl Accounts {
 
     /// Keep the current contact until the new address has been confirmed.
     pub async fn request_email_change(&self, session: &Session, address: &str) -> Result<Uuid> {
+        self.request_email_change_with(session, address, None).await
+    }
+
+    /// Consume code proof when queuing the confirmation.
+    pub async fn request_email_change_with(
+        &self,
+        session: &Session,
+        address: &str,
+        code: Option<&str>,
+    ) -> Result<Uuid> {
         let address = normalize_email(address);
         validate_email(&address).map_err(Error::Invalid)?;
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
-        let user = authorize(&tx, session, true).await?;
+        let user = methods::authorize_change(&tx, session, code, false).await?;
         operations::check_available(&tx, &address).await?;
         let id = jobs::enqueue_address(&tx, Purpose::ConfirmEmail, user.id.0, &address).await?;
         self.audit(&tx, "user.request_email_change", user.id)
@@ -309,9 +352,24 @@ impl Accounts {
 
     /// Remove one browser session belonging to the caller.
     pub async fn revoke_web_session(&self, session: &Session, id: SessionId) -> Result<()> {
+        self.revoke_web_session_with(session, id, RevocationProof::Password)
+            .await
+    }
+
+    /// Require targeted proof when removing another browser session.
+    pub async fn revoke_web_session_with(
+        &self,
+        session: &Session,
+        id: SessionId,
+        proof: RevocationProof<'_>,
+    ) -> Result<()> {
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
-        let user = authorize(&tx, session, false).await?;
+        let user = if id == session.id {
+            authorize(&tx, session, false).await?
+        } else {
+            methods::authorize_revocation(&tx, session, proof, &format!("web:{}", id.0)).await?
+        };
         if !operations::remove_session(&tx, user.id, id).await? {
             return Err(Error::Missing);
         }
@@ -322,9 +380,19 @@ impl Accounts {
 
     /// Sign out all browsers and devices and invalidate pending exchanges.
     pub async fn revoke_all(&self, session: &Session) -> Result<Revocation> {
+        self.revoke_all_with(session, RevocationProof::Password)
+            .await
+    }
+
+    /// Consume proof scoped to global revocation.
+    pub async fn revoke_all_with(
+        &self,
+        session: &Session,
+        proof: RevocationProof<'_>,
+    ) -> Result<Revocation> {
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
-        let user = authorize(&tx, session, true).await?;
+        let user = methods::authorize_revocation(&tx, session, proof, "all").await?;
         let revoked = self.revoke_in(&tx, user.id).await?;
         self.audit(&tx, "user.revoke_all", user.id).await?;
         tx.commit().await?;

@@ -11,8 +11,14 @@ mod administration;
 mod credentials;
 mod deletion;
 mod error;
+pub mod methods;
 mod organizations;
+pub mod provider_adapter;
+pub mod provider_flow;
+pub mod provider_signup;
+pub mod recovery;
 mod registration;
+pub mod rollout;
 #[cfg(test)]
 mod tests;
 

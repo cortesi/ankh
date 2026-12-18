@@ -7,7 +7,9 @@ use tokio_postgres::{Client, Transaction, error::SqlState};
 use uuid::Uuid;
 
 pub use crate::pg::{
-    org::accept_invite_in, session::issue_password_session_in, user::insert_user_in,
+    org::accept_invite_in,
+    session::issue_password_session_in,
+    user::{InitialCredential, insert_user_in},
 };
 use crate::{
     AccountChange, AccountState, AnkhDbPool, DeviceSessionId, Error, NamespaceId, Result,

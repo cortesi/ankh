@@ -12,6 +12,7 @@ mod middleware;
 mod namespaces;
 mod orgs;
 mod pagination;
+mod providers;
 mod router;
 mod sessions;
 mod settings;

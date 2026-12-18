@@ -416,6 +416,7 @@ async fn reject_inherited_privileges<E>(
 ) -> Result<()> {
     for permission in [
         "UPDATE(checksum) ON schema_migrations",
+        "DELETE ON provider_controls",
         "UPDATE(paused) ON worker_control",
         "UPDATE(action) ON account_audit",
         "UPDATE(email) ON sysadmins",
@@ -534,7 +535,7 @@ async fn verify_ledger(client: &Client) -> Result<()> {
             AND (SELECT paused FROM worker_control WHERE id=1)
             AND (to_regclass('privacy_access') IS NOT NULL OR to_regclass('namespace_policy') IS NOT NULL)
             AND array_agg(component || ':' || version ORDER BY component,version) =
-                ARRAY['ankh:4','ankh:5','pinpoint:1','pinpoint:2'] ||
+                ARRAY['ankh:4','ankh:5','ankh:6','pinpoint:1','pinpoint:2'] ||
                 CASE
                     WHEN to_regclass('privacy_access') IS NOT NULL THEN ARRAY['verber:3','verber:4']
                     WHEN to_regclass('usage_channels') IS NOT NULL THEN ARRAY['restless:26','restless:27','restless:28']
@@ -559,6 +560,7 @@ async fn reject_bad_ledger<E>(
         .await?;
     for damage in [
         "DELETE FROM schema_migrations WHERE component='pinpoint' AND version=1",
+        "DELETE FROM schema_migrations WHERE component='ankh' AND version=5",
         "UPDATE schema_migrations SET checksum=repeat('0',64) WHERE component='ankh'",
         "UPDATE schema_migrations SET component='other' WHERE component IN ('verber','restless')",
         "UPDATE schema_migrations SET version=999 WHERE component='ankh' AND version=5",

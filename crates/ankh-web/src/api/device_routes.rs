@@ -39,11 +39,13 @@ pub async fn list_device_sessions(
 
 /// Revoke a device session by ID.
 pub async fn revoke_device_session(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
     Path(id): Path<String>,
 ) -> ApiResult<Json<()>> {
-    device_sessions::revoke_device_session(&state, &session, id).await?;
+    let proof = super::webmethods::Proof::read(&state, &session, &headers)?;
+    device_sessions::revoke_device_session(&state, &session, id, proof.proof()).await?;
     Ok(Json(()))
 }
 

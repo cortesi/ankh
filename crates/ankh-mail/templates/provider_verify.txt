@@ -1,0 +1,7 @@
+Subject: Confirm your email for {app_name}
+---
+Open this link in the browser where you started signing up. Confirm your email there to continue.
+
+{action_url}
+
+If you did not start this signup, ignore this email.

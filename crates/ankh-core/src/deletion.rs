@@ -8,7 +8,7 @@ use tokio_postgres::IsolationLevel;
 
 use crate::{
     Accounts, Error, Namespace, Operator, ProductChange, Result, Revocation,
-    administration::check_operator, authorize,
+    administration::check_operator, methods,
 };
 
 /// Resources affected by account closure at the time of the preview.
@@ -95,12 +95,18 @@ impl Accounts {
 
     /// Close the signed-in account after a recent proof.
     pub async fn close(&self, session: &Session) -> Result<Deletion> {
-        self.delete_as(session.user_id, Some(session), None).await
+        self.close_with(session, None).await
+    }
+
+    /// Accept the last recovery code for permanent closure.
+    pub async fn close_with(&self, session: &Session, code: Option<&str>) -> Result<Deletion> {
+        self.delete_as(session.user_id, Some(session), None, code)
+            .await
     }
 
     /// Delete an account after checking the current operator.
     pub async fn delete(&self, actor: Operator, id: UserId) -> Result<Deletion> {
-        self.delete_as(id, None, Some(actor)).await
+        self.delete_as(id, None, Some(actor), None).await
     }
 
     /// Lock topics before the account and retain every identifier until cleanup
@@ -110,6 +116,7 @@ impl Accounts {
         id: UserId,
         session: Option<&Session>,
         actor: Option<Operator>,
+        code: Option<&str>,
     ) -> Result<Deletion> {
         let mut db = self.pool.get().await?;
         let tx = db.client_mut().transaction().await?;
@@ -118,7 +125,7 @@ impl Accounts {
         }
         topics::lock_subscriptions_in(&tx, id).await?;
         let user = match session {
-            Some(session) => authorize(&tx, session, true).await?,
+            Some(session) => methods::authorize_change(&tx, session, code, true).await?,
             None => operations::lock(&tx, UserRef::Id(id))
                 .await?
                 .ok_or(Error::Missing)?,

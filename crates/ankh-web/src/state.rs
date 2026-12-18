@@ -1,7 +1,7 @@
 //! Shared Ankh web application state.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     iter,
     num::NonZeroU32,
@@ -14,7 +14,9 @@ use ankh_constants::{
     PASSWORD_RESET_GLOBAL_PER_HOUR, PASSWORD_RESET_RATE_PER_HOUR, SIGNUP_GLOBAL_PER_HOUR,
     SIGNUP_RATE_PER_HOUR, USER_LOGIN_GLOBAL_PER_MINUTE, USER_LOGIN_RATE_PER_MINUTE,
 };
-use ankh_core::{Accounts, DefaultAdapter, ProductAdapter};
+#[cfg(any(test, feature = "provider-fixtures"))]
+use ankh_core::provider_adapter::fixtures::Fixture;
+use ankh_core::{Accounts, DefaultAdapter, ProductAdapter, provider_adapter::Adapter};
 use ankh_db::{
     AnkhDbPool,
     jobs::{Kind, Progress, progress},
@@ -175,6 +177,8 @@ impl Failures {
 
 /// Diagnostics shared by all clones of this process's web state.
 struct Diagnostics {
+    /// Static dimensions keep both cardinality and logged content bounded.
+    providers: BTreeMap<(&'static str, &'static str, &'static str), u64>,
     /// Optional product callbacks.
     hooks: Failures,
     /// Best-effort audit sink.
@@ -186,6 +190,7 @@ struct Diagnostics {
 impl Default for Diagnostics {
     fn default() -> Self {
         Self {
+            providers: BTreeMap::new(),
             hooks: Failures::default(),
             audit: Failures::default(),
             progress: Some(Progress::Healthy),
@@ -200,6 +205,8 @@ impl Default for Diagnostics {
 /// independent rate limiters.
 #[derive(Clone)]
 pub struct AnkhWebState {
+    /// Registered clients for the product origin.
+    pub(crate) providers: Vec<Adapter>,
     /// Registered product workers.
     pub(crate) handlers: Vec<Arc<dyn Handler>>,
     /// Signal worker loops before closing the task tracker.
@@ -248,6 +255,21 @@ impl AnkhWebState {
         self.accounts.for_request(crate::request_id())
     }
 
+    /// Install a loopback identity provider for isolated browser tests.
+    #[cfg(any(test, feature = "provider-fixtures"))]
+    #[must_use]
+    pub fn with_provider_fixture(mut self, fixture: &Fixture, name: &str) -> Self {
+        let adapter = fixture.adapter(name, self.origin());
+        self.providers.retain(|p| p.provider() != name);
+        self.providers.push(adapter);
+        self
+    }
+
+    /// Return the configured client even when public rollout is disabled.
+    pub(crate) fn provider(&self, name: &str) -> Option<&Adapter> {
+        self.providers.iter().find(|p| p.provider() == name)
+    }
+
     /// Trusted browser origin, from the configured public URL.
     #[must_use]
     pub fn origin(&self) -> &str {
@@ -265,6 +287,7 @@ impl AnkhWebState {
             .with_organization_invites(config.organizations.accepts_invites());
         let rate_limiters = Arc::new(RateLimiters::new(&config.rate_limits));
         Self {
+            providers: Vec::new(),
             handlers: Vec::new(),
             shutdown: CancellationToken::new(),
             started: Arc::default(),
@@ -404,6 +427,33 @@ impl AnkhWebState {
             .expect("diagnostic lock")
             .hooks
             .record(category);
+    }
+
+    /// Emit one structured event and its process-local count. Never log request
+    /// fields.
+    pub(crate) fn record_provider(
+        &self,
+        provider: &str,
+        event: &'static str,
+        reason: &'static str,
+    ) {
+        let provider = match provider {
+            "google" => "google",
+            "github" => "github",
+            "local" => "local",
+            _ => "unknown",
+        };
+        let count = {
+            let mut diagnostics = self.diagnostics.lock().expect("diagnostic lock");
+            let value = diagnostics
+                .providers
+                .entry((provider, event, reason))
+                .or_default();
+            *value = value.saturating_add(1);
+            *value
+        };
+        let product = self.mail.branding().app_name.as_str();
+        tracing::info!(product, provider, event, reason, count, "provider activity");
     }
 
     /// Count audit sink failures without storing the sink's message.

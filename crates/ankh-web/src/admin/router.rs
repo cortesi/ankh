@@ -17,6 +17,10 @@ pub fn admin_router(config: &crate::AnkhWebConfig) -> Router {
         router = router.route("/admin/v1/orgs/{id}/invites", post(orgs::create_invite));
     }
     router
+        .route(
+            "/admin/v1/providers",
+            get(super::providers::status).post(super::providers::change),
+        )
         .route("/admin/v1/jobs", get(super::jobs::list))
         .route("/admin/v1/jobs/doctor", get(super::jobs::doctor))
         .route("/admin/v1/jobs/{id}", get(super::jobs::inspect))

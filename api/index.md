@@ -22,7 +22,7 @@ Transactional mail rendering, delivery, and test capture.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli (dev), ankh-demo, ankh-mail-ses, ankh-web
-- Items: 56
+- Items: 59
 - Exposes: chrono
 
 ## ankh-mail-ses
@@ -52,7 +52,7 @@ Shared API payload and identifier types for Ankh services.
 - Publish: crates.io
 - Workspace dependencies: none
 - Workspace dependents: ankh-cli, ankh-client, ankh-core, ankh-db, ankh-testdata, ankh-web
-- Items: 414
+- Items: 417
 - Exposes: chrono, serde_core, swc_common, ts-rs, uuid
 
 ## ankh-client
@@ -105,7 +105,7 @@ Shared command-line administration plumbing for Ankh consumers.
 - Workspace dependencies: ankh-types, pinpoint-types (optional)
 - Workspace dependents: none
 - Unnameable: crate::output::RenderTable
-- Items: 102
+- Items: 103
 - Exposes: ankh-types, chrono, clap_builder, http, inquire, reqwest, serde_core, serde_json, swc_common, toml, uuid
 
 ## ankh-db
@@ -117,7 +117,7 @@ Canonical Ankh identity database schema and query layer.
 - Binaries: ankh-bootstrap
 - Workspace dependencies: ankh-constants, ankh-names, ankh-types, pinpoint-types (optional)
 - Workspace dependents: ankh-cli (dev), ankh-core, ankh-demo, ankh-testdata, ankh-web
-- Items: 306
+- Items: 310
 - Exposes: ankh-names, ankh-types, chrono, deadpool, deadpool-postgres, password-hash, serde_json, swc_common, tokio-postgres, uuid
 
 ## ankh-core
@@ -125,9 +125,10 @@ Canonical Ankh identity database schema and query layer.
 Account operations shared by HTTP handlers and product transactions.
 
 - Publish: crates.io
+- Declared features: provider-fixtures
 - Workspace dependencies: ankh-constants, ankh-db, ankh-types
 - Workspace dependents: ankh-web
-- Items: 61
+- Items: 107
 - Exposes: ankh-db, ankh-types, serde_core, swc_common, tokio-postgres, uuid
 
 ## ankh-testdata
@@ -146,10 +147,10 @@ Deterministic identity fixtures and shared test harness helpers.
 Shared Ankh web services, extractors, routers, hooks, and audit seams.
 
 - Publish: crates.io
-- Declared features: dev-auth, reports
+- Declared features: dev-auth, provider-fixtures, reports
 - Workspace dependencies: ankh-constants, ankh-core, ankh-db, ankh-mail, ankh-names, ankh-testdata (optional), ankh-types, pinpoint-types (optional)
 - Workspace dependents: ankh-cli (dev), ankh-demo
-- Items: 140
+- Items: 144
 - Exposes: ankh-core, ankh-db, ankh-mail, ankh-types, axum, axum-core, chrono, swc_common, tokio-postgres, uuid
 
 ## ankh-demo

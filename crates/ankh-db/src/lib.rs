@@ -48,7 +48,10 @@ pub use models::{
 pub use pg::{
     account::{AccountChange, Suspension, UserRef},
     device::{legacy_device_login, revoke_device_session_in},
-    identity::{MethodChange, ProviderKey, change_method_in, issue_provider_session_in},
+    identity::{
+        MethodChange, ProviderKey, apply_method_in, change_method_in, invalidate_proofs_in,
+        issue_provider_session_in,
+    },
     namespace::set_namespace_suspended_in,
     org::{delete_org_in, lock_organization, queue_org_invite_in, remove_org_member_in},
 };
@@ -194,7 +197,7 @@ impl AnkhDb {
         pg::user::delete_user(self, email).await
     }
 
-    /// Set a user's password. A user without a password gets one.
+    /// Replace an existing password or convert an operator test account.
     pub async fn set_password(&mut self, email: &str, password: &str) -> Result<()> {
         pg::user::set_password(self, email, password).await
     }
@@ -810,9 +813,9 @@ mod tests {
         }
     }
 
-    /// Proves the version constant names the email subscription schema.
+    /// Check the public version used in service readiness and worker reports.
     #[test]
-    fn schema_version_is_four() {
-        assert_eq!(ANKH_SCHEMA_VERSION, 5);
+    fn schema_version_includes_providers() {
+        assert_eq!(ANKH_SCHEMA_VERSION, 6);
     }
 }

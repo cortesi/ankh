@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::{ListQuery, parse_cursor};
 use crate::{
-    AccountError, AccountEvent, AnkhDb, AnkhDbConfig, Error, NamespaceId, NamespaceKind, Result,
-    UserDetail, UserId, UserSummary, make_cursor, operations,
+    AccountError, AccountEvent, AnkhDb, AnkhDbConfig, Error, NamespaceId, NamespaceKind,
+    ProviderKey, Result, UserDetail, UserId, UserSummary, make_cursor, operations,
     pg::account::{self, UserRef, account_from_row},
 };
 
@@ -51,18 +51,30 @@ fn user_summary_from_row(row: &Row) -> Result<UserSummary> {
     })
 }
 
+/// The first credential determines account kind. Only privileged provisioning
+/// can create an operator test account.
+#[derive(Clone, Copy)]
+pub enum InitialCredential<'a> {
+    /// Password hash from the account service.
+    Password(&'a str),
+    /// Identity from a completed provider exchange.
+    External(ProviderKey<'a>),
+    /// Explicit privileged test provisioning.
+    OperatorTest,
+}
+
 /// Adds a new user with a freshly hashed password.
 ///
 /// Creates a namespace for the user atomically. The username must be valid
 /// according to namespace naming rules.
 pub async fn add_user(db: &mut AnkhDb, username: &str, email: &str, password: &str) -> Result<()> {
     let hash = db.config.password_hashing.hash(password).await?;
-    insert_user(db, username, email, Some(&hash)).await
+    insert_user(db, username, email, InitialCredential::Password(&hash)).await
 }
 
 /// Create an operator test account with no password.
 pub async fn add_user_without_password(db: &mut AnkhDb, username: &str, email: &str) -> Result<()> {
-    insert_user(db, username, email, None).await
+    insert_user(db, username, email, InitialCredential::OperatorTest).await
 }
 
 /// Insert the namespace and credentials as a unit.
@@ -70,10 +82,10 @@ async fn insert_user(
     db: &mut AnkhDb,
     username: &str,
     email: &str,
-    hash: Option<&str>,
+    credential: InitialCredential<'_>,
 ) -> Result<()> {
     let tx = db.client.transaction().await?;
-    insert_user_in(&tx, &db.config, username, email, hash).await?;
+    insert_user_in(&tx, &db.config, username, email, credential).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -85,7 +97,7 @@ pub async fn insert_user_in(
     config: &AnkhDbConfig,
     username: &str,
     email: &str,
-    hash: Option<&str>,
+    credential: InitialCredential<'_>,
 ) -> Result<UserId> {
     config
         .name_policy
@@ -123,10 +135,9 @@ pub async fn insert_user_in(
     };
 
     // Create user referencing the namespace.
-    let account_kind = if hash.is_some() {
-        "person"
-    } else {
-        "operator_test"
+    let account_kind = match credential {
+        InitialCredential::OperatorTest => "operator_test",
+        InitialCredential::Password(_) | InitialCredential::External(_) => "person",
     };
     let inserted = tx
         .query_opt(
@@ -138,8 +149,29 @@ pub async fn insert_user_in(
 
     let row = inserted.ok_or_else(|| Error::UserExists(email.to_owned()))?;
     let user: Uuid = row.get(0);
-    if let Some(hash) = hash {
-        tx.execute("INSERT INTO password_credentials(user_id,password_hash,changed_at) VALUES ($1,$2,clock_timestamp())",&[&user,&hash]).await?;
+    match credential {
+        InitialCredential::Password(hash) => {
+            tx.execute(
+                "INSERT INTO password_credentials(user_id,password_hash,changed_at)
+                 VALUES ($1,$2,clock_timestamp())",
+                &[&user, &hash],
+            )
+            .await?;
+        }
+        InitialCredential::External(key) => {
+            if tx
+                .execute(
+                    "INSERT INTO external_identities(user_id,authority,subject) VALUES ($1,$2,$3)
+                 ON CONFLICT (authority,subject) DO NOTHING",
+                    &[&user, &key.authority, &key.subject],
+                )
+                .await?
+                != 1
+            {
+                return Err(Error::InvalidCredentials);
+            }
+        }
+        InitialCredential::OperatorTest => {}
     }
     if let Some(topic) = initial {
         let key: &str = topic.get(0);
@@ -217,7 +249,7 @@ pub async fn delete_user(db: &mut AnkhDb, email: &str) -> Result<()> {
 
 /// Updates the stored password hash for an existing user.
 ///
-/// A user without a password gets one, and then signs in with it.
+/// Only operator test accounts can receive their first password here.
 pub async fn set_password(db: &mut AnkhDb, email: &str, password: &str) -> Result<()> {
     let id = db.get_user_by_email(email).await?.id;
     let hash = db.config.password_hashing.hash(password).await?;

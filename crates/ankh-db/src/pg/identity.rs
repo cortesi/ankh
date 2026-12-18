@@ -52,11 +52,23 @@ pub async fn change_method_in(
     .await?
     .ok_or(Error::InvalidCredentials)?;
 
+    apply_method_in(tx, user, revision, change).await
+}
+
+/// Apply a method change after core has checked a fresh password or consumed
+/// a recovery code and checked product policy in this transaction.
+pub async fn apply_method_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    revision: i64,
+    change: MethodChange<'_>,
+) -> Result<()> {
+    lock_person(tx, user, revision).await?;
     let count = match change {
         MethodChange::Link(key) => {
             tx.execute(
                 "INSERT INTO external_identities(user_id,authority,subject) VALUES ($1,$2,$3)
-             ON CONFLICT (authority,subject) DO NOTHING",
+             ON CONFLICT DO NOTHING",
                 &[&user.0, &key.authority, &key.subject],
             )
             .await?
@@ -85,6 +97,11 @@ pub async fn change_method_in(
             "sign-in method unavailable or required".into(),
         ));
     }
+    invalidate_proofs_in(tx, user).await
+}
+
+/// The caller holds the user lock and changed a sign-in or recovery method.
+pub async fn invalidate_proofs_in(tx: &Transaction<'_>, user: UserId) -> Result<()> {
     tx.execute(
         "UPDATE users SET credential_revision=credential_revision+1 WHERE id=$1",
         &[&user.0],

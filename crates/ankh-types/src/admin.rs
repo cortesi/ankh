@@ -539,6 +539,63 @@ fn default_member_role() -> String {
     "member".to_owned()
 }
 
+/// A complete change to one sign-in policy. Provider changes revoke private
+/// invitations.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProviderChange {
+    /// Replace the three public settings for one provider.
+    Set {
+        /// Google or GitHub.
+        provider: String,
+        /// Accept a previously linked account.
+        sign_in: bool,
+        /// Connect existing accounts.
+        link: bool,
+        /// Register new accounts.
+        signup: bool,
+    },
+    /// Change the product-wide password removal policy.
+    PasswordRemoval {
+        /// Permit eligible users to remove their passwords.
+        enabled: bool,
+    },
+    /// Issue a temporary private test invitation.
+    Invite {
+        /// Google or GitHub.
+        provider: String,
+        /// Exact Google sub or numeric GitHub ID.
+        subject: String,
+        /// Existing person, or absent for a new registration.
+        user_id: Option<uuid::Uuid>,
+    },
+}
+
+/// A one-time response. Never print the token or write it to logs.
+#[derive(Serialize, Deserialize)]
+pub struct ProviderChangeResult {
+    /// Only set for a new invitation.
+    pub token: Option<String>,
+}
+
+/// Public rollout settings and the number of people relying on a single
+/// provider.
+#[derive(Serialize, Deserialize)]
+pub struct ProviderStatus {
+    /// Provider name or password.
+    pub provider: String,
+    /// Returning sign-in.
+    pub sign_in: bool,
+    /// Linking.
+    pub link: bool,
+    /// New registrations.
+    pub signup: bool,
+    /// Product-wide password removal (password row only).
+    pub removal: bool,
+    /// Users with no password or other enabled login.
+    pub dependent: i64,
+}
+
 #[cfg(test)]
 mod tests {
     //! Tests for admin DTO behavior.

@@ -1,9 +1,15 @@
 //! Exercise account controls through the browser router and a real database.
 
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+};
+
 use ankh_testdata::{ALICE_SESSION_TOKEN, BOB_SESSION_TOKEN};
 use ankh_types::SignupQuestion;
 
 use super::*;
+use crate::auth::RateLimiters;
 
 /// Send the displayed identity separately from the browser cookie.
 async fn send(
@@ -294,4 +300,170 @@ async fn closure_clears_the_cookie_and_removes_only_the_signed_in_account() -> a
         Ok(())
     })
     .await
+}
+
+/// Prove the complete recovery boundary, including the restricted ticket
+/// cookie and the old browser's loss of access.
+#[tokio::test]
+async fn browser_recovery_requires_acknowledgment_and_a_matching_ticket() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, fresh| async move {
+        let browser = login_cookie(&harness).await;
+        let user = fresh.get().await?.get_user_by_email(ALICE.email).await?.id;
+        let prepare = json_request(
+            "/api/v1/me/recovery-codes/prepare",
+            &json!({}),
+            Some(&browser),
+        );
+        let (status, headers, body) = send(&harness, prepare, user).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CACHE_CONTROL], "no-store");
+        let prepared = parse_json(&body);
+        let code = &prepared["codes"][0];
+        assert!(code.is_string());
+        let confirm = |acknowledged| {
+            json_request(
+                "/api/v1/me/recovery-codes/confirm",
+                &json!({"set_id": prepared["set_id"], "acknowledged":acknowledged}),
+                Some(&browser),
+            )
+        };
+        assert_eq!(
+            send(&harness, confirm(false), user).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&harness, confirm(true), user).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let start = json_request(
+            "/api/v1/auth/recovery/start",
+            &json!({"identifier":ALICE.email,"code":code}),
+            None,
+        );
+        let (status, headers, body) = send(&harness, start, user).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let ticket = session_cookie(&headers);
+        let started = parse_json(&body);
+        let id = &started["recovery_id"];
+        assert!(ticket.starts_with(&format!("session_recovery_{}=", id.as_str().unwrap())));
+        assert!(started.get("ticket").is_none());
+        assert!(started["codes"][0].is_string());
+        assert_ne!(&started["codes"][0], code);
+        let raw_cookie = headers[SET_COOKIE].to_str().unwrap();
+        assert!(raw_cookie.contains("HttpOnly") && raw_cookie.contains("Max-Age=600"));
+        let methods =
+            |cookie: &str| empty_request(Method::GET, "/api/v1/me/sign-in-methods", Some(cookie));
+        assert_eq!(
+            send(&harness, methods(&ticket), user).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let complete = |cookie: &str, acknowledged| {
+            json_request(
+                "/api/v1/auth/recovery/complete",
+                &json!({
+                    "recovery_id": id,
+                    "password": "fennel compass silver 386",
+                    "disconnect": [],
+                    "acknowledged": acknowledged
+                }),
+                Some(cookie),
+            )
+        };
+        assert_eq!(
+            send(&harness, complete(&browser, true), user).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&harness, complete(&ticket, false), user).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, headers, _) = send(&harness, complete(&ticket, true), user).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 2);
+        let restored = session_cookie(&headers);
+        assert_eq!(
+            send(&harness, complete(&ticket, true), user).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&harness, methods(&browser), user).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, _, body) = send(&harness, methods(&restored), user).await;
+        assert_eq!(status, StatusCode::OK);
+        let methods = parse_json(&body);
+        assert_eq!(methods["password"], true);
+        assert_eq!(methods["password_removal"], false);
+        assert_eq!(
+            methods["recovery_codes"],
+            json!(started["codes"].as_array().unwrap().len())
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Unknown addresses and bad codes give the same public response.
+#[tokio::test]
+async fn recovery_failures_do_not_identify_registered_contacts() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, _| async move {
+        let mut prior = None;
+        for identifier in [ALICE.email, "nobody-in-fixtures@example.org"] {
+            let request = json_request(
+                "/api/v1/auth/recovery/start",
+                &json!({"identifier":identifier,"code":"invalid"}),
+                None,
+            );
+            let response = harness.router().oneshot(request).await.unwrap();
+            let (status, headers, body) = read_response(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!headers.contains_key(SET_COOKIE));
+            let error = parse_json(&body)["error"].clone();
+            if let Some(previous) = prior {
+                assert_eq!(error, previous);
+            }
+            prior = Some(error);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Even a fresh password proof cannot silently override a malformed request.
+#[tokio::test]
+async fn revoke_rejects_ambiguous_proofs() -> ankh_db::Result<()> {
+    with_seeded_harness(|harness, fresh| async move {
+        let browser = login_cookie(&harness).await;
+        let user = fresh.get().await?.get_user_by_email(ALICE.email).await?.id;
+        for name in ["x-ankh-recovery-code", "x-ankh-provider-proof"] {
+            let mut req =
+                json_request("/api/v1/auth/logout-everywhere", &json!({}), Some(&browser));
+            req.headers_mut()
+                .append("x-ankh-recovery-code", "code".parse().unwrap());
+            req.headers_mut().append(name, "another".parse().unwrap());
+            let (status, headers, _) = send(&harness, req, user).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!headers.contains_key(SET_COOKIE));
+        }
+        assert!(!sessions(&harness, &browser).await.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+/// Recovery quotas apply across identifiers and across source addresses
+/// without using up the ordinary login budget.
+#[test]
+fn recovery_rate_limits_are_independent() {
+    let one = NonZeroU32::new(1).unwrap();
+    let limits = RateLimiters::new(&RateLimitConfig {
+        user_login_per_minute: one,
+        device_auth_exchange_per_minute: one,
+        ..RateLimitConfig::default()
+    });
+    let addr = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert!(limits.check_recovery(ALICE.email, addr).is_ok());
+    assert!(limits.check_recovery("other@example.org", addr).is_err());
+    assert!(limits.check_recovery(ALICE.email, None).is_err());
+    assert!(limits.check_login(ALICE.email).is_ok());
 }

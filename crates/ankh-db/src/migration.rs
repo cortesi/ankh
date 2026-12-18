@@ -4,7 +4,7 @@ use tokio_postgres::{Client, GenericClient, Transaction};
 
 #[cfg(feature = "reports")]
 use crate::reports;
-use crate::{ANKH_SCHEMA_VERSION, Error, Result, schema_sql};
+use crate::{Error, Result, schema_sql};
 
 /// A reviewed topic in the product migration. The running service reads the
 /// catalog.
@@ -84,15 +84,26 @@ struct Step {
     version: i32,
     /// Digest of the immutable inputs.
     checksum: String,
+    /// Only post-conversion steps can run against an existing ledger.
+    upgrade: Option<&'static str>,
 }
 
 impl Step {
+    /// Build an immutable ledger entry for an appended migration.
+    fn upgrade(component: &'static str, version: i32, sql: &'static str) -> Self {
+        Self {
+            upgrade: Some(sql),
+            ..Self::new(component, version, &[sql])
+        }
+    }
+
     /// Frame each statement to prevent ambiguous concatenations.
     fn new(component: &'static str, version: i32, statements: &[&str]) -> Self {
         // SQL cannot contain a NUL byte.
         Self {
             component,
             version,
+            upgrade: None,
             checksum: crate::hash_secret(&statements.join("\0")),
         }
     }
@@ -177,7 +188,6 @@ impl<'a> Migration<'a> {
         tx.batch_execute("SET LOCAL search_path=public,pg_temp")
             .await?;
         let expected = self.steps()?;
-        let baseline = &expected[..expected.len() - self.upgrades.len()];
         let installed = exists(&tx, "schema_migrations").await?;
         let pending = if installed {
             let (add_reports, pending) = self.check_ledger(tx.client(), &expected).await?;
@@ -193,17 +203,18 @@ impl<'a> Migration<'a> {
         } else {
             self.convert(&tx, prepare).await?;
             tx.batch_execute(include_str!("../sql/ledger.sql")).await?;
-            record(&tx, baseline).await?;
-            self.upgrades.len()
+            record(&tx, expected.iter().filter(|step| step.upgrade.is_none())).await?;
+            expected
+                .iter()
+                .filter(|step| step.upgrade.is_some())
+                .collect()
         };
-        if pending > 0 {
-            for sql in &self.upgrades[self.upgrades.len() - pending..] {
-                tx.batch_execute(sql).await?;
-            }
-            let suffix = &expected[expected.len() - pending..];
-            record(&tx, suffix).await?;
+        for step in &pending {
+            tx.batch_execute(step.upgrade.expect("pending steps have upgrade SQL"))
+                .await?;
         }
-        if self.pause && (!installed || pending > 0) {
+        record(&tx, pending.iter().copied()).await?;
+        if self.pause && (!installed || !pending.is_empty()) {
             tx.execute("UPDATE worker_control SET paused=true WHERE id=1", &[])
                 .await?;
         }
@@ -217,7 +228,7 @@ impl<'a> Migration<'a> {
     /// missing components. A database error is distinct from a stale schema.
     pub async fn is_current(&self, client: &Client) -> Result<bool> {
         match self.check_ledger(client, &self.steps()?).await {
-            Ok((false, 0)) => {}
+            Ok((false, pending)) if pending.is_empty() => {}
             Ok(_) | Err(Error::Migration(_)) => return Ok(false),
             Err(error) => return Err(error),
         }
@@ -284,9 +295,10 @@ impl<'a> Migration<'a> {
             ),
             Step::new(
                 "ankh",
-                ANKH_SCHEMA_VERSION,
+                5,
                 &[include_str!("../sql/ledger.sql"), IDENTITY, FINISH],
             ),
+            Step::upgrade("ankh", 6, include_str!("../sql/providers_v6.sql")),
         ];
         #[cfg(feature = "reports")]
         if self.reports {
@@ -308,7 +320,7 @@ impl<'a> Migration<'a> {
                 version = version
                     .checked_add(1)
                     .ok_or_else(|| Error::Migration("product version overflow".into()))?;
-                steps.push(Step::new(p.name, version, &[sql]));
+                steps.push(Step::upgrade(p.name, version, sql));
             }
         } else if !self.upgrades.is_empty() {
             return Err(Error::Migration(
@@ -318,9 +330,13 @@ impl<'a> Migration<'a> {
         Ok(steps)
     }
 
-    /// Return whether reports need installation and the length of the pending
-    /// product suffix.
-    async fn check_ledger(&self, tx: &Client, steps: &[Step]) -> Result<(bool, usize)> {
+    /// Each component can advance independently, but only by an unbroken
+    /// suffix.
+    async fn check_ledger<'s>(
+        &self,
+        tx: &Client,
+        steps: &'s [Step],
+    ) -> Result<(bool, Vec<&'s Step>)> {
         let mut missing: Vec<_> = steps.iter().collect();
         for row in tx
             .query(
@@ -349,17 +365,18 @@ impl<'a> Migration<'a> {
         if add_reports {
             missing.retain(|s| s.component != "pinpoint");
         }
-        // Only an unbroken suffix can be new. Never repair missing historical
-        // rows.
-        let pending = missing.len();
-        if pending <= self.upgrades.len()
-            && missing
-                .into_iter()
-                .eq(steps[steps.len() - pending..].iter())
-        {
-            return Ok((add_reports, pending));
+        for step in &missing {
+            if step.upgrade.is_none()
+                || steps.iter().any(|later| {
+                    later.component == step.component
+                        && later.version > step.version
+                        && !missing.contains(&later)
+                })
+            {
+                return Err(Error::Migration("incomplete migration ledger".into()));
+            }
         }
-        Err(Error::Migration("incomplete migration ledger".into()))
+        Ok((add_reports, missing))
     }
 
     /// New and existing installations share the same checked conversion.
@@ -654,7 +671,10 @@ async fn grant_app_privileges(tx: &Transaction<'_>, role: &str, reports: bool) -
          GRANT SELECT, INSERT ON account_audit, email_topics, email_subscriptions, email_dispatch_control,
              email_releases, email_recipients, email_attempts, email_deleted_counts TO {app};
          GRANT SELECT, INSERT, UPDATE ON worker_jobs, mail_budget TO {app};
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ankh_settings, users, namespaces,
+         GRANT SELECT, UPDATE ON provider_controls TO {app};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON provider_flows, provider_invitations,
+             recovery_codes, recovery_tickets, pending_recovery_codes, recovery_attempts,
+             ankh_settings, users, namespaces,
              password_credentials, external_identities, sessions, tokens, device_sessions,
              device_auth_grants, pending_actions, signup_answers, invites, sysadmin_tokens,
              organizations, org_members, org_invites TO {app};",db=quote_ident(&database))).await?;
@@ -706,10 +726,13 @@ mod tests {
 
     use tokio::runtime::Builder;
 
-    use super::{Migration, ProductSchema, TopicSeed};
+    use super::{Migration, ProductSchema, TopicSeed, record};
     #[cfg(feature = "reports")]
     use crate::reports;
-    use crate::{Result, schema_sql, test_support::with_fresh_db};
+    use crate::{
+        Result, jobs, schema_sql,
+        test_support::{FreshDbConfig, with_empty_db, with_fresh_db},
+    };
 
     const DEMO: ProductSchema = ProductSchema {
         name: "demo",
@@ -729,6 +752,58 @@ mod tests {
         Migration::standalone(&[])
             .product(DEMO)
             .product_upgrades(sql)
+    }
+
+    #[tokio::test]
+    async fn append_provider_schema_preserves_populated_v5() -> Result<()> {
+        with_empty_db(
+            FreshDbConfig::default(),
+            |_| async { Ok(()) },
+            |fresh| async move {
+                let mut db = fresh.get().await?;
+                let client = db.client_mut();
+                let migration = product(&[ADD_COLUMN]);
+                let tx = client.transaction().await?;
+                migration.convert(&tx, async |_| Ok(())).await?;
+                tx.batch_execute(include_str!("../sql/ledger.sql")).await?;
+                tx.batch_execute(ADD_COLUMN).await?;
+                let steps = migration.steps()?;
+                let old: Vec<_> = steps
+                    .into_iter()
+                    .filter(|step| step.component != "ankh" || step.version <= 5)
+                    .collect();
+                record(&tx, &old).await?;
+                tx.batch_execute(include_str!("../sql/provider_upgrade_fixture.sql"))
+                    .await?;
+                tx.commit().await?;
+
+                assert!(!migration.is_current(client).await?);
+                assert!(migration.run(client).await.is_err());
+                let remove_duplicate = "DELETE FROM external_identities WHERE subject='second'";
+                assert_eq!(client.execute(remove_duplicate, &[]).await?, 1);
+                client
+                    .batch_execute(include_str!("../sql/upgrade_snapshot.sql"))
+                    .await?;
+
+                let current = || product(&[ADD_COLUMN, "SELECT count(*) FROM provider_controls"]);
+                current().run(client).await?;
+                current().run(client).await?;
+                assert!(current().is_current(client).await?);
+                assert!(current().check_ledger(client, &old).await.is_err());
+                let changed = "SELECT * FROM baseline WHERE name <> 'schema_migrations'
+                    EXCEPT SELECT * FROM pg_temp.snapshot()";
+                assert!(client.query(changed, &[]).await?.is_empty());
+
+                client
+                    .batch_execute(include_str!("../sql/provider_expiry_fixture.sql"))
+                    .await?;
+                assert_eq!(jobs::expire(client).await?, 6);
+                assert_eq!(jobs::expire(client).await?, 0);
+                assert_eq!(client.execute("DELETE FROM recovery_codes", &[]).await?, 1);
+                Ok(())
+            },
+        )
+        .await
     }
 
     #[tokio::test]

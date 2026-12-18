@@ -246,6 +246,12 @@ impl Subcommand for AuthCommand {}
 /// Common top-level commands.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub enum CommonCommand {
+    /// Inspect or change sign-in policy.
+    Providers {
+        /// Provider command.
+        #[command(subcommand)]
+        command: ProvidersCommand,
+    },
     /// Inspect background workers and request safe retries.
     Jobs {
         /// Job command.
@@ -854,6 +860,54 @@ impl Profile {
     /// Get the token, returning an error if expired or missing.
     pub fn get_token(&self) -> crate::Result<&str>;
 }
+
+/// Change one product's public or private access.
+#[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+pub enum ProvidersCommand {
+    /// List public switches and counts of dependent accounts.
+    Status,
+    /// Replace public switches. Omitted flags are off. Revoke outstanding
+    /// private invitations.
+    Set {
+        /// Provider name.
+        #[arg(value_parser=["google","github"])]
+        provider: String,
+        /// Allow returning users.
+        #[arg(long)]
+        sign_in: bool,
+        /// Allow existing users to connect.
+        #[arg(long, requires = "sign_in")]
+        link: bool,
+        /// Allow new users to register.
+        #[arg(long, requires = "sign_in")]
+        signup: bool,
+    },
+    /// Permit a private test for ten minutes. Requires --token-out NEW_FILE.
+    ///
+    /// Open /login#provider_invitation=TOKEN privately on the product site.
+    /// Replace TOKEN with the file contents and accept the invitation.
+    Invite {
+        /// Provider name.
+        #[arg(value_parser=["google","github"])]
+        provider: String,
+        /// Exact Google subject or numeric GitHub ID.
+        #[arg(long)]
+        subject: String,
+        /// Existing person. Omit for private signup.
+        #[arg(long)]
+        user_id: Option<Uuid>,
+    },
+    /// Allow eligible users to remove their passwords.
+    PasswordRemoval {
+        /// Set to true or false.
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+}
+
+impl FromArgMatches for ProvidersCommand {}
+
+impl Subcommand for ProvidersCommand {}
 
 /// Preview and confirm a single release.
 #[derive(Clone, Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]

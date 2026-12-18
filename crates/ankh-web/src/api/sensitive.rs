@@ -9,12 +9,17 @@ use ankh_types::{
 use axum::{
     Extension, Json, Router,
     extract::{FromRequestParts, Path, Query},
-    http::{HeaderValue, Method, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
     routing,
 };
 use serde::Deserialize;
+use uuid::Uuid;
 
+use super::{
+    providers,
+    webmethods::{Proof, code},
+};
 use crate::{
     AnkhWebState, ApiError, ApiResult, RequireSession,
     auth::{SET_COOKIE_HEADER, session_clear_cookie_header, session_set_cookie_header},
@@ -129,11 +134,16 @@ fn cookie_response(cookie: HeaderValue) -> Response {
 
 /// Revoking another browser session leaves this cookie intact.
 async fn revoke_session(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
     Path(id): Path<SessionId>,
 ) -> ApiResult<Response> {
-    state.accounts().revoke_web_session(&session, id).await?;
+    let proof = Proof::read(&state, &session, &headers)?;
+    state
+        .accounts()
+        .revoke_web_session_with(&session, id, proof.proof())
+        .await?;
     if id == session.id {
         Ok(cookie_response(session_clear_cookie_header(
             &state.config().cookie,
@@ -145,28 +155,52 @@ async fn revoke_session(
 
 /// Revoke web sessions, devices and pending grants in one operation.
 async fn revoke_all(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
 ) -> ApiResult<Response> {
-    let revoked = state.accounts().revoke_all(&session).await?;
+    let proof = Proof::read(&state, &session, &headers)?;
+    let revoked = state
+        .accounts()
+        .revoke_all_with(&session, proof.proof())
+        .await?;
     dispatch_revocation(&state, revoked).await;
     Ok(cookie_response(session_clear_cookie_header(
         &state.config().cookie,
     )))
 }
 
+/// A named link may follow this session rotation after a browser binding check.
+#[derive(Deserialize)]
+struct PasswordProof {
+    /// Existing password challenge.
+    #[serde(flatten)]
+    credentials: ReauthenticateRequest,
+    /// Link to carry into the replacement session.
+    pending_id: Option<Uuid>,
+}
+
 /// Replace the cookie after a fresh password check.
 async fn reauthenticate(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
-    Json(request): Json<ReauthenticateRequest>,
+    Json(request): Json<PasswordProof>,
 ) -> ApiResult<Response> {
     state
         .rate_limiters()
         .check_login(&session.user_id.to_string())?;
+    let binding = request
+        .pending_id
+        .map(|id| providers::binding(&state, &headers, id))
+        .transpose()?;
     let token = state
         .accounts()
-        .reauthenticate(&session, &request.password)
+        .reauthenticate_link(
+            &session,
+            &request.credentials.password,
+            request.pending_id.zip(binding.as_deref()),
+        )
         .await?;
     Ok(cookie_response(session_set_cookie_header(
         &token,
@@ -176,16 +210,20 @@ async fn reauthenticate(
 
 /// Keep the new cookie on this browser and revoke the other sessions.
 async fn change_password(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
     Json(request): Json<ChangePasswordRequest>,
 ) -> ApiResult<Response> {
-    state
-        .rate_limiters()
-        .check_login(&session.user_id.to_string())?;
+    let recovery = code(&state, &session, &headers)?;
+    if recovery.is_none() {
+        state
+            .rate_limiters()
+            .check_login(&session.user_id.to_string())?;
+    }
     let (token, revoked) = state
         .accounts()
-        .change_password(&session, &request.new_password)
+        .change_password_with(&session, &request.new_password, recovery)
         .await?;
     dispatch_revocation(&state, revoked).await;
     Ok(cookie_response(session_set_cookie_header(
@@ -196,6 +234,7 @@ async fn change_password(
 
 /// Queue confirmation without changing the current contact address.
 async fn change_email(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
     Json(request): Json<ChangeEmailRequest>,
@@ -205,7 +244,7 @@ async fn change_email(
         .check_password_reset(&session.user_id.to_string())?;
     state
         .accounts()
-        .request_email_change(&session, &request.email)
+        .request_email_change_with(&session, &request.email, code(&state, &session, &headers)?)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -254,11 +293,15 @@ async fn preview_closure(
 /// Recheck ownership and proof through the same operation used by
 /// administrators.
 async fn close(
+    headers: HeaderMap,
     Extension(state): Extension<AnkhWebState>,
     AccountSession(session): AccountSession,
 ) -> ApiResult<Response> {
     retention(&state)?;
-    let deletion = state.accounts().close(&session).await?;
+    let deletion = state
+        .accounts()
+        .close_with(&session, code(&state, &session, &headers)?)
+        .await?;
     dispatch_deletion(&state, deletion).await;
     Ok(cookie_response(session_clear_cookie_header(
         &state.config().cookie,

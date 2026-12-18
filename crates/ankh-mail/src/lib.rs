@@ -32,6 +32,12 @@ pub mod template {
     pub const CONFIRM_EMAIL: &str = "confirm_email";
     /// Your email address changed.
     pub const EMAIL_CHANGED: &str = "email_changed";
+    /// Confirm your email for {app_name}.
+    pub const PROVIDER_VERIFY: &str = "provider_verify";
+    /// Sign in to your existing {app_name} account.
+    pub const PROVIDER_EXISTING: &str = "provider_existing";
+    /// Security change to your {app_name} account.
+    pub const SECURITY_NOTICE: &str = "security_notice";
     /// Your password changed.
     pub const PASSWORD_CHANGED: &str = "password_changed";
     /// Email verification template.
@@ -277,6 +283,21 @@ struct EmbeddedTemplate {
 
 /// Shared embedded templates keyed by name.
 const DEFAULT_TEMPLATES: &[EmbeddedTemplate] = &[
+    EmbeddedTemplate {
+        name: template::PROVIDER_VERIFY,
+        text: include_str!("../templates/provider_verify.txt"),
+        html: include_str!("../templates/provider_verify.html"),
+    },
+    EmbeddedTemplate {
+        name: template::PROVIDER_EXISTING,
+        text: include_str!("../templates/provider_existing.txt"),
+        html: include_str!("../templates/provider_existing.html"),
+    },
+    EmbeddedTemplate {
+        name: template::SECURITY_NOTICE,
+        text: include_str!("../templates/security_notice.txt"),
+        html: include_str!("../templates/security_notice.html"),
+    },
     EmbeddedTemplate {
         name: template::PASSWORD_CHANGED,
         text: include_str!("../templates/password_changed.txt"),

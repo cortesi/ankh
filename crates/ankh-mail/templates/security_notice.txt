@@ -1,0 +1,5 @@
+Subject: Security change to your {app_name} account
+---
+Your account security settings or access changed.
+
+If you did not make this change, review your sign-in methods and active sessions now. Contact {support_address} for help.

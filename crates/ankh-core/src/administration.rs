@@ -70,8 +70,14 @@ impl Accounts {
         let tx = db.client_mut().transaction().await?;
         check_operator(&tx, actor).await?;
         operations::lock_signup(&tx).await?;
-        let id =
-            operations::insert_user_in(&tx, self.pool.config(), username, &email, None).await?;
+        let id = operations::insert_user_in(
+            &tx,
+            self.pool.config(),
+            username,
+            &email,
+            operations::InitialCredential::OperatorTest,
+        )
+        .await?;
         let user = operations::lock(&tx, UserRef::Id(id))
             .await?
             .ok_or(Error::Missing)?;

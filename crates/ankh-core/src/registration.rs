@@ -5,13 +5,15 @@ use std::result;
 use ankh_constants::DEFAULT_SESSION_TTL;
 pub use ankh_db::password::validate_password;
 use ankh_db::{
-    AccountEvent, Session, UserRef,
+    AccountEvent, Session, UserDetail, UserRef,
     actions::OrgInvitation,
     hash_secret,
     jobs::{self, Purpose},
-    operations, transition,
+    operations::{self, InitialCredential},
+    transition,
 };
 use ankh_types::{SignupAnswer, SignupQuestion, SignupRequest, WaitlistStatusResponse};
+use tokio_postgres::Transaction;
 
 use crate::{Accounts, Error, Result, SignIn, authorize};
 
@@ -100,17 +102,42 @@ impl Accounts {
     /// Claim the username, invitation, enrollment, hold, mail and cookie
     /// atomically.
     pub async fn register(&self, input: Registration) -> Result<SignIn> {
+        validate_email(&input.request.email).map_err(Error::Invalid)?;
+        self.pool
+            .name_policy()
+            .validate_namespace_name(&input.request.username)
+            .map_err(Error::Invalid)?;
+        validate_password(&input.request.password).map_err(Error::Invalid)?;
+        let hash = self
+            .pool
+            .config()
+            .password_hashing
+            .hash(&input.request.password)
+            .await?;
+        let mut db = self.pool.get().await?;
+        let tx = db.client_mut().transaction().await?;
+        let user = self
+            .enroll(&tx, input, InitialCredential::Password(&hash))
+            .await?;
+        jobs::enqueue(&tx, Purpose::Verify, user.id.0).await?;
+        let token =
+            operations::issue_password_session_in(&tx, user.id, DEFAULT_SESSION_TTL).await?;
+        tx.commit().await?;
+        Ok(SignIn { user, token })
+    }
+
+    /// Both signup paths claim an identity under the same admission policy.
+    pub(crate) async fn enroll(
+        &self,
+        tx: &Transaction<'_>,
+        input: Registration,
+        credential: InitialCredential<'_>,
+    ) -> Result<UserDetail> {
         let Registration {
             request,
             invitation,
         } = input;
         let email = normalize_email(&request.email);
-        validate_email(&email).map_err(Error::Invalid)?;
-        self.pool
-            .name_policy()
-            .validate_namespace_name(&request.username)
-            .map_err(Error::Invalid)?;
-        validate_password(&request.password).map_err(Error::Invalid)?;
         let invite = supplied(&request.invite_token);
         let org = supplied(&request.org_invite_token);
         if org.is_some() && invitation.is_some() {
@@ -125,20 +152,17 @@ impl Accounts {
             return Err(Error::OrgInvite);
         }
         let config = self.pool.config();
-        let hash = config.password_hashing.hash(&request.password).await?;
-        let mut db = self.pool.get().await?;
-        let tx = db.client_mut().transaction().await?;
-        let enabled = operations::lock_signup(&tx).await?;
+        let enabled = operations::lock_signup(tx).await?;
         let waitlisted = enabled && digest.is_none() && invite.is_none();
         if let Some(token) = invite
-            && !operations::consume_invite(&tx, token, &email).await?
+            && !operations::consume_invite(tx, token, &email).await?
         {
             return Err(Error::Invite);
         }
         let id =
-            operations::insert_user_in(&tx, config, &request.username, &email, Some(&hash)).await?;
+            operations::insert_user_in(tx, config, &request.username, &email, credential).await?;
         if let Some(digest) = digest {
-            operations::accept_invite_in(&tx, digest, id)
+            operations::accept_invite_in(tx, digest, id)
                 .await
                 .map_err(|err| match err {
                     ankh_db::Error::OrgInviteNotFound(_)
@@ -149,15 +173,15 @@ impl Accounts {
                     other => other.into(),
                 })?;
             if let Some(action) = invitation {
-                action.consume(&tx).await.map_err(|_| Error::OrgInvite)?;
+                action.consume(tx).await.map_err(|_| Error::OrgInvite)?;
             }
         }
-        let mut user = operations::lock(&tx, UserRef::Id(id))
+        let mut user = operations::lock(tx, UserRef::Id(id))
             .await?
             .ok_or(Error::Missing)?;
         if waitlisted {
             let after = transition(user.state, AccountEvent::Hold)?;
-            operations::write_state(&tx, &user, after).await?;
+            operations::write_state(tx, &user, after).await?;
             user.state = after;
             if let Some(question) = &self.question {
                 let answer = validate_answer(
@@ -165,18 +189,15 @@ impl Accounts {
                     request.question_key.as_deref(),
                     request.answer.as_deref().unwrap_or_default(),
                 )?;
-                operations::save_answer(&tx, id, &question.key, answer).await?;
+                operations::save_answer(tx, id, &question.key, answer).await?;
             } else if request.question_key.is_some() || request.answer.is_some() {
                 return Err(Error::Stale);
             }
         } else if !enabled && (request.question_key.is_some() || request.answer.is_some()) {
             return Err(Error::Stale);
         }
-        jobs::enqueue(&tx, Purpose::Verify, id.0).await?;
-        let token = operations::issue_password_session_in(&tx, id, DEFAULT_SESSION_TTL).await?;
-        self.audit(&tx, "user.register", id).await?;
-        tx.commit().await?;
-        Ok(SignIn { user, token })
+        self.audit(tx, "user.register", id).await?;
+        Ok(user)
     }
 
     /// Read only the authenticated owner's answer.

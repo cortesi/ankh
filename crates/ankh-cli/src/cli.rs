@@ -23,7 +23,7 @@ use crate::{
     error::Result,
     get_client, jobs,
     output::{self, Format, Render},
-    release, updates,
+    providers, release, updates,
 };
 
 /// Product-specific CLI configuration supplied by leaf CLIs.
@@ -191,6 +191,12 @@ impl Deref for CommonRuntime {
 /// Common top-level commands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum CommonCommand {
+    /// Inspect or change sign-in policy.
+    Providers {
+        /// Provider command.
+        #[command(subcommand)]
+        command: crate::ProvidersCommand,
+    },
     /// Inspect background workers and request safe retries.
     Jobs {
         /// Job command.
@@ -565,6 +571,7 @@ pub enum OrgInvitesCommand {
 /// Execute a common command with the provided runtime configuration.
 pub async fn run_common(runtime: CommonRuntime, command: CommonCommand) -> Result<()> {
     match command {
+        CommonCommand::Providers { command } => providers::run(&runtime, command).await,
         CommonCommand::Jobs { command } => jobs::run(&runtime, command).await,
         CommonCommand::Auth { command } => auth::run(&runtime, command).await,
         CommonCommand::Users { command } => run_users(&runtime, command).await,

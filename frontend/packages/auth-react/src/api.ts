@@ -85,10 +85,11 @@ export interface AnkhOrgApi {
 
 export interface AnkhDeviceSessionApi {
   listDeviceSessions(userId?: string): Promise<DeviceSessionInfo[]>;
-  revokeDeviceSession(id: string, userId?: string): Promise<void>;
+  revokeDeviceSession(id: string, userId?: string, proof?: ActionProof): Promise<void>;
 }
 
 export interface AnkhApi {
+  providers: ReturnType<typeof providerApi>;
   account: ReturnType<typeof accountApi>;
   authorization: ReturnType<typeof authorizationApi>;
   auth: AnkhAuthApi;
@@ -135,6 +136,7 @@ export function createJsonRequest(fetchImpl: typeof fetch = fetch): JsonRequest 
 
 export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhApi {
   return {
+    providers: providerApi(request),
     account: accountApi(request),
     authorization: authorizationApi(request),
     auth: {
@@ -207,9 +209,9 @@ export function createAnkhApi(request: JsonRequest = createJsonRequest()): AnkhA
     deviceSessions: {
       listDeviceSessions: (id) =>
         request<DeviceSessionInfo[]>("/api/v1/device-sessions", accountScope(id)),
-      revokeDeviceSession: (id, userId) =>
+      revokeDeviceSession: (id, userId, proof) =>
         request<void>(`/api/v1/device-sessions/${encodeURIComponent(id)}`, {
-          ...accountScope(userId),
+          ...accountScope(userId, proof),
           method: "DELETE",
         }),
     },
@@ -223,13 +225,31 @@ export function asMessage(caught: unknown) {
   return "Something went wrong";
 }
 
-function accountScope(id?: string) {
-  return id ? { headers: { "X-Ankh-User": id } } : {};
+export type ActionProof = { code: string } | { providerProof: string };
+export type SignInMethods = {
+  password: boolean;
+  providers: string[];
+  recovery_codes: number;
+  password_removal: boolean;
+};
+
+function accountScope(id?: string, proof?: ActionProof) {
+  if (!id) return {};
+  const headers: Record<string, string> = { "X-Ankh-User": id };
+  if (proof && "code" in proof) headers["X-Ankh-Recovery-Code"] = proof.code;
+  if (proof && "providerProof" in proof) headers["X-Ankh-Provider-Proof"] = proof.providerProof;
+  return { headers };
 }
 
-function post<T>(request: JsonRequest, path: string, body: unknown, id?: string) {
+function post<T>(
+  request: JsonRequest,
+  path: string,
+  body: unknown,
+  id?: string,
+  proof?: ActionProof,
+) {
   return request<T>(path, {
-    ...accountScope(id),
+    ...accountScope(id, proof),
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -275,18 +295,58 @@ function accountApi(request: JsonRequest) {
         "/api/v1/sessions" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""),
         accountScope(id),
       ),
-    revoke: (id: string, session: string) =>
+    methods: (id: string) => request<SignInMethods>("/api/v1/me/sign-in-methods", accountScope(id)),
+    unlink: (id: string, provider: string, proof?: ActionProof) =>
+      request<void>("/api/v1/me/sign-in-methods/" + encodeURIComponent(provider), {
+        method: "DELETE",
+        ...accountScope(id, proof),
+      }),
+    removePassword: (id: string, proof?: ActionProof) =>
+      request<void>("/api/v1/me/password", { method: "DELETE", ...accountScope(id, proof) }),
+    enrollPassword: (id: string, password: string, code: string) =>
+      post<void>(request, "/api/v1/me/password/enroll", { password, code }, id),
+    prepareCodes: (id: string) =>
+      post<{ codes: string[]; set_id: string }>(
+        request,
+        "/api/v1/me/recovery-codes/prepare",
+        {},
+        id,
+      ),
+    confirmCodes: (id: string, set_id: string, code?: string) =>
+      post<void>(
+        request,
+        "/api/v1/me/recovery-codes/confirm",
+        { set_id, acknowledged: true, code },
+        id,
+      ),
+    startRecovery: (identifier: string, code: string) =>
+      post<{ providers: string[]; codes: string[]; recovery_id: string }>(
+        request,
+        "/api/v1/auth/recovery/start",
+        { identifier, code },
+      ),
+    cancelRecovery: (recovery_id: string) =>
+      post<void>(request, "/api/v1/auth/recovery/cancel", { recovery_id }),
+    completeRecovery: (recovery_id: string, password: string, disconnect: string[]) =>
+      post<void>(request, "/api/v1/auth/recovery/complete", {
+        recovery_id,
+        password,
+        disconnect,
+        acknowledged: true,
+      }),
+    revoke: (id: string, session: string, proof?: ActionProof) =>
       request<void>(`/api/v1/sessions/${encodeURIComponent(session)}`, {
         method: "DELETE",
-        ...accountScope(id),
+        ...accountScope(id, proof),
       }),
-    logoutEverywhere: (id: string) => post<void>(request, "/api/v1/auth/logout-everywhere", {}, id),
+    logoutEverywhere: (id: string, proof?: ActionProof) =>
+      post<void>(request, "/api/v1/auth/logout-everywhere", {}, id, proof),
     authenticate: (id: string, body: ReauthenticateRequest) =>
       post<void>(request, "/api/v1/auth/reauthenticate", body, id),
-    changePassword: (id: string, body: ChangePasswordRequest) =>
-      post<void>(request, "/api/v1/auth/change-password", body, id),
-    changeEmail: (id: string, body: ChangeEmailRequest) =>
-      post<void>(request, "/api/v1/auth/change-email", body, id),
+    changePassword: (id: string, body: ChangePasswordRequest, proof?: ActionProof) =>
+      post<void>(request, "/api/v1/auth/change-password", body, id, proof),
+    changeEmail: (id: string, body: ChangeEmailRequest, proof?: ActionProof) =>
+      post<void>(request, "/api/v1/auth/change-email", body, id, proof),
     answer: (id: string) =>
       request<SignupAnswer | null>("/api/v1/auth/signup-answer", accountScope(id)),
     updateAnswer: (id: string, body: SignupAnswer) =>
@@ -296,7 +356,62 @@ function accountApi(request: JsonRequest) {
         ...accountScope(id),
       }),
     preview: (id: string) => request<ClosurePreview>("/api/v1/account/closure", accountScope(id)),
-    close: (id: string) =>
-      request<void>("/api/v1/account/closure", { method: "DELETE", ...accountScope(id) }),
+    close: (id: string, proof?: ActionProof) =>
+      request<void>("/api/v1/account/closure", { method: "DELETE", ...accountScope(id, proof) }),
+  };
+}
+
+export type Provider = "github" | "google";
+export type ProviderIntent = "login" | "signup" | "link" | "revoke";
+export interface PendingProvider {
+  provider: Provider;
+  intent: Exclude<ProviderIntent, "login">;
+  destination: string;
+  email?: string | null;
+  username?: string | null;
+  target?: string;
+  invited?: boolean;
+}
+
+function providerApi(request: JsonRequest) {
+  const base = "/api/v1/auth/providers";
+  return {
+    list: () =>
+      request<{
+        providers: Array<{ provider: Provider; login: boolean; signup: boolean; link: boolean }>;
+      }>(base),
+    invitation: (token: string) => post<void>(request, base + "/invitation", { token }),
+    start: (
+      provider: Provider,
+      body: {
+        intent: ProviderIntent;
+        destination: string;
+        target?: string;
+        invite_token?: string | null;
+        org_invite_token?: string | null;
+      },
+      user?: string,
+    ) => post<{ authorize_url: string }>(request, base + "/" + provider + "/start", body, user),
+    pending: (id: string, user?: string) =>
+      post<PendingProvider>(request, base + "/pending", { id }, user),
+    contact: (id: string, provider: Provider, email: string) =>
+      post<void>(request, base + "/contact", { id, provider, email }),
+    verify: (id: string, provider: Provider, token: string) =>
+      post<{ codes: string[] }>(request, base + "/verify", { id, provider, token }),
+    authenticate: (id: string, user: string, password: string) =>
+      post<void>(request, "/api/v1/auth/reauthenticate", { password, pending_id: id }, user),
+    complete: (
+      body: {
+        id: string;
+        provider: Provider;
+        intent: "signup" | "link";
+        username?: string;
+        acknowledged?: boolean;
+        question_key?: string;
+        answer?: string;
+        recovery_code?: string;
+      },
+      user?: string,
+    ) => post<{ destination: string }>(request, base + "/complete", body, user),
   };
 }

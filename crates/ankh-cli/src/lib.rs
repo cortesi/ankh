@@ -12,6 +12,8 @@ mod config;
 mod error;
 mod jobs;
 mod output;
+mod providers;
+pub use providers::ProvidersCommand;
 mod release;
 mod updates;
 pub use ankh_types::admin::ListUsersParams;

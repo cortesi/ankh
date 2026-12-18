@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [features]
+provider-fixtures = ["ankh-core/provider-fixtures"]
 dev-auth = ["dep:ankh-testdata"]
 reports = ["dep:http-body-util", "dep:pinpoint-types", "ankh-db/reports", "tokio/io-util", "ankh-testdata?/reports"]
 
@@ -40,6 +41,8 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+ankh-core = { path = "../ankh-core", features = ["provider-fixtures"] }
+reqwest.workspace = true
 ankh-testdata = { path = "../ankh-testdata" }
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
 tower = { version = "0.5.3", features = ["util"] }

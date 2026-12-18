@@ -3,8 +3,10 @@
 mod auth_routes;
 mod device_routes;
 mod org_routes;
+mod providers;
 mod sensitive;
 mod topics;
+mod webmethods;
 use std::{error::Error, fmt};
 
 use ankh_types::{AccountRefusal, ErrorDetail, ErrorEnvelope, InactiveState};
@@ -75,6 +77,15 @@ impl ApiError {
     #[must_use]
     pub fn reauth_required(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "reauth_required", message)
+    }
+
+    /// Reserve the last recovery code for replacement, recovery or closure.
+    pub(super) fn last_code() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "last_code",
+            "Save replacement recovery codes first",
+        )
     }
 
     /// Reject an authenticated action on an inactive account.
@@ -242,6 +253,8 @@ where
     }
     router
         .merge(sensitive::router())
+        .merge(webmethods::router())
+        .merge(providers::router())
         .merge(topics::router())
         .route("/api/v1/auth/signup", routing::post(auth_routes::signup))
         .route("/api/v1/auth/login", routing::post(auth_routes::login))

@@ -254,6 +254,14 @@ mod tests {
             assert_eq!(session.user_id, user);
             assert_eq!(session.email, EMAIL);
 
+            let tx = db.client_mut().transaction().await?;
+            assert!(matches!(
+                change_method_in(&tx, user, session.id, 2, MethodChange::RemovePassword).await,
+                Err(Error::InvalidCredentials)
+            ));
+            tx.rollback().await?;
+            let token = db.signin(EMAIL, PASSWORD, TTL).await?;
+            let session = db.get_session(&token).await?;
             let mut second = competitor(&fresh).await?;
             let issuer = pid(&second).await?;
             let tx = db.client_mut().transaction().await?;
@@ -276,6 +284,10 @@ mod tests {
             let tx = db.client_mut().transaction().await?;
             assert!(matches!(
                 change_method_in(&tx, user, session.id, 3, MethodChange::Unlink(KEY)).await,
+                Err(Error::InvalidCredentials)
+            ));
+            assert!(matches!(
+                ankh_db::apply_method_in(&tx, user, 3, MethodChange::Unlink(KEY)).await,
                 Err(Error::PermissionDenied(_))
             ));
             tx.rollback().await?;

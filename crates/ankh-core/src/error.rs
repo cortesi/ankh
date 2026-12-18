@@ -28,6 +28,9 @@ pub enum Error {
     /// A new proof is required for a sensitive operation.
     #[error("reauthentication required")]
     ReauthRequired,
+    /// The user must replace the set before spending this code.
+    #[error("save replacement recovery codes first")]
+    LastCode,
     /// The account cannot sign in.
     #[error("account suspended")]
     Suspended,

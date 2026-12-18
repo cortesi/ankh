@@ -4,7 +4,7 @@ mod reports;
 
 use std::{result, time::Duration};
 
-pub use mail::{Mail, Purpose, claim_mail, enqueue, enqueue_address};
+pub use mail::{Mail, Purpose, claim_mail, enqueue, enqueue_address, enqueue_provider_contact};
 pub use reports::{Progress, doctor, inspect, list, progress};
 use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
@@ -239,6 +239,11 @@ pub async fn expire(client: &mut Client) -> Result<u64> {
         "device_sessions",
         "device_auth_grants",
         "pending_actions",
+        "provider_flows",
+        "provider_invitations",
+        "pending_recovery_codes",
+        "recovery_attempts",
+        "recovery_tickets",
         "sysadmin_tokens",
         "tokens",
         "org_invites",

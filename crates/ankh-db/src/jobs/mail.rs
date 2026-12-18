@@ -1,5 +1,5 @@
 //! Account notifications. Lock the target first on enqueue and dispatch.
-use ankh_constants::{EMAIL_VERIFICATION_TTL, PASSWORD_RESET_TTL};
+use ankh_constants::{EMAIL_VERIFICATION_TTL, PASSWORD_RESET_TTL, VERIFICATION_RESEND_COOLDOWN};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio_postgres::{Client, Row, Transaction};
 use uuid::Uuid;
@@ -26,6 +26,12 @@ pub enum Purpose {
     EmailChanged,
     /// Alert the current address.
     PasswordChanged,
+    /// Confirm a pending signup in its original browser.
+    ProviderVerify,
+    /// Explain how to link an existing account.
+    ProviderExisting,
+    /// Alert the current verified address of a security change.
+    SecurityNotice,
 }
 
 impl Purpose {
@@ -40,6 +46,9 @@ impl Purpose {
             Self::ConfirmEmail => "confirm_email",
             Self::EmailChanged => "email_changed",
             Self::PasswordChanged => "password_changed",
+            Self::ProviderVerify => "provider_verify",
+            Self::ProviderExisting => "provider_existing",
+            Self::SecurityNotice => "security_notice",
         }
     }
 
@@ -64,6 +73,9 @@ impl Purpose {
             Self::ConfirmEmail,
             Self::EmailChanged,
             Self::PasswordChanged,
+            Self::ProviderVerify,
+            Self::ProviderExisting,
+            Self::SecurityNotice,
         ]
         .into_iter()
         .find(|purpose| purpose.key() == key)
@@ -85,6 +97,46 @@ pub struct Mail {
     pub organization: Option<String>,
 }
 
+/// Queue contact instructions without disclosing whether an account exists.
+/// The caller holds the flow lock and has recorded the normalized address.
+/// The same cooldown and budgets apply across browsers and both outcomes.
+pub async fn enqueue_provider_contact(tx: &Transaction<'_>, flow: Uuid, email: &str) -> Result<()> {
+    let digest = hash_secret(email);
+    let cooldown = i64::try_from(VERIFICATION_RESEND_COOLDOWN.as_secs()).unwrap_or(i64::MAX);
+    if tx
+        .query_opt(
+            "INSERT INTO mail_budget AS b(bucket,used) VALUES($1,1)
+         ON CONFLICT(bucket) DO UPDATE SET started_at=statement_timestamp()
+         WHERE b.started_at<=statement_timestamp()-$2::bigint*interval '1 second'
+         RETURNING used",
+            &[&format!("contact/cooldown/{digest}"), &cooldown],
+        )
+        .await?
+        .is_none()
+        || !budget(tx, &format!("contact/request/{digest}"), 10).await?
+        || !budget(tx, "contact/request", 1000).await?
+    {
+        return Ok(());
+    }
+    // A new job displaces even an in-flight retry. Never deliver verification
+    // for a former duplicate if that user subsequently deletes the account.
+    tx.execute(
+        "WITH pending AS (
+           UPDATE provider_flows SET contact_job=gen_random_uuid(), contact_hash=NULL,
+              contact_sent_at=clock_timestamp(), contact_user_id=(SELECT id FROM users WHERE email=$2)
+           WHERE id=$1 AND contact_email=$2 AND NOT contact_verified
+             AND expires_at>clock_timestamp()
+           RETURNING contact_job,id,contact_user_id,expires_at
+         )
+         INSERT INTO worker_jobs(id,kind,target,expires_at,address_revision)
+         SELECT p.contact_job, CASE WHEN p.contact_user_id IS NULL THEN 'provider_verify'
+                          ELSE 'provider_existing' END, p.id,p.expires_at,u.address_revision
+         FROM pending p LEFT JOIN users u ON u.id=p.contact_user_id",
+        &[&flow,&email],
+    ).await?;
+    Ok(())
+}
+
 /// Queue a notification against the user or invitation UUID.
 pub async fn enqueue(tx: &Transaction<'_>, purpose: Purpose, target: Uuid) -> Result<Uuid> {
     insert(tx, purpose, target, None).await
@@ -103,6 +155,11 @@ pub async fn enqueue_address(
 /// Lock the same target as the account operation and its token consumer.
 async fn lock(tx: &Transaction<'_>, purpose: Purpose, target: Uuid) -> Result<Option<Row>> {
     let sql=match purpose {
+        Purpose::ProviderVerify | Purpose::ProviderExisting => "SELECT f.contact_email AS email,
+          f.contact_job, f.contact_user_id, u.id AS current_user_id, u.address_revision
+          FROM provider_flows f LEFT JOIN users u ON u.email=f.contact_email
+          WHERE f.id=$1 AND f.contact_email IS NOT NULL AND NOT f.contact_verified
+          AND f.expires_at>clock_timestamp() FOR UPDATE OF f",
         Purpose::Invite=>"SELECT i.email, n.name AS organization
           FROM org_invites i JOIN organizations o ON o.id=i.org_id
           JOIN namespaces n ON o.namespace_id=n.id
@@ -127,7 +184,9 @@ async fn insert(
     target: Uuid,
     destination: Option<&str>,
 ) -> Result<Uuid> {
-    if matches!(purpose, Purpose::ConfirmEmail | Purpose::EmailChanged) != destination.is_some() {
+    if matches!(purpose, Purpose::ProviderVerify | Purpose::ProviderExisting)
+        || matches!(purpose, Purpose::ConfirmEmail | Purpose::EmailChanged) != destination.is_some()
+    {
         return Err(Error::PermissionDenied(
             "invalid notification destination".into(),
         ));
@@ -155,14 +214,17 @@ async fn insert(
         )
         .await?;
     }
-    tx.execute(
-        "UPDATE worker_jobs SET superseded=true,destination=NULL,
+    // Each committed security event warrants its own notice.
+    if purpose != Purpose::SecurityNotice {
+        tx.execute(
+            "UPDATE worker_jobs SET superseded=true,destination=NULL,
         state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,
         reason=CASE WHEN state='queued' THEN 'superseded' ELSE reason END
         WHERE kind=$1 AND target=$2 AND state IN ('queued','running')",
-        &[&purpose.key(), &target],
-    )
-    .await?;
+            &[&purpose.key(), &target],
+        )
+        .await?;
+    }
     Ok(tx.query_one("INSERT INTO worker_jobs(kind,target,expires_at,address_revision,
          credential_revision,destination) VALUES($1,$2,clock_timestamp()+$3::bigint*interval '1 second',
          $4,$5,$6) RETURNING id",&[&purpose.key(),&target,&ttl,&address,&credential,&destination]).await?.get(0))
@@ -171,6 +233,24 @@ async fn insert(
 /// Revalidate the original destination, credential generation and standing.
 fn destination(purpose: Purpose, job: &Row, row: &Row) -> Option<String> {
     let current: String = row.get("email");
+    if matches!(purpose, Purpose::ProviderVerify | Purpose::ProviderExisting) {
+        if row.get::<_, Option<Uuid>>("contact_job") != Some(job.get("id")) {
+            return None;
+        }
+        let owner: Option<Uuid> = row.get("current_user_id");
+        return match purpose {
+            Purpose::ProviderVerify if owner.is_none() => Some(current),
+            Purpose::ProviderExisting
+                if owner.is_some()
+                    && owner == row.get::<_, Option<Uuid>>("contact_user_id")
+                    && job.get::<_, Option<i64>>("address_revision")
+                        == row.get::<_, Option<i64>>("address_revision") =>
+            {
+                Some(current)
+            }
+            _ => None,
+        };
+    }
     if matches!(purpose, Purpose::Invite | Purpose::WaitlistInvite) {
         return Some(current);
     }
@@ -183,6 +263,7 @@ fn destination(purpose: Purpose, job: &Row, row: &Row) -> Option<String> {
     let standing: &str = row.get("account_state");
     match purpose {
         Purpose::Verify if row.get("verified") => None,
+        Purpose::SecurityNotice if !row.get::<_, bool>("verified") => None,
         Purpose::Release if standing != "active" => None,
         Purpose::ConfirmEmail if standing == "suspended" => None,
         Purpose::ConfirmEmail | Purpose::EmailChanged => job.get("destination"),
@@ -208,6 +289,12 @@ async fn issue(tx: &Transaction<'_>, purpose: Purpose, claim: &Lease) -> Result<
                  CASE WHEN $3<>'email_verification' THEN credential_revision END
             FROM worker_jobs WHERE id=$1",
             &[&claim.id, &digest, &kind],
+        )
+        .await?;
+    } else if purpose == Purpose::ProviderVerify {
+        tx.execute(
+            "UPDATE provider_flows SET contact_hash=$1 WHERE id=$2 AND contact_job=$3",
+            &[&digest, &claim.target, &claim.id],
         )
         .await?;
     } else if purpose == Purpose::Invite {

@@ -337,6 +337,15 @@ pub mod template {
     /// Password reset template.
     pub const PASSWORD_RESET: &str = "password_reset";
 
+    /// Sign in to your existing {app_name} account.
+    pub const PROVIDER_EXISTING: &str = "provider_existing";
+
+    /// Confirm your email for {app_name}.
+    pub const PROVIDER_VERIFY: &str = "provider_verify";
+
+    /// Security change to your {app_name} account.
+    pub const SECURITY_NOTICE: &str = "security_notice";
+
     /// Waitlist invite template.
     pub const WAITLIST_INVITE: &str = "waitlist_invite";
 

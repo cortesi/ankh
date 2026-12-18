@@ -86,7 +86,8 @@ pub(super) async fn issue<C: GenericClient>(
             "INSERT INTO sessions (user_id,token_hash,expires_at,issuance_method,
                                 authenticated_at,authenticated_revision)
          SELECT id,$2,clock_timestamp()+$3::bigint*interval '1 second',
-                $5,clock_timestamp(),credential_revision
+                $5,CASE WHEN $5='password' THEN clock_timestamp() END,
+                CASE WHEN $5='password' THEN credential_revision END
          FROM users WHERE id=$1 AND suspended_at IS NULL AND kind='person'
            AND ($4::bigint IS NULL OR credential_revision=$4)
            AND ($6::bigint IS NULL OR address_revision=$6) FOR UPDATE",

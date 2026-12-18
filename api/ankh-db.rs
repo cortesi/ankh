@@ -32,7 +32,7 @@ use serde_json::Value;
 use tokio_postgres::{Client, Transaction, generic_client::GenericClient};
 use uuid::Uuid;
 /// Current Ankh schema version inserted by [`crate::AnkhDb::bootstrap`].
-pub const ANKH_SCHEMA_VERSION: i32 = 5;
+pub const ANKH_SCHEMA_VERSION: i32 = 6;
 
 /// Marker used only by the legacy migration and its fixtures.
 pub const LOCKED_PASSWORD_HASH: &str = "!";
@@ -674,7 +674,7 @@ impl AnkhDb {
         role: OrgRole,
     ) -> crate::Result<()>;
 
-    /// Set a user's password. A user without a password gets one.
+    /// Replace an existing password or convert an operator test account.
     pub async fn set_password(&mut self, email: &str, password: &str) -> crate::Result<()>;
 
     /// Set the password of a sysadmin by email, and revoke each of its tokens.
@@ -1604,6 +1604,15 @@ pub struct UserSummary {
     pub state: AccountState,
 }
 
+/// Apply a method change after core has checked a fresh password or consumed
+/// a recovery code and checked product policy in this transaction.
+pub async fn apply_method_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    revision: i64,
+    change: MethodChange<'_>,
+) -> crate::Result<()>;
+
 /// Change one method under the account and browser locks. Only a current
 /// proof can authorize a change. The caller owns audit and notifications.
 /// A refusal leaves the methods intact.
@@ -1650,6 +1659,9 @@ pub async fn delete_org_in(tx: &Transaction<'_>, id: OrgId) -> crate::Result<()>
 /// raw values through database access.
 #[must_use]
 pub fn hash_secret(secret: &str) -> String;
+
+/// The caller holds the user lock and changed a sign-in or recovery method.
+pub async fn invalidate_proofs_in(tx: &Transaction<'_>, user: UserId) -> crate::Result<()>;
 
 /// Issue a browser session from a trusted provider proof. Bind the callback to
 /// the original account and revision before looking up the external key again.
@@ -2254,6 +2266,12 @@ pub mod jobs {
         EmailChanged,
         /// Alert the current address.
         PasswordChanged,
+        /// Confirm a pending signup in its original browser.
+        ProviderVerify,
+        /// Explain how to link an existing account.
+        ProviderExisting,
+        /// Alert the current verified address of a security change.
+        SecurityNotice,
     }
 
     /// Select and lease one product job. Recheck handler eligibility before commit.
@@ -2285,6 +2303,15 @@ pub mod jobs {
         target: Uuid,
         address: &str,
     ) -> crate::Result<Uuid>;
+
+    /// Queue contact instructions without disclosing whether an account exists.
+    /// The caller holds the flow lock and has recorded the normalized address.
+    /// The same cooldown and budgets apply across browsers and both outcomes.
+    pub async fn enqueue_provider_contact(
+        tx: &Transaction<'_>,
+        flow: Uuid,
+        email: &str,
+    ) -> crate::Result<()>;
 
     /// Reclaim a bounded number of expired credentials per table. The worker
     /// pause lock covers all deletes. A busy login or grant never waits for a
@@ -2344,6 +2371,18 @@ pub mod operations {
     pub struct Consumed {
         /// New contact address for an address confirmation.
         pub destination: Option<String>,
+    }
+
+    /// The first credential determines account kind. Only privileged provisioning
+    /// can create an operator test account.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum InitialCredential<'a> {
+        /// Password hash from the account service.
+        Password(&'a str),
+        /// Identity from a completed provider exchange.
+        External(ProviderKey<'a>),
+        /// Explicit privileged test provisioning.
+        OperatorTest,
     }
 
     /// An opaque proof bound to the user and both revisions seen during
@@ -2423,7 +2462,7 @@ pub mod operations {
         config: &AnkhDbConfig,
         username: &str,
         email: &str,
-        hash: Option<&str>,
+        credential: InitialCredential<'_>,
     ) -> crate::Result<UserId>;
 
     /// Replace outstanding invitations. The worker installs the digest at dispatch.

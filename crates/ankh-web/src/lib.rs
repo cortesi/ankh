@@ -8,6 +8,9 @@ pub mod reports;
 mod admin;
 mod api;
 mod auth;
+/// Apex redirects for public browser navigation.
+mod canonical_host;
+pub use canonical_host::canonical_host;
 mod builder;
 pub use builder::{Ankh, AnkhBuilder, BuildError, Organizations, request_id};
 #[cfg(feature = "dev-auth")]
@@ -2720,6 +2723,8 @@ mod tests {
     mod accounts;
     mod atomic;
     mod passwordless;
+    mod providers;
+    mod rollout;
     mod sensitive;
     mod topics;
 }

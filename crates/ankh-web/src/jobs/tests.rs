@@ -428,3 +428,228 @@ async fn doctor_groups_overdue_actions_and_reports_missing_settings() {
         Ok(())
     }).await.unwrap();
 }
+
+/// Start a disposable flow without a provider connection.
+async fn queue_contact(db: &mut AnkhDb, email: &str) -> Result<Uuid> {
+    let tx = db.client_mut().transaction().await?;
+    let id = tx.query_one(
+        "INSERT INTO provider_flows(provider,intent,binding_hash,client_id,callback,destination,
+            contact_email,expires_at) VALUES('google','signup','binding','app','/callback','/',
+            $1,now()+interval '10 minutes') RETURNING id", &[&email],
+    ).await?.get(0);
+    jobs::enqueue_provider_contact(&tx, id, email).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn provider_contact_limits_requests_and_rotates_links_on_retry() {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let mut db = fresh.get().await?;
+        let fake = Fake::default();
+        fake.outcomes.lock().unwrap().extend([
+            TopicOutcome::Temporary("busy".into()),
+            TopicOutcome::Accepted("ok".into()),
+            TopicOutcome::Accepted("ok".into()),
+        ]);
+        let state = state(fresh.pool(), fake.clone());
+        let address = "new@example.com";
+        let flow = queue_contact(&mut db, address).await?;
+        queue_contact(&mut db, address).await?;
+        drop(db);
+        assert!(state.run_mail_once().await?);
+        fresh
+            .get()
+            .await?
+            .client()
+            .batch_execute("UPDATE worker_jobs SET next_attempt=now()")
+            .await?;
+        assert!(state.run_mail_once().await?);
+        assert!(!state.run_mail_once().await?);
+        let mut db = fresh.get().await?;
+        let digest: String = db
+            .client()
+            .query_one(
+                "SELECT contact_hash FROM provider_flows WHERE id=$1",
+                &[&flow],
+            )
+            .await?
+            .get(0);
+        queue_contact(&mut db, ALICE.email).await?;
+        queue_contact(&mut db, ALICE.email).await?;
+        drop(db);
+        assert!(state.run_mail_once().await?);
+        assert!(!state.run_mail_once().await?);
+        let messages = fake.sent.lock().unwrap();
+        assert_eq!(messages.len(), 3);
+        for (i, message) in messages[..2].iter().enumerate() {
+            assert_eq!(message.to, address);
+            let url = message
+                .text_body
+                .lines()
+                .find(|l| l.starts_with("https://"))
+                .unwrap();
+            assert!(
+                message
+                    .html_body
+                    .as_ref()
+                    .unwrap()
+                    .contains("#provider_verify=")
+            );
+            let token = url
+                .strip_prefix("https://example.com/login#provider_verify=")
+                .unwrap()
+                .strip_suffix(&format!("&provider_flow={flow}"))
+                .unwrap();
+            assert_eq!(ankh_db::hash_secret(token) == digest, i == 1);
+        }
+        assert_eq!(messages[2].to, ALICE.email);
+        assert!(messages[2].text_body.contains("Settings"));
+        assert!(!messages[2].text_body.contains("#provider_verify"));
+        Ok(())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn stale_contacts_and_deleted_users_cannot_receive_provider_mail() {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let mut db = fresh.get().await?;
+        let flow = queue_contact(&mut db, "old@example.com").await?;
+        db.client()
+            .execute(
+                "UPDATE provider_flows SET contact_email='changed@example.com',
+            contact_job=NULL WHERE id=$1",
+                &[&flow],
+            )
+            .await?;
+        assert!(claim_mail(db.client_mut()).await?.is_none());
+
+        let expired = queue_contact(&mut db, "expired@example.com").await?;
+        db.client()
+            .execute(
+                "UPDATE provider_flows SET expires_at=now() WHERE id=$1",
+                &[&expired],
+            )
+            .await?;
+        assert!(claim_mail(db.client_mut()).await?.is_none());
+
+        let id: Uuid = db
+            .client()
+            .query_one(
+                "WITH n AS (INSERT INTO namespaces(name,kind)
+            VALUES('closed','user') RETURNING id)
+            INSERT INTO users(email,namespace_id,verified_at) SELECT 'closed@example.com',id,now()
+            FROM n RETURNING id",
+                &[],
+            )
+            .await?
+            .get(0);
+        queue_contact(&mut db, "closed@example.com").await?;
+        let tx = db.client_mut().transaction().await?;
+        enqueue(&tx, Purpose::SecurityNotice, id).await?;
+        tx.commit().await?;
+        db.client()
+            .execute("DELETE FROM users WHERE id=$1", &[&id])
+            .await?;
+        for _ in 0..2 {
+            assert!(claim_mail(db.client_mut()).await?.is_none());
+        }
+        let cancelled: i64 = db
+            .client()
+            .query_one(
+                "SELECT count(*) FROM worker_jobs WHERE state='cancelled' AND reason='stale'",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(cancelled, 4);
+        Ok(())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn each_committed_security_change_sends_one_notice() {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let mut db = fresh.get().await?;
+        let user = db.get_user_by_email(ALICE.email).await?.id.0;
+        let fake = Fake::default();
+        fake.outcomes.lock().unwrap().extend([
+            TopicOutcome::Accepted("ok".into()),
+            TopicOutcome::Accepted("ok".into()),
+        ]);
+        let state = state(fresh.pool(), fake.clone());
+        for commit in [true, false, true] {
+            let tx = db.client_mut().transaction().await?;
+            enqueue(&tx, Purpose::SecurityNotice, user).await?;
+            if commit {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+        drop(db);
+        assert!(state.run_mail_once().await?);
+        assert!(state.run_mail_once().await?);
+        assert!(!state.run_mail_once().await?);
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent.iter()
+                .all(|m| m.to == ALICE.email && m.text_body.contains("support@example.com"))
+        );
+        Ok(())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn signup_request_limits_precede_queue_and_dispatch_budget() {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let mut db = fresh.get().await?;
+        let address = "budget@example.com";
+        let digest = ankh_db::hash_secret(address);
+        db.client()
+            .execute(
+                "INSERT INTO mail_budget(bucket,used) VALUES($1,10)",
+                &[&format!("contact/request/{digest}")],
+            )
+            .await?;
+        queue_contact(&mut db, address).await?;
+        assert!(
+            !db.client()
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM worker_jobs WHERE kind='provider_verify')",
+                    &[],
+                )
+                .await?
+                .get::<_, bool>(0)
+        );
+
+        db.client()
+            .batch_execute(
+                "UPDATE mail_budget SET started_at=now()-interval '2 hours';
+            INSERT INTO mail_budget(bucket,used) VALUES('account',1000)",
+            )
+            .await?;
+        let flow = queue_contact(&mut db, address).await?;
+        assert!(claim_mail(db.client_mut()).await?.is_none());
+        assert!(
+            db.client()
+                .query_one(
+                    "SELECT j.reason='budget' AND j.attempts=0 AND f.contact_hash IS NULL
+             FROM provider_flows f JOIN worker_jobs j ON f.contact_job=j.id WHERE f.id=$1",
+                    &[&flow],
+                )
+                .await?
+                .get::<_, bool>(0)
+        );
+        Ok(())
+    })
+    .await
+    .unwrap()
+}

@@ -1,6 +1,7 @@
 //! Device-session services.
 
 use ankh_constants::{DEVICE_NAME_MAX_LEN, DEVICE_SESSION_TTL};
+use ankh_core::methods::RevocationProof;
 use ankh_db::{DeviceSession, Error as DbError, Session};
 use ankh_types::{
     DeviceAuthorizationRequest, DeviceSessionId, DeviceSessionInfo, DeviceTokenRequest,
@@ -66,6 +67,7 @@ pub async fn revoke_device_session(
     state: &AnkhWebState,
     session: &Session,
     id: String,
+    proof: RevocationProof<'_>,
 ) -> ApiResult<()> {
     let session_id: DeviceSessionId = id
         .parse()
@@ -73,7 +75,7 @@ pub async fn revoke_device_session(
 
     let revoked = state
         .accounts()
-        .revoke_device(ankh_core::DeviceActor::Browser(session), session_id)
+        .revoke_device_with(ankh_core::DeviceActor::Browser(session), session_id, proof)
         .await?;
     dispatch_revocation(state, revoked).await;
     Ok(())

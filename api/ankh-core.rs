@@ -2,6 +2,7 @@
 //
 // Package: ankh-core
 // Publish: crates.io
+// Declared features: provider-fixtures
 // Workspace dependencies: ankh-constants, ankh-db, ankh-types
 // Workspace dependents: ankh-web
 
@@ -17,13 +18,13 @@ use std::{
 pub use ankh_db::password::validate_password;
 use ankh_db::{
     AccountChange, AccountTransitionError, AnkhDbPool, DeviceSession, NamespaceStatusUpdate,
-    OrgInvite, Session, UserDetail, UserRef,
-    actions::{Action, OrgInvitation},
+    OrgInvite, Session, UserDetail, UserRef, actions::OrgInvitation,
 };
 use ankh_types::{
     AccountStateKind, DeviceSessionId, NamespaceId, OrgId, SessionId, SignupAnswer, SignupQuestion,
     SignupRequest, SysadminId, UserId, VerificationStatus, VerifyEmailResponse,
     WaitlistStatusResponse,
+    admin::{ProviderChange, ProviderChangeResult, ProviderStatus},
 };
 use serde_core::ser::Serialize;
 use tokio_postgres::Transaction;
@@ -50,6 +51,24 @@ pub trait ProductAdapter: Send + Sync {
 pub struct Accounts {/* private fields */}
 
 impl Accounts {
+    /// A confirmation applies to exactly one preparation in this session.
+    pub async fn confirm_recovery_codes(
+        &self,
+        session: &Session,
+        set_id: &str,
+        code: Option<&str>,
+        acknowledged: bool,
+    ) -> crate::Result<()>;
+
+    /// Prepare codes for display once. Return the confirmation ID and plaintext
+    /// codes.
+    pub async fn prepare_recovery_codes(
+        &self,
+        session: &Session,
+    ) -> crate::Result<(String, Vec<String>)>;
+}
+
+impl Accounts {
     /// Apply a namespace change once even when a client retries.
     pub async fn namespace_status(
         &self,
@@ -65,6 +84,29 @@ impl Accounts {
         actor: DeviceActor<'_>,
         id: DeviceSessionId,
     ) -> crate::Result<Revocation>;
+
+    /// Require action-specific proof for a browser revoking a device.
+    pub async fn revoke_device_with(
+        &self,
+        actor: DeviceActor<'_>,
+        id: DeviceSessionId,
+        proof: RevocationProof<'_>,
+    ) -> crate::Result<Revocation>;
+}
+
+impl Accounts {
+    /// Apply one change with its immutable audit record.
+    pub async fn change_provider(
+        &self,
+        actor: Operator,
+        change: ProviderChange,
+    ) -> crate::Result<ProviderChangeResult>;
+
+    /// Return public sign-in capabilities, including temporary browser access.
+    pub async fn provider_controls(&self, invite: Option<&str>) -> crate::Result<Vec<Control>>;
+
+    /// Inspect public policy and count users affected by provider removal.
+    pub async fn provider_status(&self) -> crate::Result<Vec<ProviderStatus>>;
 }
 
 impl Accounts {
@@ -78,6 +120,14 @@ impl Accounts {
         password: &str,
     ) -> crate::Result<(String, Revocation)>;
 
+    /// Accept a recovery code instead of recent password proof.
+    pub async fn change_password_with(
+        &self,
+        session: &Session,
+        password: &str,
+        code: Option<&str>,
+    ) -> crate::Result<(String, Revocation)>;
+
     /// End subscriptions at their original addresses and notify the old
     /// address.
     pub async fn confirm_email_change(&self, token: &str) -> crate::Result<Revocation>;
@@ -86,11 +136,28 @@ impl Accounts {
     /// success.
     pub async fn reauthenticate(&self, session: &Session, password: &str) -> crate::Result<String>;
 
+    /// Rotate password proof and optionally preserve one bound link
+    /// confirmation.
+    pub async fn reauthenticate_link(
+        &self,
+        session: &Session,
+        password: &str,
+        pending: Option<(Uuid, &str)>,
+    ) -> crate::Result<String>;
+
     /// Keep the current contact until the new address has been confirmed.
     pub async fn request_email_change(
         &self,
         session: &Session,
         address: &str,
+    ) -> crate::Result<Uuid>;
+
+    /// Consume code proof when queuing the confirmation.
+    pub async fn request_email_change_with(
+        &self,
+        session: &Session,
+        address: &str,
+        code: Option<&str>,
     ) -> crate::Result<Uuid>;
 
     /// Queue recovery only for accounts that support password recovery.
@@ -105,8 +172,23 @@ impl Accounts {
     /// Sign out all browsers and devices and invalidate pending exchanges.
     pub async fn revoke_all(&self, session: &Session) -> crate::Result<Revocation>;
 
+    /// Consume proof scoped to global revocation.
+    pub async fn revoke_all_with(
+        &self,
+        session: &Session,
+        proof: RevocationProof<'_>,
+    ) -> crate::Result<Revocation>;
+
     /// Remove one browser session belonging to the caller.
     pub async fn revoke_web_session(&self, session: &Session, id: SessionId) -> crate::Result<()>;
+
+    /// Require targeted proof when removing another browser session.
+    pub async fn revoke_web_session_with(
+        &self,
+        session: &Session,
+        id: SessionId,
+        proof: RevocationProof<'_>,
+    ) -> crate::Result<()>;
 
     /// Check recovery eligibility without consuming a link.
     pub async fn validate_reset_token(&self, token: &str) -> crate::Result<bool>;
@@ -122,7 +204,7 @@ impl Accounts {
         &self,
         token: &str,
         session_token: Option<&str>,
-        action: Option<&Action>,
+        action: Option<&ankh_db::actions::Action>,
     ) -> crate::Result<VerifyEmailResponse>;
 
     /// Verify the current contact even if the account is suspended.
@@ -151,6 +233,13 @@ impl Accounts {
 impl Accounts {
     /// Close the signed-in account after a recent proof.
     pub async fn close(&self, session: &Session) -> crate::Result<Deletion>;
+
+    /// Accept the last recovery code for permanent closure.
+    pub async fn close_with(
+        &self,
+        session: &Session,
+        code: Option<&str>,
+    ) -> crate::Result<Deletion>;
 
     /// Delete an account after checking the current operator.
     pub async fn delete(&self, actor: Operator, id: UserId) -> crate::Result<Deletion>;
@@ -194,6 +283,56 @@ impl Accounts {
     /// Select whether outstanding organization invitations may be honored.
     #[must_use]
     pub fn with_organization_invites(self, enabled: bool) -> Self;
+}
+
+impl Accounts {
+    /// Enroll the first password with an unused recovery code.
+    pub async fn enroll_password(
+        &self,
+        session: &Session,
+        password: &str,
+        code: &str,
+    ) -> crate::Result<()>;
+
+    /// Preserve a working provider, usable codes and legacy desktop
+    /// compatibility.
+    pub async fn remove_password(&self, session: &Session, code: Option<&str>)
+    -> crate::Result<()>;
+
+    /// Return the current user's sign-in settings.
+    pub async fn sign_in_methods(&self, session: &Session) -> crate::Result<SignInMethods>;
+
+    /// Disconnect only a provider that belongs to the current account.
+    pub async fn unlink_provider(
+        &self,
+        session: &Session,
+        provider: &str,
+        code: Option<&str>,
+    ) -> crate::Result<()>;
+}
+
+impl Accounts {
+    /// Irreversibly consume state, including on cancellation or failed
+    /// exchange.
+    pub async fn provider_callback(
+        &self,
+        adapter: &Adapter,
+        session: Option<&Session>,
+        state: &str,
+        binding: &str,
+        code: Option<&str>,
+    ) -> crate::Result<Callback>;
+
+    /// Start one redirect. Each tab gets an independent flow and binding.
+    pub async fn provider_start(
+        &self,
+        adapter: &Adapter,
+        session: Option<&Session>,
+        intent: &str,
+        destination: &str,
+        target: Option<&str>,
+        invite: Option<&str>,
+    ) -> crate::Result<Start>;
 }
 
 impl Accounts {
@@ -246,6 +385,29 @@ impl Accounts {
 }
 
 impl Accounts {
+    /// Queue contact verification or private linking instructions. The caller
+    /// always receives the same acknowledgment.
+    pub async fn provider_contact(&self, flow: SignupFlow<'_>, email: &str) -> crate::Result<()>;
+
+    /// Use only the verified contact and provider identity held by the server.
+    /// Claim them together with the invitation, recovery codes and session.
+    pub async fn provider_register(
+        &self,
+        flow: SignupFlow<'_>,
+        input: Registration,
+        acknowledged: bool,
+    ) -> crate::Result<(SignIn, String)>;
+
+    /// Redeem the link in the original browser and show the codes once.
+    /// A link preview, even from this browser, cannot perform this operation.
+    pub async fn provider_verify(
+        &self,
+        flow: SignupFlow<'_>,
+        token: &str,
+    ) -> crate::Result<Vec<String>>;
+}
+
+impl Accounts {
     /// Queue product cleanup before cascading deletion can erase its targets.
     pub async fn delete_organization(
         &self,
@@ -285,6 +447,50 @@ impl Accounts {
         org: OrgId,
         member: UserId,
     ) -> crate::Result<Namespace>;
+}
+
+impl Accounts {
+    /// Release the reservation without consuming the code. Cancellation is
+    /// idempotent.
+    pub async fn cancel_recovery(&self, ticket: &str) -> crate::Result<()>;
+
+    /// Atomically replace credentials, end prior sessions and issue a new
+    /// session.
+    pub async fn complete_recovery(
+        &self,
+        ticket: &str,
+        password: &str,
+        disconnect: &[String],
+        acknowledged: bool,
+    ) -> crate::Result<(SignIn, Revocation)>;
+
+    /// Reserve one valid code for ten minutes. All ordinary refusals are
+    /// identical.
+    pub async fn start_recovery(
+        &self,
+        identifier: &str,
+        code: &str,
+    ) -> crate::Result<RecoveryStart>;
+}
+
+impl Accounts {
+    /// Require fresh password proof or consume a recovery code at confirmation.
+    pub async fn complete_link(
+        &self,
+        adapter: &Adapter,
+        session: &Session,
+        id: Uuid,
+        binding: &str,
+        code: Option<&str>,
+    ) -> crate::Result<()>;
+
+    /// Read display hints only from a verified exchange in this browser.
+    pub async fn pending_provider(
+        &self,
+        id: Uuid,
+        binding: &str,
+        session: Option<&Session>,
+    ) -> crate::Result<Details>;
 }
 
 /// Resources affected by account closure at the time of the preview.
@@ -356,6 +562,9 @@ pub enum Error {
     /// A new proof is required for a sensitive operation.
     #[error("reauthentication required")]
     ReauthRequired,
+    /// The user must replace the set before spending this code.
+    #[error("save replacement recovery codes first")]
+    LastCode,
     /// The account cannot sign in.
     #[error("account suspended")]
     Suspended,
@@ -525,3 +734,240 @@ pub fn normalize_email(email: &str) -> String;
 
 /// Reject invalid addresses before use as an account key.
 pub fn validate_email(email: &str) -> Result<(), &'static str>;
+
+pub mod methods {
+    //! Account changes require fresh proof inside the transaction that commits
+    //! them.
+
+    /// Browser proof for a specific revocation. Provider assertions cannot
+    /// authorize changes to credentials or the contact address.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum RevocationProof<'a> {
+        /// Check the current session's password proof.
+        Password,
+        /// Consume an unused code.
+        Code(&'a str),
+        /// Consume the browser-bound challenge for the requested target.
+        Provider {
+            /// Pending challenge.
+            id: Uuid,
+            /// Secret from the original browser cookie.
+            binding: &'a str,
+        },
+    }
+
+    /// Public account settings, without provider subjects or recovery material.
+    #[derive(Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct SignInMethods {
+        /// A password exists.
+        pub password: bool,
+        /// Linked provider names.
+        pub providers: Vec<String>,
+        /// Remaining usable codes.
+        pub recovery_codes: i64,
+        /// Product permits password removal.
+        pub password_removal: bool,
+    }
+}
+
+pub mod provider_adapter {
+    //! Server-side provider exchange. Only the durable identity and display hints
+    //! leave this module.
+
+    /// A single registration. Endpoint selection is fixed independently of the user
+    /// agent.
+    #[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Adapter {/* private fields */}
+
+    impl Adapter {
+        /// Registered redirect URI.
+        pub fn callback(&self) -> &str;
+
+        /// Registration ID to bind to pending requests.
+        pub fn client_id(&self) -> &str;
+
+        /// Create a registration for an HTTPS origin or a local development origin.
+        pub fn new(
+            provider: &str,
+            client_id: &str,
+            client_secret: &str,
+            origin: &str,
+        ) -> Result<Self, AdapterError>;
+
+        /// Canonical provider name.
+        pub fn provider(&self) -> &'static str;
+    }
+
+    /// Errors never include request URLs, raw responses or credentials.
+    #[derive(
+        Debug,
+        Display,
+        std::error::Error,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub enum AdapterError {
+        /// Invalid registration or callback origin.
+        #[error("invalid provider registration")]
+        Configuration,
+        /// No usable response within the exchange deadline.
+        #[error("provider unavailable")]
+        Unavailable,
+        /// The provider declined the request or the identity failed validation.
+        #[error("provider verification failed")]
+        Rejected,
+    }
+}
+
+pub mod provider_flow {
+    //! Browser-bound provider exchanges. No database lock crosses a network call.
+
+    /// Result after exchanging the authorization code.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Callback {
+        /// Browser flow selector.
+        pub id: Uuid,
+        /// Validated local return path.
+        pub destination: String,
+        /// Sign-in or a further step in the initiating browser.
+        pub outcome: Outcome,
+    }
+
+    /// Display fields. No verified subject or binding secret leaves the server.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Details {
+        /// Provider name.
+        pub provider: String,
+        /// Local return path.
+        pub destination: String,
+        /// Intent supplied when starting the exchange.
+        pub intent: String,
+        /// Contact hint only.
+        pub email: Option<String>,
+        /// Username hint only.
+        pub username: Option<String>,
+        /// Requested session or device for a revocation.
+        pub target: Option<String>,
+    }
+
+    /// The client never supplies the trusted external identifier.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub enum Outcome {
+        /// Known identity. Install the new session.
+        Login(SignIn),
+        /// Offer explicit linking from Settings.
+        Unknown,
+        /// Require confirmation or registration.
+        Pending {
+            /// Original intent.
+            intent: String,
+            /// Untrusted contact suggestion.
+            email: Option<String>,
+            /// Untrusted handle suggestion.
+            username: Option<String>,
+        },
+    }
+
+    /// Values for the HTTP redirect and its private binding cookie.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Start {
+        /// Public flow selector, also the state prefix.
+        pub id: Uuid,
+        /// Random cookie value independent of the state.
+        pub binding: String,
+        /// URL generated by the configured adapter.
+        pub authorize_url: String,
+    }
+}
+
+pub mod provider_signup {
+    //! Browser-bound contact verification and atomic provider registration.
+
+    /// The HTTP layer reads the binding from the original browser cookie. The
+    /// provider and client ID come from the configured registration.
+    #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct SignupFlow<'a> {
+        /// Pending provider completion.
+        pub id: Uuid,
+        /// Secret browser binding.
+        pub binding: &'a str,
+        /// Provider name.
+        pub provider: &'a str,
+        /// Configured application identifier.
+        pub client_id: &'a str,
+    }
+}
+
+pub mod recovery {
+    //! Single-use recovery codes and their two distinct confirmation flows.
+
+    /// The transport must keep the raw ticket in an HttpOnly cookie only.
+    #[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct RecoveryStart {
+        /// Restricted to cancellation or completion. Never log this value.
+        pub ticket: String,
+        /// Authorities available for removal.
+        pub providers: Vec<String>,
+        /// One-time display of the pending replacement set.
+        pub codes: Vec<String>,
+    }
+}
+
+pub mod rollout {
+    //! Product-local provider policy. Read it again in the transaction granting
+    //! access.
+
+    /// Operations controlled independently for each provider.
+    #[derive(
+        Clone, Copy, Eq, PartialEq, swc_common::sync::single::Send, swc_common::sync::single::Sync,
+    )]
+    pub enum Action {
+        /// Authenticate a linked identity.
+        SignIn,
+        /// Connect to an existing account.
+        Link,
+        /// Enroll a new account.
+        Signup,
+    }
+
+    /// Effective capabilities for the current browser. Recheck on the server before
+    /// use.
+    #[derive(Serialize, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Control {
+        /// Canonical provider.
+        pub provider: String,
+        /// Returning login.
+        pub sign_in: bool,
+        /// Link to an existing account.
+        pub link: bool,
+        /// Create a new account.
+        pub signup: bool,
+    }
+
+    /// Check a public or invited operation against the client's private cookie.
+    pub async fn check(
+        tx: &Transaction<'_>,
+        provider: &str,
+        action: Action,
+        user: Option<UserId>,
+        invite: Option<&str>,
+        subject: Option<&str>,
+    ) -> crate::Result<()>;
+
+    /// Check the invitation digest saved in a browser-bound pending transaction.
+    /// A missing subject is only valid before exchanging the authorization code.
+    pub async fn check_hashed(
+        tx: &Transaction<'_>,
+        provider: &str,
+        action: Action,
+        user: Option<UserId>,
+        invite: Option<&str>,
+        subject: Option<&str>,
+    ) -> crate::Result<()>;
+
+    /// Lock the product-wide removal policy through commit.
+    pub async fn password_removal(tx: &Transaction<'_>) -> crate::Result<bool>;
+
+    /// Check whether a provider can serve as a permanent sign-in method.
+    pub async fn returning(tx: &Transaction<'_>, provider: &str) -> crate::Result<bool>;
+}

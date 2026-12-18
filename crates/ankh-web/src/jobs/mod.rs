@@ -63,6 +63,22 @@ fn render(mail: &MailState, claim: &Mail) -> ApiResult<Email> {
             vars.insert("login_url".into(), mail.link_url("/login"));
             template::WAITLIST_RELEASE
         }
+        Purpose::ProviderVerify => {
+            vars.insert(
+                "action_url".into(),
+                format!(
+                    "{}#provider_verify={token}&provider_flow={}",
+                    mail.link_url("/login"),
+                    claim.lease.target
+                ),
+            );
+            template::PROVIDER_VERIFY
+        }
+        Purpose::ProviderExisting => {
+            vars.insert("login_url".into(), mail.link_url("/login"));
+            template::PROVIDER_EXISTING
+        }
+        Purpose::SecurityNotice => template::SECURITY_NOTICE,
         Purpose::PasswordChanged => template::PASSWORD_CHANGED,
         Purpose::EmailChanged => template::EMAIL_CHANGED,
     };

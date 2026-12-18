@@ -36,6 +36,11 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.dependencies]
+aws-lc-rs = "1.19"
+pkcs8 = "0.10"
+axum = "0.8.9"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+oauth2 = { version = "5", default-features = false }
 base64 = "0.23.1"
 getrandom = "0.4"
 reqwest = { version = "0.13", default-features = false }

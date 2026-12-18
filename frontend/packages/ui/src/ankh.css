@@ -189,3 +189,33 @@
   font-weight: 600;
   color: var(--ankh-muted-fg);
 }
+
+.ankh-providers {
+  display: grid;
+  gap: var(--ankh-gap);
+  margin-block: 1rem;
+}
+.ankh-providers .ankh-provider {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0 12px;
+  min-height: 40px;
+  color: #1f1f1f;
+  background: #fff;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  font:
+    500 14px/1.4 Roboto,
+    Arial,
+    sans-serif;
+}
+.ankh-provider:hover {
+  background: #f2f4f7;
+}
+.ankh-provider:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
