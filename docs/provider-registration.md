@@ -18,6 +18,31 @@ Use the origin plus `/` for the homepage. Append
 Use the exact registered port and hostname throughout the browser flow.
 Run the `registered_callbacks` test after changing an origin.
 
+## Production support and mail
+
+Restless Murmur and Verber share one Google consent contact, Hallucigen
+Support (`support@hallucigen.ai`). Each product has its own customer
+accounts, provider registrations, callback URLs and credentials. Use the
+product name and logo on each consent screen.
+
+| Product | Google Cloud project | GitHub organization | Developer contact and privacy enquiries |
+| --- | --- | --- | --- |
+| Restless Murmur | `restless-murmur-production` | `restlessmurmur` | `support@restlessmurmur.com` |
+| Verber | `verber-production` | `verberai` | `support@verber.ai` |
+
+To change the consent contact, sign in as Hallucigen Support. Open Google
+Auth Platform → Branding in each project. Select the shared address under
+User support email. Keep the product address under Developer contact
+information. Save, then check both fields from the project owner's account.
+Changing the Google login alone leaves the saved branding unchanged.
+
+Cloudflare Email Routing forwards all three support addresses. Check its
+activity log for inbound delivery failures. For outgoing account mail,
+check Amazon SES in `us-east-1`. Each product sends from `no-reply` at
+its own domain and uses `mail.<product-domain>` for the envelope sender.
+Run `uv run ./infra.py mail diff --product restless` or substitute `verber`
+in the infrastructure checkout to check SES and DNS without changing them.
+
 ## Access and configuration
 
 Record each project ID, client ID, owner, backup administrator, support
