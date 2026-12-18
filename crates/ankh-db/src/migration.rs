@@ -1,10 +1,15 @@
 //! Transactional upgrades for Ankh and its products.
 
-use tokio_postgres::{Client, GenericClient, Transaction};
+use serde_json::{Value, json};
+use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
 #[cfg(feature = "reports")]
 use crate::reports;
-use crate::{ANKH_SCHEMA_VERSION, Error, Result, schema_sql};
+use crate::{
+    ANKH_SCHEMA_VERSION, Error, Result,
+    ledger::{Entry, Ledger},
+    schema_sql,
+};
 
 /// A reviewed topic in the product migration. The running service reads the
 /// catalog.
@@ -42,6 +47,7 @@ pub struct ProductSchema {
 }
 
 /// The exact module set expected by this binary.
+#[derive(Clone)]
 pub struct Migration<'a> {
     /// Initial and retired mail topics.
     topics: &'a [TopicSeed],
@@ -87,6 +93,15 @@ struct Step {
 }
 
 impl Step {
+    /// Project an executable step onto its persistent identity.
+    fn entry(&self) -> Entry {
+        Entry {
+            component: self.component.into(),
+            version: self.version,
+            checksum: self.checksum.clone(),
+        }
+    }
+
     /// Frame each statement to prevent ambiguous concatenations.
     fn new(component: &'static str, version: i32, statements: &[&str]) -> Self {
         // SQL cannot contain a NUL byte.
@@ -98,7 +113,146 @@ impl Step {
     }
 }
 
+/// Canonicalize the expected history independently of execution order.
+fn target(steps: &[Step]) -> Result<Ledger> {
+    Ledger::new(steps.iter().map(Step::entry).collect())
+}
+
 impl<'a> Migration<'a> {
+    /// Bind the runtime SQL predicates to their release.
+    fn requirements(&self) -> Vec<String> {
+        let mut predicates = vec![
+            EMAIL_STRUCTURE,
+            include_str!("../sql/verify_identity.sql"),
+            include_str!("../sql/verify_runtime.sql"),
+            include_str!("../sql/verify_email_privileges.sql"),
+        ];
+        if self.reports {
+            predicates.push(REPORT_STRUCTURE);
+        }
+        if let Some(p) = self.product {
+            predicates.extend([p.verify, p.verify_runtime]);
+        }
+        predicates.into_iter().map(crate::hash_secret).collect()
+    }
+
+    /// Build a release contract without connecting to a database.
+    pub fn descriptor(
+        &self,
+        revision: &str,
+        ankh_revision: &str,
+        protocols: Value,
+        lifecycle: Value,
+    ) -> Result<Value> {
+        let product = self
+            .product
+            .ok_or_else(|| Error::Migration("release requires a product".into()))?;
+        for rev in [revision, ankh_revision] {
+            if rev.len() != 40
+                || !rev
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(Error::Migration(
+                    "expected full lowercase Git revision".into(),
+                ));
+            }
+        }
+        if !protocols.is_object() || !lifecycle.is_object() {
+            return Err(Error::Migration("invalid release capabilities".into()));
+        }
+        let steps = self.steps()?;
+        let ledger = target(&steps)?;
+        let accepted = [
+            json!({"fingerprint":ledger.fingerprint,"rows":ledger.rows,"requirements":self.requirements()}),
+        ];
+        let mut declarations = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let predecessor = steps[..index]
+                .iter()
+                .rev()
+                .find(|p| p.component == step.component)
+                .map(|p| p.version);
+            declarations.push(json!({
+                "component":step.component, "version":step.version, "checksum":step.checksum,
+                "predecessor":predecessor, "operation":"offline"
+            }));
+        }
+        Ok(
+            json!({"format":1,"product":product.name,"revision":revision,"ankh_revision":ankh_revision,
+            "schema":{"target":target(&steps)?.rows,"accepted":accepted,"steps":declarations},"protocols":protocols,"lifecycle":lifecycle}),
+        )
+    }
+
+    /// Read all installed rows, including unknown components, for operator
+    /// inspection.
+    pub async fn ledger(&self, client: &Client) -> Result<Value> {
+        Ok(json!(Ledger::read(client).await?))
+    }
+
+    /// Require exact rows before checking the corresponding runtime policy.
+    async fn verify_accepted(&self, client: &Client, role: bool) -> Result<()> {
+        let installed = Ledger::read(client).await?;
+        if target(&self.steps()?)? != installed {
+            return Err(Error::Migration(format!(
+                "unrecognized ledger {}",
+                installed.fingerprint
+            )));
+        }
+        self.verify(client).await?;
+        if role {
+            self.check_runtime(client).await?;
+        }
+        Ok(())
+    }
+
+    /// Check the connected role and schema inside a caller's repeatable-read
+    /// snapshot.
+    pub async fn verify_runtime_in(&self, client: &Client) -> Result<()> {
+        self.verify_accepted(client, true).await
+    }
+
+    /// Check the schema without role checks in an embedded caller's
+    /// transaction.
+    pub async fn schema_ready(&self, client: &Client) -> Result<bool> {
+        match self.verify_accepted(client, false).await {
+            Ok(()) => Ok(true),
+            Err(Error::Migration(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Require a compatible schema and effective permissions in one snapshot.
+    pub async fn verify_runtime(&self, client: &mut Client) -> Result<()> {
+        self.snapshot(client, true).await
+    }
+
+    /// Embedded development deployments can run with an owner connection.
+    pub async fn verify_schema(&self, client: &mut Client) -> Result<()> {
+        self.snapshot(client, false).await
+    }
+
+    /// Read the ledger and schema in a single transaction.
+    async fn snapshot(&self, client: &mut Client, role: bool) -> Result<()> {
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        tx.batch_execute("SET LOCAL search_path=public,pg_temp")
+            .await?;
+        self.verify_accepted(tx.client(), role).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Whether the ledger covers the report module.
+    #[must_use]
+    pub fn has_reports(&self) -> bool {
+        self.reports
+    }
+
     /// Select only identity and the initial catalog.
     #[must_use]
     pub fn standalone(topics: &'a [TopicSeed]) -> Self {
@@ -259,9 +413,7 @@ impl<'a> Migration<'a> {
         verify_structure(tx).await?;
         check_identity(tx).await?;
         if self.reports {
-            ensure(tx,"SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='bug_report_parts'::regclass AND attname='content' AND atttypid='bytea'::regtype AND attnotnull)
-                AND (SELECT count(*)=2 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND convalidated
-                AND conrelid IN ('bug_reports'::regclass,'bug_report_parts'::regclass))","report storage").await?;
+            ensure(tx, REPORT_STRUCTURE, "report storage").await?;
         }
         if let Some(p) = self.product {
             ensure(tx, p.verify, p.name).await?;
@@ -616,11 +768,13 @@ async fn convert_email(tx: &Transaction<'_>, topics: &[TopicSeed]) -> Result<()>
     Ok(())
 }
 
-/// Reject a partial or damaged installation rather than repeating the seed on
-/// retry.
-async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
-    let valid: bool = tx.query_one(
-        "SELECT EXISTS (SELECT FROM email_topics WHERE key='users' AND label='All users' AND retired_at IS NULL)
+/// Structures required by the report module.
+const REPORT_STRUCTURE: &str = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='bug_report_parts'::regclass AND attname='content' AND atttypid='bytea'::regtype AND attnotnull)
+                AND (SELECT count(*)=2 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND convalidated
+                AND conrelid IN ('bug_reports'::regclass,'bug_report_parts'::regclass))";
+
+/// Constraints and triggers required by email delivery.
+const EMAIL_STRUCTURE: &str = "SELECT EXISTS (SELECT FROM email_topics WHERE key='users' AND label='All users' AND retired_at IS NULL)
             AND to_regclass('email_decisions') IS NULL
             AND to_regclass('email_release_account') IS NOT NULL
             AND to_regclass('email_recipient_account') IS NOT NULL
@@ -629,9 +783,12 @@ async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
                 OR (conrelid='email_releases'::regclass AND conname='email_releases_topic_fk')
                 OR (conrelid='email_recipients'::regclass AND conname='email_recipient_target')))
             AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='email_attempts'::regclass
-                AND tgname='email_attempt_target' AND tgenabled IN ('O','A'))",
-        &[],
-    ).await?.get(0);
+                AND tgname='email_attempt_target' AND tgenabled IN ('O','A'))";
+
+/// Reject a partial or damaged installation rather than repeating the seed on
+/// retry.
+async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
+    let valid: bool = tx.query_one(EMAIL_STRUCTURE, &[]).await?.get(0);
     if !valid {
         return Err(Error::Migration("incomplete email schema".into()));
     }

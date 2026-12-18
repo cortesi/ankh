@@ -1140,16 +1140,33 @@ pub enum MethodChange<'a> {
 }
 
 /// The exact module set expected by this binary.
-#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct Migration<'a> {/* private fields */}
 
 impl<'a> Migration<'a> {
     /// Check the connected role against the same policy used after grants.
     pub async fn check_runtime(&self, client: &Client) -> crate::Result<()>;
 
+    /// Build a release contract without connecting to a database.
+    pub fn descriptor(
+        &self,
+        revision: &str,
+        ankh_revision: &str,
+        protocols: Value,
+        lifecycle: Value,
+    ) -> crate::Result<Value>;
+
+    /// Whether the ledger covers the report module.
+    #[must_use]
+    pub fn has_reports(&self) -> bool;
+
     /// Require the exact modules, versions and checksums without installing
     /// missing components. A database error is distinct from a stale schema.
     pub async fn is_current(&self, client: &Client) -> crate::Result<bool>;
+
+    /// Read all installed rows, including unknown components, for operator
+    /// inspection.
+    pub async fn ledger(&self, client: &Client) -> crate::Result<Value>;
 
     /// Include the product component.
     #[must_use]
@@ -1175,9 +1192,23 @@ impl<'a> Migration<'a> {
     #[must_use]
     pub fn runtime(self, role: &'a str, pause: bool) -> Self;
 
+    /// Check the schema without role checks in an embedded caller's
+    /// transaction.
+    pub async fn schema_ready(&self, client: &Client) -> crate::Result<bool>;
+
     /// Select only identity and the initial catalog.
     #[must_use]
     pub fn standalone(topics: &'a [TopicSeed]) -> Self;
+
+    /// Require a compatible schema and effective permissions in one snapshot.
+    pub async fn verify_runtime(&self, client: &mut Client) -> crate::Result<()>;
+
+    /// Check the connected role and schema inside a caller's repeatable-read
+    /// snapshot.
+    pub async fn verify_runtime_in(&self, client: &Client) -> crate::Result<()>;
+
+    /// Embedded development deployments can run with an owner connection.
+    pub async fn verify_schema(&self, client: &mut Client) -> crate::Result<()>;
 }
 
 /// Namespace status change returned after updating edge-visible namespace

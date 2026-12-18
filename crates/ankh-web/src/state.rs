@@ -3,7 +3,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    iter,
+    io, iter,
     num::NonZeroU32,
     sync::{Arc, Mutex},
     time::Duration,
@@ -16,10 +16,11 @@ use ankh_constants::{
 };
 use ankh_core::{Accounts, DefaultAdapter, ProductAdapter};
 use ankh_db::{
-    AnkhDbPool,
+    AnkhDbPool, Migration,
     jobs::{Kind, Progress, progress},
 };
 use ankh_types::{SignupQuestion, jobs::FailureCounts};
+use serde_json::Value;
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -30,7 +31,9 @@ use crate::{
     builder::Organizations,
     hooks::{NoopProductHooks, ProductHooks},
     jobs::{self, Handler},
+    lifecycle::{DrainStatus, Lifecycle},
     mail::MailState,
+    private_check,
 };
 
 /// Cookie behavior for browser web sessions.
@@ -202,6 +205,12 @@ impl Default for Diagnostics {
 pub struct AnkhWebState {
     /// Registered product workers.
     pub(crate) handlers: Vec<Arc<dyn Handler>>,
+    /// Local admission and activity accounting.
+    pub(crate) lifecycle: Lifecycle,
+    /// Keep diagnostics available until the other tasks have drained.
+    pub(crate) private_tasks: TaskTracker,
+    /// Stop private diagnostics after the application has drained.
+    pub(crate) private_shutdown: CancellationToken,
     /// Signal worker loops before closing the task tracker.
     pub(crate) shutdown: CancellationToken,
     /// Prevent duplicate scheduler loops across clones.
@@ -267,6 +276,9 @@ impl AnkhWebState {
         Self {
             handlers: Vec::new(),
             shutdown: CancellationToken::new(),
+            private_tasks: TaskTracker::new(),
+            private_shutdown: CancellationToken::new(),
+            lifecycle: Lifecycle::default(),
             started: Arc::default(),
             origin: Arc::from(mail.link_url("/").trim_end_matches('/')),
             accounts: Arc::new(accounts),
@@ -292,6 +304,42 @@ impl AnkhWebState {
     #[must_use]
     pub fn has_job_handler(&self, kind: Kind) -> bool {
         self.handlers.iter().filter(|h| h.kind() == kind).count() == 1
+    }
+
+    /// Bind the task-local operator socket before activating this server.
+    /// Only include non-secret diagnostics in the product callback.
+    pub fn serve_private_checks(
+        &self,
+        migration: Migration<'static>,
+        descriptor: Value,
+        product: impl Fn() -> Value + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        private_check::serve(self, migration, descriptor, product)
+    }
+
+    /// Run a fresh startup check and monitor the runtime every ten seconds.
+    /// Call once before starting workers and routing traffic. A quiesced
+    /// instance can activate without admitting requests.
+    pub async fn activate(&self, migration: Migration<'static>, development: bool) -> bool {
+        self.lifecycle.activate(self, migration, development).await
+    }
+
+    /// Serve readiness from local state even if the pool is exhausted.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.lifecycle.ready()
+    }
+
+    /// Close local admission synchronously before draining HTTP and workers.
+    pub fn begin_drain(&self) {
+        self.lifecycle.drain();
+        self.shutdown.cancel();
+    }
+
+    /// Inspect local unfinished work independently of the product queue.
+    #[must_use]
+    pub fn drain_status(&self) -> DrainStatus {
+        self.lifecycle.status()
     }
 
     /// Start bounded polling after migration and configuration checks.
@@ -325,7 +373,20 @@ impl AnkhWebState {
     /// Stop accepting submissions and let committed attempts finish before
     /// shutdown.
     pub async fn drain_updates(&self) {
-        self.shutdown.cancel();
+        self.begin_drain();
+        self.drain_workers().await;
+        self.close_private().await;
+    }
+
+    /// Stop the operator socket last, after collecting drain diagnostics.
+    pub(crate) async fn close_private(&self) {
+        self.private_shutdown.cancel();
+        self.private_tasks.close();
+        self.private_tasks.wait().await;
+    }
+
+    /// Wait for all work that can change application state.
+    pub(crate) async fn drain_workers(&self) {
         let tasks = {
             let tasks = self.submissions.lock().expect("submission tracker lock");
             tasks.close();
@@ -335,7 +396,7 @@ impl AnkhWebState {
             .await
             .is_err()
         {
-            tracing::warn!("shutdown left unresolved worker attempts");
+            tracing::warn!(status = ?self.drain_status(), "shutdown left unresolved worker attempts");
         }
     }
 

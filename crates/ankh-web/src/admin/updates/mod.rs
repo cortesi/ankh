@@ -254,8 +254,12 @@ async fn authorize(
         response
     };
     if submission {
+        let activity = state.lifecycle.background().ok_or_else(disabled)?;
         state
-            .track(run)
+            .track(async move {
+                let _activity = activity;
+                run.await
+            })
             .ok_or_else(disabled)?
             .await
             .map_err(|_| AdminError::internal("submission interrupted"))

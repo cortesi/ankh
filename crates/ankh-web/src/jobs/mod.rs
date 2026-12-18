@@ -12,7 +12,7 @@ use tokio::time::{Instant, timeout};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
-use crate::{AnkhWebState, ApiResult, MailState};
+use crate::{AnkhWebState, ApiResult, MailState, lifecycle::Lifecycle};
 
 /// Product work uses immutable outbox identities and its own target locks.
 #[async_trait]
@@ -84,17 +84,36 @@ async fn submit(mail: &MailState, claim: &Mail, deadline: Duration) -> Outcome {
 
 /// Run one account notification without holding a connection during I/O.
 pub(super) async fn account(state: &AnkhWebState) -> Result<bool> {
-    let Some(claim) = jobs::claim_mail(state.db_pool().get().await?.client_mut()).await? else {
+    let mut db = state.db_pool().get().await?;
+    let Some(_poll) = state.lifecycle.claim() else {
         return Ok(false);
     };
+    let Some(claim) = jobs::claim_mail(db.client_mut()).await? else {
+        return Ok(false);
+    };
+    drop(db);
+    let _lease = state.lifecycle.lease();
     let outcome = submit(state.mail(), &claim, Duration::from_secs(20)).await;
     jobs::finish(state.db_pool().get().await?.client(), &claim.lease, outcome).await
 }
 
 /// Run one product job with the handler's expiry policy.
 pub async fn product(pool: &AnkhDbPool, handler: &dyn Handler) -> Result<bool> {
-    let claim = {
-        let mut db = pool.get().await?;
+    product_attempt(pool, handler, &Lifecycle::default()).await
+}
+
+/// Recheck local admission after waiting for a connection, before taking
+/// the database pause lock. Keep the attempt registered across network I/O.
+async fn product_attempt(
+    pool: &AnkhDbPool,
+    handler: &dyn Handler,
+    lifecycle: &Lifecycle,
+) -> Result<bool> {
+    let mut db = pool.get().await?;
+    let Some(_poll) = lifecycle.claim() else {
+        return Ok(false);
+    };
+    let (claim, _lease) = {
         let tx = db.client_mut().transaction().await?;
         let Some(claim) = jobs::claim(&tx, handler.kind(), handler.replay_expired()).await? else {
             tx.commit().await?;
@@ -102,11 +121,13 @@ pub async fn product(pool: &AnkhDbPool, handler: &dyn Handler) -> Result<bool> {
         };
         let eligible = handler.eligible(&tx, claim.target).await?;
         tx.commit().await?;
+        let lease = lifecycle.lease();
         if !eligible {
             return jobs::finish(db.client(), &claim, Outcome::Cancelled).await;
         }
-        claim
+        (claim, lease)
     };
+    drop(db);
     let outcome = timeout(Duration::from_secs(90), handler.handle(claim.target))
         .await
         .unwrap_or(if handler.replay_expired() {
@@ -121,6 +142,7 @@ pub async fn product(pool: &AnkhDbPool, handler: &dyn Handler) -> Result<bool> {
 async fn maintain(state: &AnkhWebState) {
     state.monitor_jobs().await;
     if let Ok(mut db) = state.db_pool().get().await
+        && let Some(_maintenance) = state.lifecycle.background()
         && jobs::expire(db.client_mut()).await.is_err()
     {
         tracing::warn!("could not remove expired credentials");
@@ -129,6 +151,7 @@ async fn maintain(state: &AnkhWebState) {
 
 /// Use one serial loop per handler. A slow edge update cannot starve recovery.
 pub(super) async fn run(state: AnkhWebState, handler: Option<Arc<dyn Handler>>) {
+    let _worker = state.lifecycle.worker();
     let mut next_check = Instant::now();
     while !state.shutdown.is_cancelled() {
         if handler.is_none() && Instant::now() >= next_check {
@@ -137,7 +160,9 @@ pub(super) async fn run(state: AnkhWebState, handler: Option<Arc<dyn Handler>>) 
         }
         let result = match &handler {
             None => account(&state).await,
-            Some(handler) => product(state.db_pool(), handler.as_ref()).await,
+            Some(handler) => {
+                product_attempt(state.db_pool(), handler.as_ref(), &state.lifecycle).await
+            }
         };
         match result {
             Ok(true) => continue,

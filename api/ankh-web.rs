@@ -15,6 +15,7 @@ use std::{
     num::NonZeroU32,
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use ankh_core::{Accounts, Namespace, ProductAdapter};
@@ -25,9 +26,12 @@ use ankh_db::{
 };
 use ankh_mail::{Email, MailBranding, MailCatalog, Mailer, TopicEmail, TopicOutcome};
 use ankh_types::{DeviceSessionId, InactiveState, NamespaceId, SignupQuestion, SysadminId, UserId};
-use axum::{Extension, HeaderMap, Next, Request, Response, Router};
+use axum::{Extension, HeaderMap, Next, Request, Response, Router, State};
 use axum_core::{extract::FromRequestParts, response::into_response::IntoResponse};
 use chrono::{DateTime, Utc};
+use serde_core::ser::Serialize;
+use serde_json::Value;
+use tokio::net::TcpListener;
 use tokio_postgres::transaction::Transaction;
 use uuid::Uuid;
 
@@ -276,9 +280,17 @@ impl AnkhWebState {
     #[must_use]
     pub fn accounts(&self) -> Accounts;
 
+    /// Run a fresh startup check and monitor the runtime every ten seconds.
+    /// Call once before starting workers and routing traffic. A quiesced
+    /// instance can activate without admitting requests.
+    pub async fn activate(&self, migration: Migration<'static>, development: bool) -> bool;
+
     /// Return the installed admin audit sink.
     #[must_use]
     pub fn admin_audit(&self) -> Arc<dyn AdminAudit>;
+
+    /// Close local admission synchronously before draining HTTP and workers.
+    pub fn begin_drain(&self);
 
     /// Return the runtime web configuration.
     #[must_use]
@@ -287,6 +299,10 @@ impl AnkhWebState {
     /// Return the Ankh identity database pool.
     #[must_use]
     pub fn db_pool(&self) -> &AnkhDbPool;
+
+    /// Inspect local unfinished work independently of the product queue.
+    #[must_use]
+    pub fn drain_status(&self) -> DrainStatus;
 
     /// Stop accepting submissions and let committed attempts finish before
     /// shutdown.
@@ -299,6 +315,10 @@ impl AnkhWebState {
     /// Return the installed product hooks.
     #[must_use]
     pub fn hooks(&self) -> Arc<dyn ProductHooks>;
+
+    /// Serve readiness from local state even if the pool is exhausted.
+    #[must_use]
+    pub fn is_ready(&self) -> bool;
 
     /// Return the shared mail state.
     #[must_use]
@@ -320,6 +340,15 @@ impl AnkhWebState {
 
     /// Process one pending notification synchronously for a test or local run.
     pub async fn run_mail_once(&self) -> ankh_db::Result<bool>;
+
+    /// Bind the task-local operator socket before activating this server.
+    /// Only include non-secret diagnostics in the product callback.
+    pub fn serve_private_checks(
+        &self,
+        migration: Migration<'static>,
+        descriptor: Value,
+        product: impl 'static + Fn() -> Value + Send + Sync,
+    ) -> std::io::Result<()>;
 
     /// Start bounded polling after migration and configuration checks.
     pub fn start_workers(&self);
@@ -534,6 +563,41 @@ pub struct DeviceSessionsRevoked {
     pub user_id: UserId,
     /// Revoked device session IDs.
     pub session_ids: Vec<DeviceSessionId>,
+}
+
+/// Snapshot for the operator and the product's acknowledgement loop.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub struct DrainStatus {
+    /// Irreversible local shutdown.
+    pub draining: bool,
+    /// Product-wide suspension, independent of shutdown.
+    pub quiesced: bool,
+    /// HTTP handlers still running.
+    pub requests: usize,
+    /// Polls that can commit a claim or have work in flight.
+    pub claims: usize,
+    /// Committed job attempts still in this process.
+    pub leases: usize,
+    /// Maintenance and detached admin submissions.
+    pub background: usize,
+    /// Number of active scheduler loops.
+    pub workers: usize,
+    /// Last compatibility failure, without credentials or query text.
+    pub diagnostic: Option<&'static str>,
+}
+
+impl DrainStatus {
+    /// An idle scheduler may keep polling while the product is paused.
+    #[must_use]
+    pub fn idle(&self) -> bool;
 }
 
 /// Record-only audit sink used by Ankh web harness tests.
@@ -843,18 +907,32 @@ pub async fn emit_admin_audit(state: &AnkhWebState, event: AdminAuditEvent);
 /// Ankh router exposes only the browser authorization flow for devices.
 pub fn legacy_device_login_router() -> Router;
 
-/// Check the runtime grants, component versions, pause and designated operator.
-/// Return only status, even when credentials or connection settings are
-/// malformed.
-pub async fn private_check(migration: Migration<'_>) -> bool;
+/// Ask this task for a fresh release check. Require `ok == true` and match
+/// the descriptor and product fields to the release record. Use `live`,
+/// `paused`, or `staged`. The `status` mode reports only local activity.
+pub async fn private_report(mode: &str) -> Option<Value>;
 
 /// Return the current Ankh request ID. A direct call outside HTTP starts a new
 /// operation.
 #[must_use]
 pub fn request_id() -> Uuid;
 
+/// Serve an activated product. Poll the product drain future only once
+/// shutdown begins. It must return true after releasing product leases.
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    state: AnkhWebState,
+    deadline: Duration,
+    product_drain: impl Future<Output = bool>,
+) -> std::io::Result<()>;
+
 /// Log route patterns only. A fallback request may contain a bearer token.
 pub async fn trace_request(request: Request, next: Next) -> Response;
+
+/// Mount around the complete product router. Diagnostics stay reachable
+/// during shutdown and never count as outstanding application work.
+pub async fn track_request(__arg0: State<AnkhWebState>, request: Request, next: Next) -> Response;
 
 pub mod jobs {
     //! Bounded worker loops. Topic sends always require a reviewed operator
