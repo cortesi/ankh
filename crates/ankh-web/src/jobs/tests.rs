@@ -14,6 +14,7 @@ use axum::{
     http::Request,
 };
 use serde_json::Value;
+use tokio::{task::yield_now, time};
 use tower::ServiceExt;
 
 use super::*;
@@ -652,4 +653,81 @@ async fn signup_request_limits_precede_queue_and_dispatch_budget() {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn lifecycle_limits_stale_health_during_pool_saturation() -> Result<()> {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let server = state(fresh.pool(), Fake::default());
+        assert!(!server.is_ready());
+        assert!(
+            server
+                .activate(ankh_db::Migration::standalone(&[]), true)
+                .await
+        );
+        assert!(server.is_ready());
+        // The fixture pool has one connection. Prevent any successful refresh.
+        let held = fresh.get().await?;
+        time::pause();
+        yield_now().await;
+        for _ in 0..40 {
+            time::advance(Duration::from_secs(1)).await;
+            yield_now().await;
+        }
+        assert!(server.is_ready());
+        assert_eq!(
+            server.drain_status().diagnostic,
+            Some("database unavailable")
+        );
+        time::advance(Duration::from_secs(21)).await;
+        assert!(!server.is_ready());
+        time::resume();
+        drop(held);
+        server.drain_updates().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lifecycle_drain_stops_waiting_claim_but_leaves_sibling_running() -> Result<()> {
+    with_fresh_db(seed_identities, |fresh| async move {
+        let provider = Fake::default();
+        provider
+            .outcomes
+            .lock()
+            .unwrap()
+            .push_back(TopicOutcome::Accepted("receipt".into()));
+        let first = state(fresh.pool(), provider.clone());
+        let second = state(fresh.pool(), provider.clone());
+        for server in [&first, &second] {
+            assert!(
+                server
+                    .activate(ankh_db::Migration::standalone(&[]), true)
+                    .await
+            );
+        }
+        let mut held = fresh.get().await?;
+        let user = held.get_user_by_email(ALICE.email).await?.id.0;
+        reset(&mut held, user).await?;
+        let waiting = first.run_mail_once();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("poll did not wait for a connection"),
+            () = yield_now() => {}
+        }
+        first.begin_drain();
+        drop(held);
+        assert!(!waiting.await?);
+        assert!(first.drain_status().idle());
+        assert!(!first.is_ready());
+        assert!(second.is_ready());
+        assert!(second.run_mail_once().await?);
+        assert_eq!(provider.sent.lock().unwrap().len(), 1);
+        first.drain_updates().await;
+        second.drain_updates().await;
+        Ok(())
+    })
+    .await
 }

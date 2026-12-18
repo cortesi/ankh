@@ -1128,6 +1128,28 @@ impl From<password_hash::error::Error> for crate::Error {}
 
 impl From<tokio_postgres::Error> for crate::Error {}
 
+/// A reviewed transactional addition. Grants are part of the migration
+/// checksum.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    swc_common::sync::single::Send,
+    swc_common::sync::single::Sync,
+)]
+pub struct Expansion {
+    /// Additive DDL only.
+    pub sql: &'static str,
+    /// Narrow grants with @runtime as the role placeholder.
+    pub grants: &'static str,
+    /// Structure predicate after the change.
+    pub verify: &'static str,
+    /// Predicate on the runtime role ($1) after the change.
+    pub verify_runtime: &'static str,
+}
+
 /// A change to methods that can supply fresh proof.
 #[derive(Clone, Copy, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub enum MethodChange<'a> {
@@ -1140,16 +1162,64 @@ pub enum MethodChange<'a> {
 }
 
 /// The exact module set expected by this binary.
-#[derive(swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+#[derive(Clone, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
 pub struct Migration<'a> {/* private fields */}
 
 impl<'a> Migration<'a> {
+    /// Also recognize this exact next change at runtime only.
+    #[must_use]
+    pub fn accept_expansion(self, change: Expansion) -> Self;
+
+    /// Recognize a frozen offline successor without allowing this binary to
+    /// apply it.
+    #[must_use]
+    pub fn accept_offline_upgrade(self, sql: &'static str) -> Self;
+
+    /// Recognize generation controls without authorizing their installation.
+    #[must_use]
+    pub fn accept_quiescence(self) -> Self;
+
     /// Check the connected role against the same policy used after grants.
     pub async fn check_runtime(&self, client: &Client) -> crate::Result<()>;
+
+    /// Build a release contract without connecting to a database.
+    pub fn descriptor(
+        &self,
+        revision: &str,
+        ankh_revision: &str,
+        protocols: Value,
+        lifecycle: Value,
+    ) -> crate::Result<Value>;
+
+    /// Append a reviewed online product change to the target.
+    #[must_use]
+    pub fn expand(self, change: Expansion) -> Self;
+
+    /// Whether this migration includes report storage.
+    #[must_use]
+    pub fn has_reports(&self) -> bool;
+
+    /// Exact Ankh migration target, independent of runtime compatibility.
+    #[must_use]
+    pub fn identity_version(&self) -> i32;
 
     /// Require the exact modules, versions and checksums without installing
     /// missing components. A database error is distinct from a stale schema.
     pub async fn is_current(&self, client: &Client) -> crate::Result<bool>;
+
+    /// Read all installed rows, including unknown components, for operator
+    /// inspection.
+    pub async fn ledger(&self, client: &Client) -> crate::Result<Value>;
+
+    /// Append an offline-only migration after the current target.
+    /// For a removal, first retire readers of the object and its grants.
+    #[must_use]
+    pub fn offline_upgrade(self, sql: &'static str) -> Self;
+
+    /// Require the approved predecessor under lock. An already committed
+    /// target is verified under the same lock without replaying its SQL.
+    #[must_use]
+    pub fn online(self, predecessor: &str) -> Self;
 
     /// Include the product component.
     #[must_use]
@@ -1175,9 +1245,27 @@ impl<'a> Migration<'a> {
     #[must_use]
     pub fn runtime(self, role: &'a str, pause: bool) -> Self;
 
+    /// Check the schema without role checks in an embedded caller's
+    /// transaction.
+    pub async fn schema_ready(&self, client: &Client) -> crate::Result<bool>;
+
     /// Select only identity and the initial catalog.
     #[must_use]
     pub fn standalone(topics: &'a [TopicSeed]) -> Self;
+
+    /// Require a compatible schema and effective permissions in one snapshot.
+    pub async fn verify_runtime(&self, client: &mut Client) -> crate::Result<()>;
+
+    /// Check the connected role and schema inside a caller's repeatable-read
+    /// snapshot.
+    pub async fn verify_runtime_in(&self, client: &Client) -> crate::Result<()>;
+
+    /// Embedded development deployments can run with an owner connection.
+    pub async fn verify_schema(&self, client: &mut Client) -> crate::Result<()>;
+
+    /// Include generation controls as an Ankh migration.
+    #[must_use]
+    pub fn with_quiescence(self) -> Self;
 }
 
 /// Namespace status change returned after updating edge-visible namespace
@@ -2599,6 +2687,83 @@ pub mod password {
 
     /// Validate a new password as Unicode code points, without rewriting it.
     pub fn validate_password(password: &str) -> Result<(), &'static str>;
+}
+
+pub mod quiescence {
+    //! Durable product quiescence. Each product has its own database.
+    //!
+    //! Enroll every writer before using the operator commands. Do not remove
+    //! missing writers on a timeout. Independently fence the process and reconcile
+    //! its leases and external effects before an operator retires it.
+
+    /// Durable state read before a process starts work.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Eq,
+        PartialEq,
+        swc_common::sync::single::Send,
+        swc_common::sync::single::Sync,
+    )]
+    pub struct Control {
+        /// Changes on both pause and resume.
+        pub generation: i64,
+        /// Block all new work while true.
+        pub paused: bool,
+        /// Operator request identifier retained for retries after a lost response.
+        pub operation: Option<Uuid>,
+    }
+
+    /// One snapshot for the operator. A paused product still needs independent
+    /// checks for unresolved deliveries, leases and product resources.
+    #[derive(Debug, swc_common::sync::single::Send, swc_common::sync::single::Sync)]
+    pub struct Status {
+        /// Requested product state.
+        pub control: Control,
+        /// All registered processes, including disconnected ones.
+        pub writers: Vec<Uuid>,
+        /// Processes that have yet to acknowledge the active pause.
+        pub missing: Vec<Uuid>,
+    }
+
+    /// Record a drained writer. Keep admission closed until a later resume.
+    pub async fn acknowledge(
+        client: &mut Client,
+        writer: Uuid,
+        generation: i64,
+    ) -> crate::Result<()>;
+
+    /// Read the current request for an enrolled writer.
+    pub async fn observe(client: &Client, writer: Uuid) -> crate::Result<Control>;
+
+    /// Request a pause as the database operator. Reuse the operation ID and
+    /// original expected generation when retrying the same request.
+    pub async fn pause(
+        client: &mut Client,
+        expected: i64,
+        operation: Uuid,
+    ) -> crate::Result<Control>;
+
+    /// Register one fresh process identity before allowing any traffic or claims.
+    pub async fn register(client: &mut Client, writer: Uuid) -> crate::Result<Control>;
+
+    /// Restore only this operation's worker pause after fresh external checks.
+    /// Supply the exact process IDs that passed those checks. An acknowledged
+    /// replacement still needs verification before it can serve traffic.
+    pub async fn resume(
+        client: &mut Client,
+        expected: i64,
+        operation: Uuid,
+        verified: &[Uuid],
+    ) -> crate::Result<Control>;
+
+    /// Remove a permanently drained writer. A lost connection alone is
+    /// insufficient.
+    pub async fn retire(client: &mut Client, writer: Uuid) -> crate::Result<()>;
+
+    /// Read control and membership in the same statement.
+    pub async fn status(client: &Client) -> crate::Result<Status>;
 }
 
 pub mod test_support {

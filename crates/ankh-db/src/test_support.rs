@@ -535,7 +535,13 @@ async fn verify_ledger(client: &Client) -> Result<()> {
             AND (SELECT paused FROM worker_control WHERE id=1)
             AND (to_regclass('privacy_access') IS NOT NULL OR to_regclass('namespace_policy') IS NOT NULL)
             AND array_agg(component || ':' || version ORDER BY component,version) =
-                ARRAY['ankh:4','ankh:5','ankh:6','pinpoint:1','pinpoint:2'] ||
+                ARRAY['ankh:4','ankh:5','ankh:6'] ||
+                CASE
+                    WHEN to_regclass('ankh_quiescence') IS NOT NULL AND to_regclass('ankh_writers') IS NOT NULL THEN ARRAY['ankh:7']
+                    WHEN to_regclass('ankh_quiescence') IS NULL AND to_regclass('ankh_writers') IS NULL THEN ARRAY[]::text[]
+                    ELSE ARRAY['incomplete controls']
+                END ||
+                ARRAY['pinpoint:1','pinpoint:2'] ||
                 CASE
                     WHEN to_regclass('privacy_access') IS NOT NULL THEN ARRAY['verber:3','verber:4']
                     WHEN to_regclass('usage_channels') IS NOT NULL THEN ARRAY['restless:26','restless:27','restless:28']

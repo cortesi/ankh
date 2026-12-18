@@ -17,12 +17,17 @@ pub use builder::{Ankh, AnkhBuilder, BuildError, Organizations, request_id};
 pub mod dev_auth;
 mod errors;
 mod hooks;
+mod lifecycle;
+pub use lifecycle::{DrainStatus, track_request};
 pub mod jobs;
 mod legacy;
 pub use legacy::legacy_device_login_router;
 mod mail;
 mod private_check;
+pub mod quiescence;
+mod serve;
 mod services;
+pub use serve::serve;
 mod state;
 mod updates;
 pub use updates::{UpdatesConfig, trace_request};
@@ -43,7 +48,7 @@ pub use hooks::{
     NamespaceStatusChanged, NoopProductHooks, OrgMemberRemoved, ProductHooks,
 };
 pub use mail::{MailState, MailTransport};
-pub use private_check::private_check;
+pub use private_check::private_report;
 pub use state::{AnkhWebConfig, AnkhWebState, CookieConfig, DeviceAuthConfig, RateLimitConfig};
 
 #[cfg(test)]

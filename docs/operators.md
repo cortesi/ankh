@@ -3,6 +3,91 @@
 Use `rcli` for Restless and `vadmin` for Verber. The examples use a local
 Verber server. Give each operator a separate account and profile.
 
+## Inspect a running process
+
+A new task checks the runtime role, schema and configured operator before
+opening traffic. The process refreshes database compatibility every ten
+seconds using its own pool. A confirmed mismatch withdraws readiness at
+once. An unavailable database leaves an existing task at most sixty seconds
+from its last successful check. A later operator account change blocks
+release approval without withdrawing the whole service.
+
+Use the task's private checker with the configured operator identity. Check
+the image digest independently. The local status report alone cannot
+authorize a replacement.
+
+| Command | Check |
+| --- | --- |
+| `/app/private-check live` | Fresh schema and operator checks, running workers and readiness. |
+| `/app/private-check paused` | Fresh checks with the product worker pause set. |
+| `/app/private-check staged` | Fresh checks before admission with no workers or in-flight activity. |
+| `/app/private-check status` | Process activity and drain state only. |
+
+A normal task retirement closes local admission and drains HTTP, worker
+jobs and product resources together. It never changes the product pause.
+Report unfinished external actions as uncertain and reconcile them before retrying.
+
+## Verify a schema transition
+
+Use the release's database administrator commands. Restless uses
+`restless-dbadmin` and Verber uses the `db` command group.
+
+1. Match `descriptor` to the approved binary, product and source revisions.
+   Compare `ledger` with the approved starting rows and fingerprint.
+2. For an expansion, verify that every active and rollback build accepts the
+   target. Test under writes on a populated disposable database. Confirm that
+   both versions retain their permissions and workers remain active.
+3. Use the migration role and `migrate --online-from FINGERPRINT` only for
+   reviewed additions. Keep workers running. The transaction limits lock waits
+   to two seconds and individual statements to 30 seconds.
+4. If the commit response is lost, reconnect and run the same approved command
+   with the original fingerprint. Under the migration lock it rechecks both
+   schema and permissions. It verifies an already committed target without
+   replaying SQL. Only an intact predecessor permits a retry. Stop on any
+   other state or verification failure.
+5. Compare the final `ledger` to the target and verify runtime readiness on
+   fresh connections. The compatibility build's strict `version` check still
+   rejects changes beyond its own migration target.
+6. Keep removal offline. Block it while any active tasks, workers, queued
+   jobs, supported clients or rollback binary need the old representation.
+   Verify the replacement rollback image, stop writers and follow the
+   product's offline procedure.
+
+## Rehearse product maintenance
+
+Use only a disposable database. Set `DATABASE_URL` to its local operator
+connection with an explicit non-default port. The example uses the database
+role to authorize changes. The runtime role cannot change the product gate.
+
+1. Verify Ankh 7 and check each running task's release descriptor. Require
+   `control_acknowledgements` on every task. Match the registered writer IDs
+   to the startup logs. An empty writer list alone cannot prove a safe stop.
+2. Read the current generation and choose a new operation UUID. Save both
+   before requesting a pause.
+
+   ```sh
+   cargo run -p ankh-db --example ankh-quiescence -- status
+   cargo run -p ankh-db --example ankh-quiescence -- pause "$generation" "$operation"
+   ```
+
+3. Check `status` until the same operation reports `paused` and no missing
+   writers. Confirm that no conflicting leases or unresolved deliveries
+   remain. A disconnected writer has no automatic expiry. Fence the process
+   and reconcile its work before removing a stale registration.
+4. Run fresh private checks on all replacement tasks. Verify product
+   prerequisites, worker state and provider restrictions. Use the generation
+   returned by the pause and the same operation UUID to resume. Supply every
+   verified replacement writer ID. The example assumes two writers.
+
+   ```sh
+   cargo run -p ankh-db --example ankh-quiescence -- resume "$paused_generation" "$operation" "$first_writer" "$second_writer"
+   ```
+
+5. Verify that the prior worker setting returned. Check traffic, job claims
+   and product resources independently. After a lost response, read `status`
+   and retry the same command with its original arguments. Stop if the
+   generation or operation conflicts.
+
 ## Sign in and revoke access
 
 ```sh

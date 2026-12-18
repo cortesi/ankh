@@ -248,25 +248,24 @@ impl AnkhBuilder {
         #[cfg(not(feature = "reports"))]
         let reports = false;
         {
-            let db = state.db_pool().get().await?;
-            if db.version().await? != Some(ankh_db::ANKH_SCHEMA_VERSION) {
-                return Err(BuildError::Setting("identity schema"));
-            }
-            #[cfg(feature = "reports")]
-            if reports
-                && ankh_db::component_version(db.client(), "pinpoint").await?
-                    != Some(REPORT_SCHEMA_VERSION)
-            {
-                return Err(BuildError::Setting("report schema"));
-            }
+            let mut db = state.db_pool().get().await?;
             if let Some(migration) = self.migration {
-                if !migration.is_current(db.client()).await? {
-                    return Err(BuildError::Setting("product schema"));
+                if reports && !migration.has_reports() {
+                    return Err(BuildError::Setting("report schema"));
                 }
-                if !self.development {
-                    migration.check_runtime(db.client()).await?;
+                if self.development {
+                    migration.verify_schema(db.client_mut()).await?;
+                } else {
+                    migration.verify_runtime(db.client_mut()).await?;
                 }
             } else {
+                #[cfg(feature = "reports")]
+                if reports
+                    && ankh_db::component_version(db.client(), "pinpoint").await?
+                        != Some(REPORT_SCHEMA_VERSION)
+                {
+                    return Err(BuildError::Setting("report schema"));
+                }
                 ankh_db::check_identity(db.client()).await?;
                 if !self.development {
                     ankh_db::check_runtime(db.client()).await?;

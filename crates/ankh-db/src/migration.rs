@@ -1,10 +1,15 @@
 //! Transactional upgrades for Ankh and its products.
 
-use tokio_postgres::{Client, GenericClient, Transaction};
+use serde_json::{Value, json};
+use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
 #[cfg(feature = "reports")]
 use crate::reports;
-use crate::{Error, Result, schema_sql};
+use crate::{
+    Error, Result,
+    ledger::{Entry, Ledger, digest},
+    schema_sql,
+};
 
 /// A reviewed topic in the product migration. The running service reads the
 /// catalog.
@@ -41,7 +46,59 @@ pub struct ProductSchema {
     pub verify_runtime: &'static str,
 }
 
+/// A reviewed transactional addition. Grants are part of the migration
+/// checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expansion {
+    /// Additive DDL only.
+    pub sql: &'static str,
+    /// Narrow grants with @runtime as the role placeholder.
+    pub grants: &'static str,
+    /// Structure predicate after the change.
+    pub verify: &'static str,
+    /// Predicate on the runtime role ($1) after the change.
+    pub verify_runtime: &'static str,
+}
+
+/// Shared generation-control tables and the grants for the runtime role.
+const QUIESCENCE: Expansion = Expansion {
+    sql: include_str!("../sql/quiescence.sql"),
+    grants: include_str!("../sql/quiescence_grants.sql"),
+    verify: include_str!("../sql/quiescence_verify.sql"),
+    verify_runtime: include_str!("../sql/quiescence_runtime.sql"),
+};
+
+/// Whether an optional component participates in verification or installation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Support {
+    /// Neither installed nor recognized.
+    Absent,
+    /// A recognized exact future history.
+    Accept,
+    /// Required after migration.
+    Target,
+}
+
+/// The online path binds one predecessor and never converts a database.
+#[derive(Clone)]
+enum Mode {
+    /// Apply the full migration, including conversion.
+    Offline,
+    /// Require this predecessor fingerprint.
+    Online(String),
+}
+
+/// Keep the authorization for each appended step in execution order.
+#[derive(Clone, Copy)]
+enum Change {
+    /// A reviewed online addition.
+    Expand(Expansion),
+    /// A standalone offline operation such as a removal.
+    Offline(&'static str),
+}
+
 /// The exact module set expected by this binary.
+#[derive(Clone)]
 pub struct Migration<'a> {
     /// Initial and retired mail topics.
     topics: &'a [TopicSeed],
@@ -55,6 +112,14 @@ pub struct Migration<'a> {
     pause: bool,
     /// Include the optional report module.
     reports: bool,
+    /// Deployment mode, offline by default.
+    mode: Mode,
+    /// Shared generation-control policy.
+    quiescence: Support,
+    /// Reviewed additions after the frozen product history.
+    appended: Vec<Change>,
+    /// Next product expansion recognized only at runtime.
+    accepted: Option<Change>,
 }
 
 /// Immutable statements in the order that the runner applies them.
@@ -86,9 +151,29 @@ struct Step {
     checksum: String,
     /// Only post-conversion steps can run against an existing ledger.
     upgrade: Option<&'static str>,
+    /// Only explicitly reviewed steps may run online.
+    expansion: Option<Expansion>,
 }
 
 impl Step {
+    /// Bind narrow grants to the immutable SQL.
+    fn expand(component: &'static str, version: i32, change: Expansion) -> Self {
+        Self {
+            upgrade: Some(change.sql),
+            expansion: Some(change),
+            ..Self::new(component, version, &[change.sql, change.grants])
+        }
+    }
+
+    /// Project an executable step onto its persistent identity.
+    fn entry(&self) -> Entry {
+        Entry {
+            component: self.component.into(),
+            version: self.version,
+            checksum: self.checksum.clone(),
+        }
+    }
+
     /// Build an immutable ledger entry for an appended migration.
     fn upgrade(component: &'static str, version: i32, sql: &'static str) -> Self {
         Self {
@@ -104,6 +189,7 @@ impl Step {
             component,
             version,
             upgrade: None,
+            expansion: None,
             checksum: crate::hash_secret(&statements.join("\0")),
         }
     }
@@ -120,7 +206,79 @@ impl<'a> Migration<'a> {
             role: None,
             pause: false,
             reports: false,
+            mode: Mode::Offline,
+            quiescence: Support::Absent,
+            appended: Vec::new(),
+            accepted: None,
         }
+    }
+
+    /// Include generation controls as an Ankh migration.
+    #[must_use]
+    pub fn with_quiescence(mut self) -> Self {
+        self.quiescence = Support::Target;
+        self
+    }
+
+    /// Recognize generation controls without authorizing their installation.
+    #[must_use]
+    pub fn accept_quiescence(mut self) -> Self {
+        self.quiescence = Support::Accept;
+        self
+    }
+
+    /// Append a reviewed online product change to the target.
+    #[must_use]
+    pub fn expand(mut self, change: Expansion) -> Self {
+        self.appended.push(Change::Expand(change));
+        self
+    }
+
+    /// Also recognize this exact next change at runtime only.
+    #[must_use]
+    pub fn accept_expansion(mut self, change: Expansion) -> Self {
+        self.accepted = Some(Change::Expand(change));
+        self
+    }
+
+    /// Append an offline-only migration after the current target.
+    /// For a removal, first retire readers of the object and its grants.
+    #[must_use]
+    pub fn offline_upgrade(mut self, sql: &'static str) -> Self {
+        self.appended.push(Change::Offline(sql));
+        self
+    }
+
+    /// Recognize a frozen offline successor without allowing this binary to
+    /// apply it.
+    #[must_use]
+    pub fn accept_offline_upgrade(mut self, sql: &'static str) -> Self {
+        self.accepted = Some(Change::Offline(sql));
+        self
+    }
+
+    /// Require the approved predecessor under lock. An already committed
+    /// target is verified under the same lock without replaying its SQL.
+    #[must_use]
+    pub fn online(mut self, predecessor: &str) -> Self {
+        self.mode = Mode::Online(predecessor.into());
+        self
+    }
+
+    /// Exact Ankh migration target, independent of runtime compatibility.
+    #[must_use]
+    pub fn identity_version(&self) -> i32 {
+        if self.quiescence == Support::Target {
+            7
+        } else {
+            crate::ANKH_SCHEMA_VERSION
+        }
+    }
+
+    /// Whether this migration includes report storage.
+    #[must_use]
+    pub fn has_reports(&self) -> bool {
+        self.reports
     }
 
     /// Include the product component.
@@ -168,9 +326,29 @@ impl<'a> Migration<'a> {
                 tx.batch_execute(&p.grants.replace("@runtime", &quote_ident(role)))
                     .await?;
             }
+            for change in self.changes() {
+                apply_grants(tx, role, change).await?;
+            }
             self.verify_role(tx.client(), role).await?;
         }
         Ok(())
+    }
+
+    /// Acquire the transaction lock before reading either side of a transition.
+    async fn begin<'c>(&self, client: &'c mut Client) -> Result<Transaction<'c>> {
+        let tx = client.transaction().await?;
+        if matches!(self.mode, Mode::Online(_)) {
+            tx.batch_execute("SET LOCAL lock_timeout='2s'; SET LOCAL statement_timeout='30s'")
+                .await?;
+        }
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext('ankh schema')::bigint)",
+            &[],
+        )
+        .await?;
+        tx.batch_execute("SET LOCAL search_path=public,pg_temp")
+            .await?;
+        Ok(tx)
     }
 
     /// Seed product lookup data before taking the migration snapshots.
@@ -179,15 +357,12 @@ impl<'a> Migration<'a> {
         client: &mut Client,
         prepare: impl AsyncFnOnce(&Client) -> Result<()>,
     ) -> Result<()> {
-        let tx = client.transaction().await?;
-        tx.query_one(
-            "SELECT pg_advisory_xact_lock(hashtext('ankh schema')::bigint)",
-            &[],
-        )
-        .await?;
-        tx.batch_execute("SET LOCAL search_path=public,pg_temp")
-            .await?;
+        let tx = self.begin(client).await?;
         let expected = self.steps()?;
+        if let Mode::Online(before) = &self.mode {
+            self.run_online(&tx, &expected, before).await?;
+            return Ok(tx.commit().await?);
+        }
         let installed = exists(&tx, "schema_migrations").await?;
         let pending = if installed {
             let (add_reports, pending) = self.check_ledger(tx.client(), &expected).await?;
@@ -219,6 +394,7 @@ impl<'a> Migration<'a> {
                 .await?;
         }
         self.verify(tx.client()).await?;
+        require_target(tx.client(), &expected).await?;
         self.grant_runtime(&tx).await?;
         tx.commit().await?;
         Ok(())
@@ -257,6 +433,7 @@ impl<'a> Migration<'a> {
         ]
         .into_iter()
         .flatten()
+        .chain(self.changes().map(|c| c.verify_runtime))
         {
             if !client.query_one(policy, &[&role]).await?.get::<_, bool>(0) {
                 return Err(Error::Migration("unsafe runtime privileges".into()));
@@ -267,12 +444,13 @@ impl<'a> Migration<'a> {
 
     /// Check every enabled component before granting runtime access.
     async fn verify(&self, tx: &Client) -> Result<()> {
+        for change in self.changes() {
+            ensure(tx, change.verify, "expansion").await?;
+        }
         verify_structure(tx).await?;
         check_identity(tx).await?;
         if self.reports {
-            ensure(tx,"SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='bug_report_parts'::regclass AND attname='content' AND atttypid='bytea'::regtype AND attnotnull)
-                AND (SELECT count(*)=2 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND convalidated
-                AND conrelid IN ('bug_reports'::regclass,'bug_report_parts'::regclass))","report storage").await?;
+            ensure(tx, REPORT_STRUCTURE, "report storage").await?;
         }
         if let Some(p) = self.product {
             ensure(tx, p.verify, p.name).await?;
@@ -300,6 +478,9 @@ impl<'a> Migration<'a> {
             ),
             Step::upgrade("ankh", 6, include_str!("../sql/providers_v6.sql")),
         ];
+        if self.quiescence == Support::Target {
+            steps.push(Step::expand("ankh", self.identity_version(), QUIESCENCE));
+        }
         #[cfg(feature = "reports")]
         if self.reports {
             steps.push(Step::new("pinpoint", 1, &[reports::LEGACY_SCHEMA]));
@@ -322,10 +503,24 @@ impl<'a> Migration<'a> {
                     .ok_or_else(|| Error::Migration("product version overflow".into()))?;
                 steps.push(Step::upgrade(p.name, version, sql));
             }
-        } else if !self.upgrades.is_empty() {
+            for change in &self.appended {
+                version = next_version(version)?;
+                steps.push(match change {
+                    Change::Expand(expansion) => Step::expand(p.name, version, *expansion),
+                    Change::Offline(sql) => Step::upgrade(p.name, version, sql),
+                });
+            }
+        } else if !self.upgrades.is_empty() || !self.appended.is_empty() || self.accepted.is_some()
+        {
             return Err(Error::Migration(
                 "product upgrades require a product".into(),
             ));
+        }
+        if self
+            .product
+            .is_some_and(|p| matches!(p.name, "ankh" | "pinpoint" | "") || p.baseline <= 0)
+        {
+            return Err(Error::Migration("invalid product baseline".into()));
         }
         Ok(steps)
     }
@@ -464,6 +659,250 @@ impl<'a> Migration<'a> {
     async fn install_reports(&self, _: &Transaction<'_>, _: bool) -> Result<()> {
         Err(Error::Migration("reports unavailable".into()))
     }
+
+    /// Enumerate policies for the selected target.
+    fn changes(&self) -> impl Iterator<Item = Expansion> + '_ {
+        (self.quiescence == Support::Target)
+            .then_some(QUIESCENCE)
+            .into_iter()
+            .chain(self.appended.iter().filter_map(|change| match change {
+                Change::Expand(expansion) => Some(*expansion),
+                Change::Offline(_) => None,
+            }))
+    }
+
+    /// Build the exact runtime contracts without changing migration authority.
+    fn compatible(&self) -> impl Iterator<Item = Self> {
+        let mut future = self.clone();
+        let accept = future.quiescence == Support::Accept || future.accepted.is_some();
+        if future.quiescence == Support::Accept {
+            future.quiescence = Support::Target;
+        }
+        if let Some(change) = future.accepted.take() {
+            future.appended.push(change);
+        }
+        [Some(self.clone()), accept.then_some(future)]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Bind the runtime SQL predicates to their release.
+    fn requirements(&self) -> Vec<String> {
+        let mut predicates = vec![
+            EMAIL_STRUCTURE,
+            include_str!("../sql/verify_identity.sql"),
+            include_str!("../sql/verify_runtime.sql"),
+            include_str!("../sql/verify_email_privileges.sql"),
+        ];
+        if self.reports {
+            predicates.push(REPORT_STRUCTURE);
+        }
+        if let Some(p) = self.product {
+            predicates.extend([p.verify, p.verify_runtime]);
+        }
+        for change in self.changes() {
+            predicates.extend([change.verify, change.verify_runtime]);
+        }
+        predicates.into_iter().map(crate::hash_secret).collect()
+    }
+
+    /// Build a release contract without connecting to a database.
+    pub fn descriptor(
+        &self,
+        revision: &str,
+        ankh_revision: &str,
+        protocols: Value,
+        lifecycle: Value,
+    ) -> Result<Value> {
+        let product = self
+            .product
+            .ok_or_else(|| Error::Migration("release requires a product".into()))?;
+        for rev in [revision, ankh_revision] {
+            if rev.len() != 40
+                || !rev
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(Error::Migration(
+                    "expected full lowercase Git revision".into(),
+                ));
+            }
+        }
+        if !protocols.is_object() || !lifecycle.is_object() {
+            return Err(Error::Migration("invalid release capabilities".into()));
+        }
+        let steps = self.steps()?;
+        let mut accepted = Vec::new();
+        for runtime in self.compatible() {
+            let ledger = target(&runtime.steps()?)?;
+            accepted.push(json!({"fingerprint":ledger.fingerprint,"rows":ledger.rows,"requirements":runtime.requirements()}));
+        }
+        let mut declarations = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let predecessor = steps[..index]
+                .iter()
+                .rev()
+                .find(|p| p.component == step.component)
+                .map(|p| p.version);
+            let operation = if step.expansion.is_some() {
+                "expand"
+            } else {
+                "offline"
+            };
+            declarations.push(json!({
+                "component":step.component, "version":step.version, "checksum":step.checksum,
+                "predecessor":predecessor, "operation":operation
+            }));
+        }
+        let mut descriptor = json!({
+            "format":1,
+            "product":product.name,
+            "revision":revision,
+            "ankh_revision":ankh_revision,
+            "schema":{"target":target(&steps)?.rows,"accepted":accepted,"steps":declarations}
+        });
+        descriptor["protocols"] = protocols;
+        descriptor["lifecycle"] = lifecycle;
+        Ok(descriptor)
+    }
+
+    /// Read all installed rows, including unknown components, for operator
+    /// inspection.
+    pub async fn ledger(&self, client: &Client) -> Result<Value> {
+        Ok(json!(Ledger::read(client).await?))
+    }
+
+    /// Require exact rows before checking the corresponding runtime policy.
+    async fn verify_accepted(&self, client: &Client, role: bool) -> Result<()> {
+        let installed = Ledger::read(client).await?;
+        for runtime in self.compatible() {
+            if target(&runtime.steps()?)? == installed {
+                runtime.verify(client).await?;
+                if role {
+                    runtime.check_runtime(client).await?;
+                }
+                return Ok(());
+            }
+        }
+        Err(Error::Migration(format!(
+            "unrecognized ledger {}",
+            installed.fingerprint
+        )))
+    }
+
+    /// Check the connected role and schema inside a caller's repeatable-read
+    /// snapshot.
+    pub async fn verify_runtime_in(&self, client: &Client) -> Result<()> {
+        self.verify_accepted(client, true).await
+    }
+
+    /// Check the schema without role checks in an embedded caller's
+    /// transaction.
+    pub async fn schema_ready(&self, client: &Client) -> Result<bool> {
+        match self.verify_accepted(client, false).await {
+            Ok(()) => Ok(true),
+            Err(Error::Migration(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Require a compatible schema and effective permissions in one snapshot.
+    pub async fn verify_runtime(&self, client: &mut Client) -> Result<()> {
+        self.snapshot(client, true).await
+    }
+
+    /// Embedded development deployments can run with an owner connection.
+    pub async fn verify_schema(&self, client: &mut Client) -> Result<()> {
+        self.snapshot(client, false).await
+    }
+
+    /// Read the ledger and schema in a single transaction.
+    async fn snapshot(&self, client: &mut Client, role: bool) -> Result<()> {
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        tx.batch_execute("SET LOCAL search_path=public,pg_temp")
+            .await?;
+        self.verify_accepted(tx.client(), role).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Reconstruct only explicitly online suffixes, never conversion or legacy
+    /// upgrades.
+    fn predecessor(&self, before: &str) -> Result<Self> {
+        for n in 0..=self.appended.len() {
+            if self.appended[n..]
+                .iter()
+                .any(|change| matches!(change, Change::Offline(_)))
+            {
+                continue;
+            }
+            let mut prior = self.clone();
+            prior.appended.truncate(n);
+            if n < self.appended.len() && target(&prior.steps()?)?.fingerprint == before {
+                return Ok(prior);
+            }
+            if prior.quiescence == Support::Target {
+                prior.quiescence = Support::Absent;
+                if target(&prior.steps()?)?.fingerprint == before {
+                    return Ok(prior);
+                }
+            }
+        }
+        Err(Error::Migration("unapproved expansion predecessor".into()))
+    }
+
+    /// Allow retries after ambiguous commits. Validate both policies before
+    /// commit.
+    async fn run_online(
+        &self,
+        tx: &Transaction<'_>,
+        expected: &[Step],
+        before: &str,
+    ) -> Result<()> {
+        let Some(role) = self.role.filter(|_| !self.pause && digest(before)) else {
+            return Err(Error::Migration(
+                "online migration requires runtime, predecessor and active workers".into(),
+            ));
+        };
+        let prior = self.predecessor(before)?;
+        let client = tx.client();
+        tx.batch_execute("LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE")
+            .await?;
+        // Workers take the same shared lock. A pause cannot race the expansion.
+        ensure(
+            client,
+            "SELECT NOT paused FROM worker_control WHERE id=1 FOR SHARE",
+            "active workers",
+        )
+        .await?;
+        let installed = Ledger::read(client).await?;
+        if installed == target(&prior.steps()?)? {
+            prior.verify(client).await?;
+            prior.verify_role(client, role).await?;
+            let (reports, pending) = self.check_ledger(client, expected).await?;
+            if reports || pending.is_empty() {
+                return Err(Error::Migration("invalid online component change".into()));
+            }
+            for step in &pending {
+                let change = step
+                    .expansion
+                    .ok_or_else(|| Error::Migration("offline step".into()))?;
+                tx.batch_execute(change.sql).await?;
+                apply_grants(tx, role, change).await?;
+            }
+            record(tx, pending).await?;
+        }
+        require_target(client, expected).await?;
+        prior.verify(client).await?;
+        prior.verify_role(client, role).await?;
+        self.verify(client).await?;
+        self.verify_role(client, role).await
+    }
 }
 
 /// Record only the steps applied in this transaction.
@@ -475,6 +914,33 @@ async fn record<'a>(tx: &Transaction<'_>, steps: impl IntoIterator<Item = &'a St
         )
         .await?;
     }
+    Ok(())
+}
+
+/// Reject histories outside the PostgreSQL integer range.
+fn next_version(current: i32) -> Result<i32> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| Error::Migration("product version overflow".into()))
+}
+
+/// Canonicalize the expected history independently of execution order.
+fn target(steps: &[Step]) -> Result<Ledger> {
+    Ledger::new(steps.iter().map(Step::entry).collect())
+}
+
+/// Detect an incomplete or modified ledger before commit.
+async fn require_target(client: &Client, steps: &[Step]) -> Result<()> {
+    if Ledger::read(client).await? != target(steps)? {
+        return Err(Error::Migration("unexpected final ledger".into()));
+    }
+    Ok(())
+}
+
+/// Apply just the permissions introduced by one expansion.
+async fn apply_grants(tx: &Transaction<'_>, role: &str, change: Expansion) -> Result<()> {
+    tx.batch_execute(&change.grants.replace("@runtime", &quote_ident(role)))
+        .await?;
     Ok(())
 }
 
@@ -633,11 +1099,13 @@ async fn convert_email(tx: &Transaction<'_>, topics: &[TopicSeed]) -> Result<()>
     Ok(())
 }
 
-/// Reject a partial or damaged installation rather than repeating the seed on
-/// retry.
-async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
-    let valid: bool = tx.query_one(
-        "SELECT EXISTS (SELECT FROM email_topics WHERE key='users' AND label='All users' AND retired_at IS NULL)
+/// Structures required by the report module.
+const REPORT_STRUCTURE: &str = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='bug_report_parts'::regclass AND attname='content' AND atttypid='bytea'::regtype AND attnotnull)
+                AND (SELECT count(*)=2 FROM pg_constraint WHERE contype='f' AND confdeltype='c' AND convalidated
+                AND conrelid IN ('bug_reports'::regclass,'bug_report_parts'::regclass))";
+
+/// Constraints and triggers required by email delivery.
+const EMAIL_STRUCTURE: &str = "SELECT EXISTS (SELECT FROM email_topics WHERE key='users' AND label='All users' AND retired_at IS NULL)
             AND to_regclass('email_decisions') IS NULL
             AND to_regclass('email_release_account') IS NOT NULL
             AND to_regclass('email_recipient_account') IS NOT NULL
@@ -646,9 +1114,12 @@ async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
                 OR (conrelid='email_releases'::regclass AND conname='email_releases_topic_fk')
                 OR (conrelid='email_recipients'::regclass AND conname='email_recipient_target')))
             AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='email_attempts'::regclass
-                AND tgname='email_attempt_target' AND tgenabled IN ('O','A'))",
-        &[],
-    ).await?.get(0);
+                AND tgname='email_attempt_target' AND tgenabled IN ('O','A'))";
+
+/// Reject a partial or damaged installation rather than repeating the seed on
+/// retry.
+async fn verify_structure(tx: &impl GenericClient) -> Result<()> {
+    let valid: bool = tx.query_one(EMAIL_STRUCTURE, &[]).await?.get(0);
     if !valid {
         return Err(Error::Migration("incomplete email schema".into()));
     }
@@ -725,13 +1196,14 @@ mod tests {
     //! Standalone installations share the conversion with both products.
 
     use tokio::runtime::Builder;
+    use tokio_postgres::{Client, error::SqlState};
 
     use super::{Migration, ProductSchema, TopicSeed, record};
     #[cfg(feature = "reports")]
     use crate::reports;
     use crate::{
         Result, jobs, schema_sql,
-        test_support::{FreshDbConfig, with_empty_db, with_fresh_db},
+        test_support::{FreshDbConfig, default_postgres_port, with_empty_db, with_fresh_db},
     };
 
     const DEMO: ProductSchema = ProductSchema {
@@ -744,6 +1216,467 @@ mod tests {
         grants: "",
         verify_runtime: "SELECT true",
     };
+
+    const ADD_NOTE: super::Expansion = super::Expansion {
+        sql: "ALTER TABLE items ADD COLUMN note text",
+        grants: "GRANT UPDATE(note) ON items TO @runtime",
+        verify: "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid='items'::regclass AND attname='note' AND NOT attisdropped)",
+        verify_runtime: "SELECT has_column_privilege($1::text,'items','note','UPDATE')",
+    };
+
+    fn base() -> Migration<'static> {
+        Migration::standalone(&[]).product(ProductSchema{
+            grants:"GRANT SELECT ON items TO @runtime",
+            verify_runtime:"SELECT has_table_privilege($1::text,'items','SELECT') AND NOT has_column_privilege($1,'items','id','UPDATE')",
+            ..DEMO
+        })
+    }
+
+    #[test]
+    fn compatibility_descriptor_binds_grants_and_exact_target() -> Result<()> {
+        let revision = "1".repeat(40);
+        let descriptor = |m: Migration<'_>| {
+            m.descriptor(
+                &revision,
+                &revision,
+                serde_json::json!({}),
+                serde_json::json!({}),
+            )
+        };
+        let compatible = descriptor(base().accept_expansion(ADD_NOTE))?;
+        let feature = descriptor(base().expand(ADD_NOTE))?;
+        let revised = descriptor(base().expand(super::Expansion {
+            grants: "",
+            ..ADD_NOTE
+        }))?;
+        assert_eq!(
+            compatible["schema"]["target"],
+            descriptor(base())?["schema"]["target"]
+        );
+        assert_eq!(
+            compatible["schema"]["accepted"][1],
+            feature["schema"]["accepted"][0]
+        );
+        assert_ne!(feature["schema"]["target"], revised["schema"]["target"]);
+        assert_eq!(feature["schema"]["steps"][3]["version"], 26);
+        assert_eq!(feature["schema"]["steps"][5]["predecessor"], 27);
+        assert_eq!(feature["schema"]["steps"][5]["operation"], "expand");
+        assert!(
+            base()
+                .descriptor(
+                    "short",
+                    &revision,
+                    serde_json::json!({}),
+                    serde_json::json!({})
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Connect again without reusing the pool or session state.
+    async fn connect(database: &str) -> Result<Client> {
+        let (client, connection) = tokio_postgres::Config::new()
+            .host("localhost")
+            .port(default_postgres_port())
+            .dbname(database)
+            .connect(tokio_postgres::NoTls)
+            .await?;
+        tokio::spawn(connection);
+        Ok(client)
+    }
+
+    #[tokio::test]
+    async fn interrupted_expansion_backfill_and_offline_cleanup() -> Result<()> {
+        with_runtime(recover).await
+    }
+
+    async fn with_runtime(
+        run: impl AsyncFnOnce(&mut Client, &str, &str) -> Result<()>,
+    ) -> Result<()> {
+        with_empty_db(
+            FreshDbConfig::default(),
+            |_| async { Ok(()) },
+            |fresh| async move {
+                let mut db = fresh.get().await?;
+                let client = db.client_mut();
+                let role = format!("recovery_{}", uuid::Uuid::new_v4().simple());
+                client.batch_execute(&format!("CREATE ROLE {role}")).await?;
+                let result = run(client, &role, fresh.database_name()).await;
+                client
+                    .batch_execute(&format!(
+                        "RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role}"
+                    ))
+                    .await?;
+                result
+            },
+        )
+        .await
+    }
+
+    /// Terminate the server connection on both sides of the commit boundary.
+    /// Neither transaction produces a successful response to the final request.
+    async fn lose_response(
+        database: &str,
+        migration: &Migration<'_>,
+        before: &str,
+        commit: bool,
+    ) -> Result<()> {
+        let mut connection = connect(database).await?;
+        let tx = migration.begin(&mut connection).await?;
+        migration
+            .run_online(&tx, &migration.steps()?, before)
+            .await?;
+        let sql = if commit {
+            "COMMIT; SELECT pg_terminate_backend(pg_backend_pid())"
+        } else {
+            "SELECT pg_terminate_backend(pg_backend_pid())"
+        };
+        let error = tx.batch_execute(sql).await.unwrap_err();
+        assert!(
+            error.is_closed() || error.code() == Some(&SqlState::ADMIN_SHUTDOWN),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    /// Each filled row is its own durable progress marker. Lock the selected
+    /// rows so an older snapshot can never overwrite a concurrent edit.
+    const BATCH: &str = "WITH batch AS (
+        SELECT id FROM items WHERE note IS NULL ORDER BY id LIMIT 8 FOR UPDATE SKIP LOCKED
+    ) UPDATE items SET note=legacy FROM batch WHERE items.id=batch.id AND note IS NULL";
+
+    async fn backfill(database: &str, role: &str) -> Result<()> {
+        let writer = connect(database).await?;
+        writer.batch_execute(&format!("SET ROLE {role}")).await?;
+        let mut mover = connect(database).await?;
+        assert_eq!(mover.execute(BATCH, &[]).await?, 8);
+        let tx = mover.transaction().await?;
+        assert_eq!(tx.execute(BATCH, &[]).await?, 8);
+        tx.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())")
+            .await
+            .unwrap_err();
+        drop(tx);
+        let restart = connect(database).await?;
+        assert_eq!(
+            restart
+                .query_one("SELECT count(note) FROM items", &[])
+                .await?
+                .get::<_, i64>(0),
+            8
+        );
+        let writes = async {
+            for id in 1..=64 {
+                assert_eq!(
+                    writer
+                        .execute(
+                            "UPDATE items SET note='edit-'||id, legacy='edit-'||id WHERE id=$1",
+                            &[&id]
+                        )
+                        .await?,
+                    1
+                );
+            }
+            Ok::<(), crate::Error>(())
+        };
+        let batches = async {
+            while restart.execute(BATCH, &[]).await? > 0 {}
+            Ok::<(), crate::Error>(())
+        };
+        tokio::try_join!(writes, batches)?;
+        assert_eq!(restart.execute(BATCH, &[]).await?, 0);
+        assert!(restart.query_one("SELECT count(*)=128 AND bool_and(note IS NOT DISTINCT FROM legacy AND note IS NOT NULL)
+            AND count(*) FILTER (WHERE note='edit-'||id)=64 FROM items",&[]).await?.get::<_,bool>(0));
+        Ok(())
+    }
+
+    async fn recover(client: &mut Client, role: &str, database: &str) -> Result<()> {
+        const LEGACY: &str = "ALTER TABLE items ADD COLUMN legacy text DEFAULT 'original'";
+        let baseline = base().product_upgrades(&[LEGACY]);
+        baseline.clone().runtime(role, false).run(client).await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO items(id) SELECT generate_series(2,128);
+            GRANT UPDATE(legacy) ON items TO {role}"
+            ))
+            .await?;
+        let before = super::Ledger::read(client).await?;
+        let feature = baseline.clone().expand(ADD_NOTE);
+        let online = feature
+            .clone()
+            .runtime(role, false)
+            .online(&before.fingerprint);
+        lose_response(database, &online, &before.fingerprint, false).await?;
+        assert_eq!(super::Ledger::read(client).await?.rows, before.rows);
+        baseline.verify_schema(client).await?;
+        lose_response(database, &online, &before.fingerprint, true).await?;
+        let committed = super::Ledger::read(client).await?;
+        assert_ne!(committed.fingerprint, before.fingerprint);
+        let mut restarted = connect(database).await?;
+        online.run(&mut restarted).await?;
+        assert_eq!(committed.rows, super::Ledger::read(client).await?.rows);
+        backfill(database, role).await?;
+        let rollback = rollback_write(client, role, database, baseline).await?;
+        offline_cleanup(client, role, database, rollback, feature, &committed).await
+    }
+
+    async fn rollback_write(
+        client: &Client,
+        role: &str,
+        database: &str,
+        baseline: Migration<'_>,
+    ) -> Result<Client> {
+        let mut rollback = connect(database).await?;
+        rollback.batch_execute(&format!("SET ROLE {role}")).await?;
+        baseline
+            .accept_expansion(ADD_NOTE)
+            .verify_runtime(&mut rollback)
+            .await?;
+        assert_eq!(
+            rollback
+                .query_one("SELECT legacy FROM items WHERE id=1", &[])
+                .await?
+                .get::<_, String>(0),
+            "edit-1"
+        );
+        rollback
+            .execute("UPDATE items SET legacy='rollback' WHERE id=1", &[])
+            .await?;
+        // After rollback, reconcile the old writer's last edit before retiring
+        // legacy.
+        assert_eq!(
+            client
+                .execute(
+                    "UPDATE items SET note=legacy WHERE note IS DISTINCT FROM legacy",
+                    &[]
+                )
+                .await?,
+            1
+        );
+        Ok(rollback)
+    }
+
+    /// Use the same frozen DDL for the cleanup bridge and the feature migrator.
+    async fn offline_cleanup(
+        client: &mut Client,
+        role: &str,
+        database: &str,
+        mut rollback: Client,
+        feature: Migration<'_>,
+        committed: &super::Ledger,
+    ) -> Result<()> {
+        const REMOVE: &str = "ALTER TABLE items DROP COLUMN legacy";
+        let bridge = feature.clone().accept_offline_upgrade(REMOVE);
+        let cleanup = feature.clone().offline_upgrade(REMOVE);
+        bridge.verify_runtime(&mut rollback).await?;
+        assert!(
+            cleanup
+                .clone()
+                .runtime(role, false)
+                .online(&committed.fingerprint)
+                .run(client)
+                .await
+                .is_err()
+        );
+        assert_eq!(committed.rows, super::Ledger::read(client).await?.rows);
+        drop(rollback);
+        cleanup.clone().runtime(role, false).run(client).await?;
+        let mut reader = connect(database).await?;
+        reader.batch_execute(&format!("SET ROLE {role}")).await?;
+        assert!(feature.verify_runtime(&mut reader).await.is_err());
+        bridge.verify_runtime(&mut reader).await?;
+        cleanup.verify_runtime(&mut reader).await?;
+        assert_eq!(
+            reader
+                .query_one("SELECT note FROM items WHERE id=1", &[])
+                .await?
+                .get::<_, String>(0),
+            "rollback"
+        );
+        assert!(bridge.run(client).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn online_expansion_with_restricted_reader() -> Result<()> {
+        with_runtime(exercise_online).await
+    }
+
+    async fn exercise_online(client: &mut Client, role: &str, database: &str) -> Result<()> {
+        let mut peer = connect(database).await?;
+        base().runtime(role, false).run(client).await?;
+        let ledger = base().ledger(client).await?;
+        let before = ledger["fingerprint"].as_str().unwrap();
+        reject_unsafe_steps(client, role, before).await?;
+        serialize_expansion(client, &mut peer, role, before).await?;
+        verify_mixed_readers(client, &mut peer, role).await?;
+        reject_permission_drift(client, &mut peer, role, before).await?;
+        reject_history_drift(client, &mut peer, role).await
+    }
+
+    async fn reject_unsafe_steps(client: &mut Client, role: &str, before: &str) -> Result<()> {
+        let ledger = base().ledger(client).await?;
+        let feature = base().expand(ADD_NOTE);
+        client.batch_execute(&format!("SET ROLE {role}")).await?;
+        base()
+            .accept_expansion(ADD_NOTE)
+            .verify_runtime(client)
+            .await?;
+        assert!(feature.verify_runtime(client).await.is_err());
+        client.batch_execute("RESET ROLE").await?;
+        for bad in [
+            super::Expansion {
+                verify: "SELECT false",
+                ..ADD_NOTE
+            },
+            super::Expansion {
+                grants: "GRANT UPDATE ON items TO @runtime",
+                ..ADD_NOTE
+            },
+        ] {
+            assert!(
+                base()
+                    .expand(bad)
+                    .runtime(role, false)
+                    .online(before)
+                    .run(client)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(ledger, base().ledger(client).await?);
+        }
+        assert!(
+            feature
+                .runtime(role, false)
+                .online(&"0".repeat(64))
+                .run(client)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    async fn serialize_expansion(
+        client: &mut Client,
+        peer: &mut Client,
+        role: &str,
+        before: &str,
+    ) -> Result<()> {
+        let ledger = base().ledger(client).await?;
+        let online = || base().expand(ADD_NOTE).runtime(role, false).online(before);
+        client
+            .batch_execute("UPDATE worker_control SET paused=true")
+            .await?;
+        assert!(online().run(client).await.is_err());
+        assert!(
+            client
+                .query_one("SELECT paused FROM worker_control", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        client
+            .batch_execute("UPDATE worker_control SET paused=false")
+            .await?;
+        let lock = peer.transaction().await?;
+        lock.batch_execute("LOCK TABLE items IN ACCESS SHARE MODE")
+            .await?;
+        let error = online().run(client).await.unwrap_err();
+        assert!(
+            matches!(error,crate::Error::Postgres(ref cause) if cause.code()==Some(&SqlState::LOCK_NOT_AVAILABLE)),
+            "{error:?}"
+        );
+        lock.rollback().await?;
+        assert_eq!(ledger, base().ledger(client).await?);
+        let (first, second) = tokio::join!(online().run(client), online().run(peer));
+        first?;
+        second?;
+        Ok(())
+    }
+
+    async fn verify_mixed_readers(
+        client: &mut Client,
+        peer: &mut Client,
+        role: &str,
+    ) -> Result<()> {
+        let compatible = base().accept_expansion(ADD_NOTE);
+        let feature = base().expand(ADD_NOTE);
+        assert!(!compatible.is_current(client).await?);
+        assert!(compatible.clone().run(client).await.is_err());
+        assert!(feature.is_current(client).await?);
+        client.batch_execute(&format!("SET ROLE {role}")).await?;
+        compatible.verify_runtime(client).await?;
+        feature.verify_runtime(client).await?;
+        assert!(base().verify_runtime(client).await.is_err());
+        client
+            .batch_execute("UPDATE items SET note='candidate'; RESET ROLE")
+            .await?;
+        peer.batch_execute(&format!("SET ROLE {role}")).await?;
+        compatible.verify_runtime(peer).await?;
+        assert_eq!(
+            peer.query_one("SELECT note FROM items", &[])
+                .await?
+                .get::<_, String>(0),
+            "candidate"
+        );
+        Ok(())
+    }
+
+    async fn reject_permission_drift(
+        client: &mut Client,
+        peer: &mut Client,
+        role: &str,
+        before: &str,
+    ) -> Result<()> {
+        let compatible = base().accept_expansion(ADD_NOTE);
+        let online = base().expand(ADD_NOTE).runtime(role, false).online(before);
+        client
+            .batch_execute(&format!("GRANT UPDATE(id) ON items TO {role}"))
+            .await?;
+        assert!(compatible.verify_runtime(peer).await.is_err());
+        assert!(online.run(client).await.is_err());
+        client
+            .batch_execute(&format!("REVOKE UPDATE(id) ON items FROM {role}"))
+            .await?;
+        assert!(
+            !client
+                .query_one("SELECT paused FROM worker_control WHERE id=1", &[])
+                .await?
+                .get::<_, bool>(0)
+        );
+        Ok(())
+    }
+
+    async fn reject_history_drift(
+        client: &mut Client,
+        peer: &mut Client,
+        role: &str,
+    ) -> Result<()> {
+        let feature = base().expand(ADD_NOTE);
+        let expanded = base().ledger(client).await?;
+        let after = expanded["fingerprint"].as_str().unwrap();
+        feature
+            .clone()
+            .with_quiescence()
+            .runtime(role, false)
+            .online(after)
+            .run(client)
+            .await?;
+        assert!(feature.verify_runtime(peer).await.is_err());
+        let bridge = feature.accept_quiescence();
+        bridge.verify_runtime(peer).await?;
+        for sql in [
+            "DELETE FROM schema_migrations WHERE version=26",
+            "UPDATE schema_migrations SET version=999 WHERE version=26",
+            "UPDATE schema_migrations SET checksum=repeat('0',64) WHERE version=26",
+            "INSERT INTO schema_migrations VALUES('other',1,repeat('0',64))",
+        ] {
+            let tx = client.transaction().await?;
+            tx.batch_execute(sql).await?;
+            assert!(!bridge.schema_ready(tx.client()).await?);
+            tx.rollback().await?;
+        }
+        Ok(())
+    }
 
     const ADD_COLUMN: &str = "ALTER TABLE items ADD COLUMN active boolean DEFAULT false";
     const ACTIVATE: &str = "UPDATE items SET active=true WHERE id=1";

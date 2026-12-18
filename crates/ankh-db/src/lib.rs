@@ -10,12 +10,14 @@ pub mod actions;
 pub mod delivery;
 mod error;
 pub mod jobs;
+mod ledger;
 mod migration;
 mod models;
 pub mod operations;
 pub mod password;
 mod pg;
 mod pool;
+pub mod quiescence;
 mod schema;
 mod support;
 pub mod test_support;
@@ -37,7 +39,8 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::Object;
 pub use error::{AccountError, Error, Result};
 pub use migration::{
-    Migration, ProductSchema, TopicSeed, check_identity, check_runtime, component_version,
+    Expansion, Migration, ProductSchema, TopicSeed, check_identity, check_runtime,
+    component_version,
 };
 pub use models::{
     AppSettings, CreatedDeviceAuthGrant, CreatedDeviceSession, DeviceAuthGrant,

@@ -43,7 +43,7 @@ controls. The product supplies the shell, navigation, branding and product copy.
 
 ## Migrate a directory
 
-Run the product migrator with writers stopped. Use the
+For installation or offline changes, stop writers before running the product migrator. Use the
 [shared runner](../crates/ankh-db/src/migration.rs) with the product schema,
 topic seeds, optional reports and runtime role. It serializes migration,
 checks the starting catalog and records each component version and checksum
@@ -52,9 +52,9 @@ checks before the service accepts traffic.
 
 | Component | Previous version | Current version |
 | --- | --- | --- |
-| Ankh | 4 | 5 |
+| Ankh | 4, 5 | 6, or 7 with quiescence |
 | Pinpoint | 1 | 2 |
-| Restless | 26 | 27 |
+| Restless | 26, 27 | 28 |
 | Verber | 3 | 4 |
 
 The upgrade preserves account UUIDs, usernames, web sessions, operator access,
@@ -63,6 +63,73 @@ devices. Discard the old Pinpoint reports and attachments. Rerunning the
 migration must preserve new device sessions and new reports. See the
 [populated upgrade harness](../crates/ankh-db/src/test_support.rs) for the
 fresh install, concurrent migrators, rollback and rerun checks.
+
+### Release format 1
+
+Build the server and administrative binary with the same migration definitions,
+product revision and Ankh revision. The database administrator's `descriptor`
+command emits JSON without a database connection. It identifies the product,
+source revisions, protocol formats, lifecycle capabilities and schema.
+
+- `schema.target` contains every required row. `schema.steps` lists the
+  executable steps in dependency order. A component can start above version 1.
+- Each `schema.accepted` entry binds one complete history to its fingerprint
+  and the SHA-256 digests of the runtime SQL predicates. A migration target
+  is always an accepted history. Only reviewed successors can also qualify.
+- The [fingerprint encoder](../crates/ankh-db/src/ledger.rs) sorts by UTF-8
+  component bytes and numeric version. Each row contributes the four-byte
+  big-endian component length, component bytes, four-byte big-endian version
+  and 32 checksum bytes. Hash the concatenation with SHA-256. Exclude timestamps.
+
+Use `Migration::verify_runtime` for a restricted role. It checks the installed
+history, structure and effective grants in one repeatable-read snapshot.
+Use `verify_runtime_in` inside an existing transaction with that isolation.
+Keep `is_current` strict for the migration target. The service never migrates
+during startup. Owner connections in development can use `verify_schema`.
+
+### Upgrade in separate releases
+
+| Build | Runtime histories | Migration target |
+| --- | --- | --- |
+| Original | A | A |
+| Compatibility | A and B | A |
+| Feature | B | B |
+| Cleanup preparation | B and C | B |
+| Cleanup | C | C |
+
+Freeze additive SQL and its narrow runtime grants in one `Expansion`. Include
+the post-change structure and permission checks. Ship `accept_expansion` first.
+Then use `expand` with the same definition. The corresponding shared controls
+use `accept_quiescence` and `with_quiescence`. A changed statement or grant
+requires a new compatibility build. The migration checksum includes both.
+
+Backfill outside the schema transaction. Commit bounded batches and persist
+progress with each write. Keep both representations current during rollback.
+Before removing an object, stop depending on it in queries, grants and checks.
+Ship `accept_offline_upgrade` with the exact removal SQL. Only a later
+`offline_upgrade` can apply it. Follow the [operator checks](operators.md#verify-a-schema-transition).
+
+### Coordinate product maintenance
+
+Only an expansion build can report durable acknowledgements. A compatibility
+build can read the new schema but does not register as a writer. Before
+maintenance, verify that every running process supports the control protocol.
+
+Call `ankh_web::quiescence::Writer::start` once before activation. It registers
+a fresh process ID and applies the current gate before returning. The product
+callback must stop new work synchronously. Return true only when all accepted
+work has finished and the product has released conflicting leases. Preserve
+independent restrictions such as provider cooldowns.
+
+Each writer checks the database every second after the previous check ends.
+A check can take up to five seconds. Connection failures preserve the last
+gate. A missing registration starts local drain. A writer acknowledges the
+current generation only when both the product and Ankh report idle.
+
+Pass the writer to `ankh_web::serve`. Local shutdown closes admission and
+waits for HTTP, jobs and product resources within one deadline. Successful
+shutdown retires the writer. Interrupted shutdown leaves the registration
+for [operator review](operators.md#rehearse-product-maintenance).
 
 ## Authorize an account
 
