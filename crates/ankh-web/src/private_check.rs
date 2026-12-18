@@ -134,7 +134,7 @@ fn serve_at(
 
 /// Pin any configured operator. In a disposable smoke test the operator can
 /// be created after startup and passed in by the task-local command.
-fn configured() -> Result<Option<Uuid>, Fault> {
+pub(super) fn configured() -> Result<Option<Uuid>, Fault> {
     env::var_os("ANKH_OPERATOR_TEST_ID")
         .map(|id| {
             id.to_str()
@@ -144,9 +144,12 @@ fn configured() -> Result<Option<Uuid>, Fault> {
         .transpose()
 }
 
-/// Reject an inactive operator on startup and on refresh.
-pub(super) async fn check_operator(client: &Client) -> Result<(), Fault> {
-    if let Some(id) = configured()?
+/// Reject an inactive configured operator before activation.
+pub(super) async fn check_operator(
+    client: &Client,
+    pin: Result<Option<Uuid>, Fault>,
+) -> Result<(), Fault> {
+    if let Some(id) = pin?
         && !operator_status(client, id).await?.1
     {
         return Err(Fault::Mismatch);
@@ -199,7 +202,7 @@ async fn snapshot(
 async fn report(state: &AnkhWebState, migration: &Migration<'_>, request: &Request) -> Value {
     let mode = request.mode.as_str();
     let mut response = json!({"ok":false,"mode":mode});
-    let Ok(pin) = configured() else {
+    let Ok(pin) = state.lifecycle.operator else {
         return response;
     };
     if pin.is_some_and(|id| id != request.operator) {
@@ -218,11 +221,9 @@ async fn report(state: &AnkhWebState, migration: &Migration<'_>, request: &Reque
         .unwrap_or(Err(Fault::Unavailable));
     match result {
         Ok((paused, valid, ledger)) => {
-            if valid {
-                state.lifecycle.record(None);
-            } else if pin.is_some() {
-                state.lifecycle.record(Some(Fault::Mismatch));
-            }
+            // The role and ledger passed. Operator eligibility is a separate
+            // condition for approving this release.
+            state.lifecycle.record(None);
             let status = state.drain_status();
             let expected = match mode {
                 "live" => !paused && state.is_ready() && status.workers == state.handlers.len() + 1,
@@ -324,7 +325,8 @@ mod tests {
             // this session and must honor its restricted role.
             drop(db);
             let brand = MailBranding::new("Test", PublicBaseUrl::new("https://example.test").unwrap(), "no-reply@example.test", "help@example.test");
-            let state = AnkhWebState::new(fresh.pool().clone(), MailState::new(RecordingMailer::new(), MailCatalog::shared(), brand));
+            let mut state = AnkhWebState::new(fresh.pool().clone(), MailState::new(RecordingMailer::new(), MailCatalog::shared(), brand));
+            state.lifecycle.operator = Ok(Some(operator));
             let path = PathBuf::from(format!("/tmp/{role}.sock"));
             let migration = Migration::standalone(&[]);
             serve_at(&state, migration.clone(), json!({"revision":"fixture"}), || json!({"ok":true}), path.clone()).unwrap();
@@ -337,8 +339,21 @@ mod tests {
             assert_eq!(paused["ok"], true);
             assert_eq!(paused["descriptor"]["revision"], "fixture");
             assert_eq!(probe("live").await["ok"], false);
-            assert!(state.activate(migration, false).await);
+            let suspend = async |paused: bool| -> ankh_db::Result<()> {
+                let db = fresh.get().await?;
+                db.client().execute("UPDATE users SET waitlisted=$1 WHERE id=$2", &[&paused,&operator]).await?;
+                Ok(())
+            };
+            suspend(true).await?;
+            assert!(!state.activate(migration.clone(), false).await);
+            suspend(false).await?;
+            assert!(state.activate(migration.clone(), false).await);
             assert!(state.is_ready());
+            suspend(true).await?;
+            let refreshed = state.lifecycle.refresh(fresh.pool(), &migration, false).await;
+            let rejected = probe("paused").await;
+            let stays_ready = state.is_ready() && state.lifecycle.claim().is_some();
+            suspend(false).await?;
             fresh.get().await?.client().batch_execute(&format!(
                 "RESET ROLE; UPDATE schema_migrations SET checksum=repeat('0',64); SET ROLE {role}"
             )).await?;
@@ -351,6 +366,8 @@ mod tests {
             fresh.get().await?.client().batch_execute(&format!(
                 "RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role}"
             )).await?;
+            assert_eq!(rejected["ok"], false);
+            assert!(refreshed && stays_ready, "inactive test operator withdrew a serving instance");
             Ok(())
         }).await
     }

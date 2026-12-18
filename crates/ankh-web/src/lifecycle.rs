@@ -18,6 +18,7 @@ use tokio::{
     sync,
     time::{self, Instant, MissedTickBehavior, timeout},
 };
+use uuid::Uuid;
 
 use crate::{AnkhWebState, private_check};
 
@@ -130,12 +131,24 @@ impl From<Error> for Fault {
 }
 
 /// Locks are independent so HTTP probes never queue behind database I/O.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Lifecycle {
+    /// Pin this process's configured test operator across all checks.
+    pub operator: Result<Option<Uuid>, Fault>,
     /// Synchronous admission checks.
     local: Arc<Mutex<Local>>,
     /// Serialize periodic and operator checks.
     pub serial: Arc<sync::Mutex<()>>,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            operator: private_check::configured(),
+            local: Arc::default(),
+            serial: Arc::default(),
+        }
+    }
 }
 
 /// Keep counts correct when a handler is cancelled or panics.
@@ -258,7 +271,7 @@ impl Lifecycle {
 
     /// Use the same schema and role checks as the builder. Development
     /// connections can own the schema.
-    async fn refresh(
+    pub(super) async fn refresh(
         &self,
         pool: &AnkhDbPool,
         migration: &Migration<'_>,
@@ -271,7 +284,11 @@ impl Lifecycle {
                 migration.verify_schema(db.client_mut()).await?;
             } else {
                 migration.verify_runtime(db.client_mut()).await?;
-                private_check::check_operator(db.client()).await?;
+                // After activation an operator failure blocks release checks
+                // independently of the database health that serves customers.
+                if !self.active() {
+                    private_check::check_operator(db.client(), self.operator).await?;
+                }
             }
             Ok::<(), Fault>(())
         };
