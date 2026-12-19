@@ -136,6 +136,21 @@ impl<'a> Migration<'a> {
         predicates.into_iter().map(crate::hash_secret).collect()
     }
 
+    /// This bridge never installs the provider schema. Its read-only
+    /// runtime contract accepts only the exact unactivated expansion.
+    fn expansion(&self) -> Result<Option<Ledger>> {
+        if !self.product.is_some_and(|p| p.name == "verber") {
+            return Ok(None);
+        }
+        let mut steps = self.steps()?;
+        steps.push(Step::new(
+            "ankh",
+            6,
+            &[include_str!("../sql/providers_v6.sql")],
+        ));
+        target(&steps).map(Some)
+    }
+
     /// Build a release contract without connecting to a database.
     pub fn descriptor(
         &self,
@@ -163,9 +178,14 @@ impl<'a> Migration<'a> {
         }
         let steps = self.steps()?;
         let ledger = target(&steps)?;
-        let accepted = [
+        let mut accepted = vec![
             json!({"fingerprint":ledger.fingerprint,"rows":ledger.rows,"requirements":self.requirements()}),
         ];
+        if let Some(next) = self.expansion()? {
+            let mut requirements = self.requirements();
+            requirements.push(crate::hash_secret(include_str!("../sql/bridge_v6.sql")));
+            accepted.push(json!({"fingerprint":next.fingerprint,"rows":next.rows,"requirements":requirements}));
+        }
         let mut declarations = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             let predecessor = steps[..index]
@@ -193,7 +213,14 @@ impl<'a> Migration<'a> {
     /// Require exact rows before checking the corresponding runtime policy.
     async fn verify_accepted(&self, client: &Client, role: bool) -> Result<()> {
         let installed = Ledger::read(client).await?;
-        if target(&self.steps()?)? != installed {
+        if self.expansion()?.as_ref() == Some(&installed) {
+            ensure(
+                client,
+                include_str!("../sql/bridge_v6.sql"),
+                "unactivated provider expansion",
+            )
+            .await?;
+        } else if target(&self.steps()?)? != installed {
             return Err(Error::Migration(format!(
                 "unrecognized ledger {}",
                 installed.fingerprint
