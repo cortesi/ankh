@@ -60,6 +60,16 @@ pub struct Expansion {
     pub verify_runtime: &'static str,
 }
 
+/// Existing v6 SQL and the minimal runtime grants on its new tables.
+const PROVIDERS: Expansion = Expansion {
+    sql: include_str!("../sql/providers_v6.sql"),
+    grants: "GRANT SELECT, UPDATE ON provider_controls TO @runtime;
+             GRANT SELECT, INSERT, UPDATE, DELETE ON provider_flows, provider_invitations,
+               recovery_codes, recovery_tickets, pending_recovery_codes, recovery_attempts TO @runtime;",
+    verify: include_str!("../sql/verify_identity.sql"),
+    verify_runtime: include_str!("../sql/verify_runtime.sql"),
+};
+
 /// Shared generation-control tables and the grants for the runtime role.
 const QUIESCENCE: Expansion = Expansion {
     sql: include_str!("../sql/quiescence.sql"),
@@ -116,6 +126,8 @@ pub struct Migration<'a> {
     mode: Mode,
     /// Shared generation-control policy.
     quiescence: Support,
+    /// Only constructed to check the exact pre-provider ledger under lock.
+    provider_predecessor: bool,
     /// Reviewed additions after the frozen product history.
     appended: Vec<Change>,
     /// Next product expansion recognized only at runtime.
@@ -208,6 +220,7 @@ impl<'a> Migration<'a> {
             reports: false,
             mode: Mode::Offline,
             quiescence: Support::Absent,
+            provider_predecessor: false,
             appended: Vec::new(),
             accepted: None,
         }
@@ -427,7 +440,11 @@ impl<'a> Migration<'a> {
     /// Check effective permissions, including those inherited from other roles.
     async fn verify_role(&self, client: &Client, role: &str) -> Result<()> {
         for policy in [
-            Some(include_str!("../sql/verify_runtime.sql")),
+            Some(if self.provider_predecessor {
+                include_str!("../sql/verify_runtime_v5.sql")
+            } else {
+                include_str!("../sql/verify_runtime.sql")
+            }),
             Some(include_str!("../sql/verify_email_privileges.sql")),
             self.product.map(|p| p.verify_runtime),
         ]
@@ -448,7 +465,16 @@ impl<'a> Migration<'a> {
             ensure(tx, change.verify, "expansion").await?;
         }
         verify_structure(tx).await?;
-        check_identity(tx).await?;
+        if self.provider_predecessor {
+            ensure(
+                tx,
+                include_str!("../sql/verify_identity_v5.sql"),
+                "identity",
+            )
+            .await?;
+        } else {
+            check_identity(tx).await?;
+        }
         if self.reports {
             ensure(tx, REPORT_STRUCTURE, "report storage").await?;
         }
@@ -476,8 +502,14 @@ impl<'a> Migration<'a> {
                 5,
                 &[include_str!("../sql/ledger.sql"), IDENTITY, FINISH],
             ),
-            Step::upgrade("ankh", 6, include_str!("../sql/providers_v6.sql")),
         ];
+        if !self.provider_predecessor {
+            // Version 6 shipped with a SQL-only checksum. Preserve its identity.
+            steps.push(Step {
+                expansion: Some(PROVIDERS),
+                ..Step::upgrade("ankh", 6, PROVIDERS.sql)
+            });
+        }
         if self.quiescence == Support::Target {
             steps.push(Step::expand("ankh", self.identity_version(), QUIESCENCE));
         }
@@ -700,6 +732,11 @@ impl<'a> Migration<'a> {
         if let Some(p) = self.product {
             predicates.extend([p.verify, p.verify_runtime]);
         }
+        // The bridge retains its v5 predicates on the expanded ledger.
+        predicates.extend([
+            include_str!("../sql/verify_identity_v5.sql"),
+            include_str!("../sql/verify_runtime_v5.sql"),
+        ]);
         for change in self.changes() {
             predicates.extend([change.verify, change.verify_runtime]);
         }
@@ -834,6 +871,14 @@ impl<'a> Migration<'a> {
     /// Reconstruct only explicitly online suffixes, never conversion or legacy
     /// upgrades.
     fn predecessor(&self, before: &str) -> Result<Self> {
+        // Never combine the provider expansion with another pending change.
+        if self.quiescence != Support::Target && self.appended.is_empty() {
+            let mut prior = self.clone();
+            prior.provider_predecessor = true;
+            if target(&prior.steps()?)?.fingerprint == before {
+                return Ok(prior);
+            }
+        }
         for n in 0..=self.appended.len() {
             if self.appended[n..]
                 .iter()
@@ -1230,6 +1275,24 @@ mod tests {
             verify_runtime:"SELECT has_table_privilege($1::text,'items','SELECT') AND NOT has_column_privilege($1,'items','id','UPDATE')",
             ..DEMO
         })
+    }
+
+    #[test]
+    fn provider_expansion_preserves_history_and_matches_only_v5() -> Result<()> {
+        let candidate = base();
+        let steps = candidate.steps()?;
+        let step = &steps[2];
+        assert_eq!(
+            step.entry(),
+            super::Step::upgrade("ankh", 6, super::PROVIDERS.sql).entry()
+        );
+        assert_eq!(step.expansion, Some(super::PROVIDERS));
+        let mut prior = candidate.clone();
+        prior.provider_predecessor = true;
+        let before = super::target(&prior.steps()?)?.fingerprint;
+        assert!(candidate.predecessor(&before)?.provider_predecessor);
+        assert!(candidate.expand(ADD_NOTE).predecessor(&before).is_err());
+        Ok(())
     }
 
     #[test]
