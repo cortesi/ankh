@@ -624,7 +624,9 @@ function Methods({ user }: SignedIn) {
       {methods.recovery_codes === 1 ? (
         <Alert>Your last code can only replace codes, recover access or close your account.</Alert>
       ) : null}
-      {pending ? (
+      {!isVerified(user) ? (
+        <FieldDescription>Verify your email before you set up recovery codes.</FieldDescription>
+      ) : pending ? (
         <SensitiveAction
           key={pending.set_id}
           user={user}

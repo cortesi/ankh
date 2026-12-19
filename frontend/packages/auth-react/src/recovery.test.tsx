@@ -126,3 +126,31 @@ it("sends provider and code proof only to scoped actions", async () => {
   });
   await expect(revokeWithProvider(api, "a", "wrong", "proof")).rejects.toThrow("Unknown session");
 });
+
+it("explains why recovery code setup needs a verified email", async () => {
+  render(
+    <MemoryRouter>
+      <AuthProvider api={testApi()}>
+        <MethodsContext.Provider
+          value={{
+            methods: { password: true, password_removal: false, recovery_codes: 0, providers: [] },
+            reload: vi.fn(),
+          }}
+        >
+          <SecuritySection
+            user={{
+              id: "a",
+              email: "alice@example.test",
+              username: "alice",
+              state: "unverified_waitlisted",
+            }}
+          />
+        </MethodsContext.Provider>
+      </AuthProvider>
+    </MemoryRouter>,
+  );
+  expect(
+    await screen.findByText("Verify your email before you set up recovery codes."),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Get recovery codes" })).toBeNull();
+});
