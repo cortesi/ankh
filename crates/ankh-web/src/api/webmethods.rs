@@ -190,6 +190,23 @@ async fn prepare(
     state
         .rate_limiters()
         .check_login(&session.user_id.to_string())?;
+    // An initial code set queues a notice that the old workers cannot handle.
+    // Keep replacements available if a provider is temporarily disabled.
+    if !state.providers.is_empty()
+        && !state
+            .accounts()
+            .provider_controls(None)
+            .await?
+            .iter()
+            .any(|control| control.sign_in)
+    {
+        let methods = state.accounts().sign_in_methods(&session).await?;
+        if methods.providers.is_empty() && methods.recovery_codes == 0 {
+            return Err(ApiError::forbidden(
+                "Recovery code setup is not available yet",
+            ));
+        }
+    }
     let (set_id, codes) = state.accounts().prepare_recovery_codes(&session).await?;
     Ok(Json(Prepared { set_id, codes }))
 }

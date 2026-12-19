@@ -302,6 +302,45 @@ async fn closure_clears_the_cookie_and_removes_only_the_signed_in_account() -> a
     .await
 }
 
+/// Older workers cannot process recovery notices during mixed service.
+#[tokio::test]
+async fn recovery_setup_waits_for_provider_activation() -> ankh_db::Result<()> {
+    with_seeded_harness(|base, fresh| async move {
+        let fixture = ankh_core::provider_adapter::fixtures::Fixture::start().await;
+        let harness = TestAppHarness::new(
+            base.state()
+                .clone()
+                .with_provider_fixture(&fixture, "github"),
+        );
+        let browser = login_cookie(&harness).await;
+        let user = fresh.get().await?.get_user_by_email(ALICE.email).await?.id;
+        let prepare = || {
+            json_request(
+                "/api/v1/me/recovery-codes/prepare",
+                &json!({}),
+                Some(&browser),
+            )
+        };
+        assert_eq!(
+            send(&harness, prepare(), user).await.0,
+            StatusCode::FORBIDDEN
+        );
+        fresh
+            .pool()
+            .get()
+            .await?
+            .client()
+            .execute(
+                "UPDATE provider_controls SET sign_in=true WHERE provider='github'",
+                &[],
+            )
+            .await?;
+        assert_eq!(send(&harness, prepare(), user).await.0, StatusCode::OK);
+        Ok(())
+    })
+    .await
+}
+
 /// Prove the complete recovery boundary, including the restricted ticket
 /// cookie and the old browser's loss of access.
 #[tokio::test]

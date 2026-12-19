@@ -736,6 +736,8 @@ impl<'a> Migration<'a> {
         predicates.extend([
             include_str!("../sql/verify_identity_v5.sql"),
             include_str!("../sql/verify_runtime_v5.sql"),
+            // The expansion runner checks this bridge condition before commit.
+            include_str!("../sql/bridge_v6.sql"),
         ]);
         for change in self.changes() {
             predicates.extend([change.verify, change.verify_runtime]);
@@ -943,6 +945,14 @@ impl<'a> Migration<'a> {
             record(tx, pending).await?;
         }
         require_target(client, expected).await?;
+        if prior.provider_predecessor {
+            ensure(
+                client,
+                include_str!("../sql/bridge_v6.sql"),
+                "inactive provider bridge",
+            )
+            .await?;
+        }
         prior.verify(client).await?;
         prior.verify_role(client, role).await?;
         self.verify(client).await?;
